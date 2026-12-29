@@ -7,6 +7,7 @@ use wsgc::detectors::lease;
 use wsgc::executor;
 use wsgc::planner;
 use wsgc::planner::explain;
+use wsgc::provenance;
 use wsgc::telemetry;
 
 #[derive(Debug, Parser)]
@@ -38,6 +39,29 @@ enum Commands {
     },
     /// Run top-down unmanaged bloat radar across configured watch zones (read-only)
     Radar {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect stored AI-vs-human provenance, growth spikes, and settled leftovers (instant SQLite query)
+    Provenance {
+        #[arg(long, default_value = "all")]
+        origin: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely mark a scratch directory inside a managed root/tmp dir as disposable (no deletion)
+    SelfTag {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value = "agent scratch")]
+        reason: String,
+        #[arg(long)]
+        write_cachedir_tag: bool,
+    },
+    /// Ultra-fast (<5ms) check for Claude/Codex/shell hooks to surface disk/growth nudges for --cwd
+    HookCheck {
+        #[arg(long)]
+        cwd: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -155,6 +179,18 @@ fn main() -> ExitCode {
 fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
     match cli.command {
         Commands::Lease { action } => handle_lease(&cli.config, action),
+        Commands::HookCheck { cwd, json } => {
+            let sd = resolve_state_dir(&cli.config, None);
+            let matches = provenance::hook_check(&sd, &cwd);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&matches)?);
+            } else {
+                for n in matches {
+                    println!("{}", n.message);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         other => {
             let policy = Policy::load(&cli.config)?;
             match other {
@@ -174,6 +210,63 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     } else {
                         print!("{}", explain::render_radar_summary(&plan.radar));
                     }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Provenance { origin, json } => {
+                    let filter = match origin.to_ascii_lowercase().as_str() {
+                        "ai" | "ai_agent" => Some(provenance::ArtifactOrigin::AiAgent),
+                        "human" | "human_or_unknown" => {
+                            Some(provenance::ArtifactOrigin::HumanOrUnknown)
+                        }
+                        _ => None,
+                    };
+                    let recs = provenance::list_records(&policy.state_dir, filter)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&recs)?);
+                    } else if recs.is_empty() {
+                        println!("No provenance records yet in {}. Run `wsgc scan` or `wsgc run` first.", policy.state_dir.display());
+                    } else {
+                        for r in recs {
+                            println!(
+                                "{:>10}  {:>+10}  {:16}  {:14}  {}{}",
+                                explain::format_bytes(r.latest_bytes),
+                                if r.delta_bytes >= 0 {
+                                    format!("+{}", explain::format_bytes(r.delta_bytes as u64))
+                                } else {
+                                    format!("-{}", explain::format_bytes((-r.delta_bytes) as u64))
+                                },
+                                r.origin.as_str(),
+                                r.agent.as_deref().unwrap_or("-"),
+                                r.path.display(),
+                                if r.agent_tagged_disposable {
+                                    " [self-tagged]"
+                                } else if r.settled_thread {
+                                    " [settled-thread]"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::SelfTag {
+                    path,
+                    reason,
+                    write_cachedir_tag,
+                } => {
+                    let tagged = provenance::self_tag_disposable(
+                        &policy,
+                        &path,
+                        &reason,
+                        write_cachedir_tag,
+                    )?;
+                    println!(
+                        "Tagged {} as disposable (cachedir_tag={}, reason={:?}).",
+                        tagged.display(),
+                        write_cachedir_tag,
+                        reason
+                    );
                     Ok(ExitCode::SUCCESS)
                 }
                 Commands::Explain { candidate_id, json } => {
@@ -305,7 +398,7 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                Commands::Lease { .. } => unreachable!(),
+                Commands::Lease { .. } | Commands::HookCheck { .. } => unreachable!(),
             }
         }
     }

@@ -5,7 +5,7 @@ use crate::config::TmpScratchCollectorConfig;
 use crate::detectors::ActivityState;
 use crate::detectors::process::ProcessSnapshot;
 use crate::detectors::t3::T3Snapshot;
-use crate::fs::{is_hard_denied_path, measure_directory, sanitize_basename};
+use crate::fs::{is_hard_denied_path, measure_directory_serial, sanitize_basename};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::HashSet;
@@ -119,7 +119,7 @@ pub fn collect(
             }
 
             let (size_bytes, newest_mtime) = if meta.is_dir() {
-                let Ok(stats) = measure_directory(&p, expected_dev) else {
+                let Ok(stats) = measure_directory_serial(&p, expected_dev) else {
                     continue;
                 };
                 (stats.total_bytes, stats.newest_mtime_secs)

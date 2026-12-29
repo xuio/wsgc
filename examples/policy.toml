@@ -142,3 +142,12 @@ max_depth = 5
 enabled = false # Top-down read-only radar for large unmanaged directories outside roots/collectors
 min_size_gib = 5
 zones = []
+
+[provenance]
+enabled = false # SQLite snapshot-delta ledger attributing AI vs human growth + dry-run/live agent nudges
+max_snapshots = 200
+growth_alert_mib = 1024
+thread_soft_quota_gib = 10
+settled_leftover_gib = 2
+nudge_mode = "dry_run" # "off" | "dry_run" | "notify"
+nudge_cooldown_hours = 12

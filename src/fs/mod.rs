@@ -130,6 +130,19 @@ pub fn is_hard_denied_path(path: &Path) -> bool {
 /// Walk a candidate directory in parallel with `jwalk`, never following symlinks
 /// and never crossing filesystem boundaries (`st_dev != root_dev`).
 pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    measure_directory_with_parallelism(path, expected_dev, jwalk::Parallelism::RayonDefaultPool { busy_timeout: std::time::Duration::from_secs(1) })
+}
+
+/// Serial directory walk (avoids spinning up Rayon pools across tens of thousands of tiny `/tmp` dirs).
+pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    measure_directory_with_parallelism(path, expected_dev, jwalk::Parallelism::Serial)
+}
+
+fn measure_directory_with_parallelism(
+    path: &Path,
+    expected_dev: u64,
+    parallelism: jwalk::Parallelism,
+) -> Result<DirStats> {
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
         path: path.to_path_buf(),
         source,
@@ -172,6 +185,7 @@ pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
     }
 
     for entry in WalkDir::new(path)
+        .parallelism(parallelism)
         .follow_links(false)
         .skip_hidden(false)
         .process_read_dir(move |_depth, _path, _state, children| {

@@ -176,6 +176,53 @@ pub fn render_prometheus(policy: &Policy, plan: &Plan) -> String {
         }
     }
 
+    if plan.provenance.enabled {
+        let p = &plan.provenance;
+        out.push_str(
+            "# HELP wsgc_provenance_bytes Total tracked artifact bytes split by deterministic origin (ai_agent vs human_or_unknown).\n",
+        );
+        out.push_str("# TYPE wsgc_provenance_bytes gauge\n");
+        out.push_str(&format!(
+            "wsgc_provenance_bytes{{origin=\"ai_agent\"}} {}\n",
+            p.ai_total_bytes
+        ));
+        out.push_str(&format!(
+            "wsgc_provenance_bytes{{origin=\"human_or_unknown\"}} {}\n",
+            p.human_total_bytes
+        ));
+
+        out.push_str(
+            "# HELP wsgc_provenance_growth_bytes Positive disk growth since the previous wsgc snapshot by origin.\n",
+        );
+        out.push_str("# TYPE wsgc_provenance_growth_bytes gauge\n");
+        out.push_str(&format!(
+            "wsgc_provenance_growth_bytes{{origin=\"ai_agent\"}} {}\n",
+            p.ai_growth_bytes
+        ));
+        out.push_str(&format!(
+            "wsgc_provenance_growth_bytes{{origin=\"human_or_unknown\"}} {}\n",
+            p.human_growth_bytes
+        ));
+
+        out.push_str(
+            "# HELP wsgc_provenance_settled_leftover_bytes AI-attributed artifact bytes remaining after their T3 thread settled.\n",
+        );
+        out.push_str("# TYPE wsgc_provenance_settled_leftover_bytes gauge\n");
+        out.push_str(&format!(
+            "wsgc_provenance_settled_leftover_bytes {}\n",
+            p.settled_leftover_bytes
+        ));
+
+        out.push_str(
+            "# HELP wsgc_provenance_pending_nudges Active or dry-run agent cleanup nudges evaluated on the latest scan.\n",
+        );
+        out.push_str("# TYPE wsgc_provenance_pending_nudges gauge\n");
+        out.push_str(&format!(
+            "wsgc_provenance_pending_nudges {}\n",
+            p.nudges.len()
+        ));
+    }
+
     out
 }
 

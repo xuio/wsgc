@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
+pub struct T3Attribution {
+    pub thread_id: String,
+    pub active: bool,
+    pub settled: bool,
+    pub is_worktree: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct T3ThreadInfo {
     pub thread_id: String,
     pub worktree_path: Option<PathBuf>,
@@ -307,6 +315,38 @@ impl T3Snapshot {
             ok: self.healthy,
             detail: self.health_detail.clone(),
         }
+    }
+
+    /// Look up the best-matching T3 Code thread for provenance attribution.
+    /// Prefers an active thread over a settled thread when multiple threads overlap a path.
+    pub fn lookup_attribution(&self, path: &Path) -> Option<T3Attribution> {
+        if !self.enabled || !self.healthy {
+            return None;
+        }
+        let canon = canonical_or_raw(path);
+        let mut best: Option<T3Attribution> = None;
+
+        for t in &self.threads {
+            let Some(ref wt) = t.worktree_path else {
+                continue;
+            };
+            if paths_overlap(&canon, wt) {
+                let active = !t.deleted && (t.live_active || !t.settled || t.pinned || t.has_open_pr);
+                let cand = T3Attribution {
+                    thread_id: t.thread_id.clone(),
+                    active,
+                    settled: t.settled || t.archived || t.deleted,
+                    is_worktree: true,
+                };
+                if active {
+                    return Some(cand);
+                }
+                if best.is_none() {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
     }
 
     /// Evaluate T3 protection for a candidate path.

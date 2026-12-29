@@ -17,6 +17,18 @@ pub struct AdviseExportV1 {
     pub collectors: Vec<SanitizedCollectorSummary>,
     #[serde(default)]
     pub radar: Vec<SanitizedRadarSummary>,
+    #[serde(default)]
+    pub provenance: Option<SanitizedProvenanceTotals>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanitizedProvenanceTotals {
+    pub ai_total_bytes: u64,
+    pub human_total_bytes: u64,
+    pub ai_growth_bytes: u64,
+    pub human_growth_bytes: u64,
+    pub settled_leftover_bytes: u64,
+    pub pending_nudges: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,12 +172,26 @@ pub fn export_sanitized(plan: &Plan) -> AdviseExportV1 {
         })
         .collect();
 
+    let provenance = if plan.provenance.enabled {
+        Some(SanitizedProvenanceTotals {
+            ai_total_bytes: plan.provenance.ai_total_bytes,
+            human_total_bytes: plan.provenance.human_total_bytes,
+            ai_growth_bytes: plan.provenance.ai_growth_bytes,
+            human_growth_bytes: plan.provenance.human_growth_bytes,
+            settled_leftover_bytes: plan.provenance.settled_leftover_bytes,
+            pending_nudges: plan.provenance.nudges.len(),
+        })
+    } else {
+        None
+    };
+
     AdviseExportV1 {
         schema: 1,
         plan_id: plan.plan_id.clone(),
         candidates,
         collectors,
         radar,
+        provenance,
     }
 }
 

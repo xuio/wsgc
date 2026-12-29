@@ -66,6 +66,8 @@ pub struct Plan {
     pub collectors: Vec<crate::collectors::CollectorReport>,
     #[serde(default)]
     pub radar: crate::radar::RadarReport,
+    #[serde(default)]
+    pub provenance: crate::provenance::ProvenanceSummary,
 }
 
 pub fn build_plan(policy: &Policy) -> Result<Plan> {
@@ -218,7 +220,7 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
     }
     let radar = crate::radar::scan_radar(policy, now, &t3_snap, &covered_paths);
 
-    Ok(Plan {
+    let mut plan = Plan {
         schema: 1,
         plan_id,
         created_at: now,
@@ -231,7 +233,21 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
         candidates,
         collectors,
         radar,
-    })
+        provenance: crate::provenance::ProvenanceSummary::default(),
+    };
+
+    if policy.provenance.enabled {
+        plan.provenance = crate::provenance::record_and_analyze(
+            policy,
+            &plan,
+            now,
+            &t3_snap,
+            &proc_snap,
+            &lease_store,
+        )?;
+    }
+
+    Ok(plan)
 }
 
 #[allow(clippy::too_many_arguments)]

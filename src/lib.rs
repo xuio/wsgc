@@ -6,5 +6,6 @@ pub mod error;
 pub mod executor;
 pub mod fs;
 pub mod planner;
+pub mod provenance;
 pub mod radar;
 pub mod telemetry;

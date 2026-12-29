@@ -129,6 +129,54 @@ pub fn render_plan_summary(plan: &Plan) -> String {
         out.push_str(&render_radar_summary(&plan.radar));
     }
 
+    if plan.provenance.enabled {
+        let p = &plan.provenance;
+        out.push_str(&format!(
+            "\nProvenance & Growth (snapshots={}):\n",
+            p.snapshot_count
+        ));
+        out.push_str(&format!(
+            "  ai_agent:         total={}, recent_growth=+{}\n",
+            format_bytes(p.ai_total_bytes),
+            format_bytes(p.ai_growth_bytes)
+        ));
+        out.push_str(&format!(
+            "  human_or_unknown: total={}, recent_growth=+{}\n",
+            format_bytes(p.human_total_bytes),
+            format_bytes(p.human_growth_bytes)
+        ));
+        out.push_str(&format!(
+            "  settled_leftover: {}, agent_tagged_disposable: {}\n",
+            format_bytes(p.settled_leftover_bytes),
+            format_bytes(p.agent_tagged_bytes)
+        ));
+        if !p.growth_spikes.is_empty() {
+            out.push_str(&format!("  Growth Spikes ({}):\n", p.growth_spikes.len()));
+            for g in p.growth_spikes.iter().take(10) {
+                out.push_str(&format!(
+                    "    +{:>9}  {:16}  {:14}  {}\n",
+                    format_bytes(g.delta_bytes.max(0) as u64),
+                    g.origin.as_str(),
+                    g.agent.as_deref().unwrap_or("-"),
+                    g.path.display()
+                ));
+            }
+        }
+        if !p.nudges.is_empty() {
+            out.push_str(&format!("  Agent Nudges ({}):\n", p.nudges.len()));
+            for n in p.nudges.iter().take(10) {
+                out.push_str(&format!(
+                    "    [{}] {:18}  {:>10}  agent={:<14}  {}\n",
+                    n.status,
+                    n.trigger,
+                    format_bytes(n.size_bytes),
+                    n.agent.as_deref().unwrap_or("-"),
+                    n.path.display()
+                ));
+            }
+        }
+    }
+
     out
 }
 

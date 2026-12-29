@@ -445,6 +445,67 @@ fn default_tmp_min_mib() -> u64 {
     64
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NudgeMode {
+    Off,
+    #[default]
+    DryRun,
+    Notify,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_snapshots")]
+    pub max_snapshots: usize,
+    #[serde(default = "default_growth_alert_mib")]
+    pub growth_alert_mib: u64,
+    #[serde(default = "default_thread_soft_quota_gib")]
+    pub thread_soft_quota_gib: u64,
+    #[serde(default = "default_settled_leftover_gib")]
+    pub settled_leftover_gib: u64,
+    #[serde(default)]
+    pub nudge_mode: NudgeMode,
+    #[serde(default = "default_nudge_cooldown_hours")]
+    pub nudge_cooldown_hours: u64,
+}
+
+impl Default for ProvenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_snapshots: default_max_snapshots(),
+            growth_alert_mib: default_growth_alert_mib(),
+            thread_soft_quota_gib: default_thread_soft_quota_gib(),
+            settled_leftover_gib: default_settled_leftover_gib(),
+            nudge_mode: NudgeMode::DryRun,
+            nudge_cooldown_hours: default_nudge_cooldown_hours(),
+        }
+    }
+}
+
+fn default_max_snapshots() -> usize {
+    200
+}
+
+fn default_growth_alert_mib() -> u64 {
+    1024
+}
+
+fn default_thread_soft_quota_gib() -> u64 {
+    10
+}
+
+fn default_settled_leftover_gib() -> u64 {
+    2
+}
+
+fn default_nudge_cooldown_hours() -> u64 {
+    12
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     #[serde(default = "default_version")]
@@ -469,6 +530,8 @@ pub struct Policy {
     pub collectors: CollectorsConfig,
     #[serde(default)]
     pub radar: RadarConfig,
+    #[serde(default)]
+    pub provenance: ProvenanceConfig,
     #[serde(default = "default_unknown_large_mib")]
     pub unknown_large_mib: u64,
 }

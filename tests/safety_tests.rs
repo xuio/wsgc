@@ -87,6 +87,7 @@ fn base_policy(tmp: &Path, mode: Mode) -> Policy {
         external_queues: BTreeMap::new(),
         collectors: Default::default(),
         radar: Default::default(),
+        provenance: Default::default(),
         unknown_large_mib: 512,
     }
 }
@@ -805,4 +806,97 @@ fn radar_surfaces_unmanaged_bloat_and_excludes_personal_dirs() {
     assert!(prom.contains("wsgc_radar_unmanaged_bytes{zone=\"home\"}"));
     assert!(prom.contains("wsgc_radar_unmanaged_count{zone=\"home\"} 1"));
     assert!(!prom.contains("cutter-ci"));
+}
+
+#[test]
+fn provenance_tracks_ai_vs_human_growth_dry_run_nudges_and_hook_check() {
+    let tmp = TempDir::new().unwrap();
+
+    // Create a repo-local Codex worktree target (AI-attributed!) and a manual project target (human/unknown).
+    let ai_proj = tmp.path().join("projects/repo-a");
+    let ai_target = ai_proj.join(".codex-worktrees/lane-1/target");
+    std::fs::create_dir_all(&ai_target).unwrap();
+    std::fs::write(
+        ai_proj.join(".codex-worktrees/lane-1/Cargo.toml"),
+        "[package]\nname = \"lane\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ai_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(ai_target.join("a.bin"), vec![1u8; 1024 * 1024]).unwrap();
+
+    let human_proj = tmp.path().join("projects/manual-rust");
+    let human_target = human_proj.join("target");
+    std::fs::create_dir_all(&human_target).unwrap();
+    std::fs::write(human_proj.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+    std::fs::write(
+        human_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(human_target.join("b.bin"), vec![2u8; 512 * 1024]).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.provenance.enabled = true;
+    policy.provenance.growth_alert_mib = 1; // 1 MiB threshold for unit test
+    policy.provenance.thread_soft_quota_gib = 100;
+    policy.provenance.nudge_mode = wsgc::config::NudgeMode::DryRun;
+
+    // Scan 1: baseline snapshot.
+    let plan1 = build_plan(&policy).unwrap();
+    assert!(plan1.provenance.enabled);
+    assert_eq!(plan1.provenance.snapshot_count, 1);
+    assert!(plan1.provenance.ai_total_bytes >= 1024 * 1024);
+    assert!(plan1.provenance.human_total_bytes >= 512 * 1024);
+    assert_eq!(plan1.provenance.ai_growth_bytes, 0);
+
+    // Grow AI target by +2 MiB -> Scan 2 MUST detect a +2 MiB AI growth spike + dry-run nudge!
+    std::fs::write(ai_target.join("big.bin"), vec![3u8; 2 * 1024 * 1024]).unwrap();
+    let plan2 = build_plan(&policy).unwrap();
+    assert!(plan2.provenance.ai_growth_bytes >= 2 * 1024 * 1024);
+    assert_eq!(plan2.provenance.growth_spikes.len(), 1);
+    assert_eq!(plan2.provenance.nudges.len(), 1);
+    assert!(plan2.provenance.nudges[0].dry_run);
+    assert_eq!(plan2.provenance.nudges[0].trigger, "growth_spike");
+
+    // `hook_check` finds the active nudge for a CWD inside the AI worktree, and returns empty for unrelated CWDs!
+    let hits = wsgc::provenance::hook_check(&policy.state_dir, &ai_target);
+    assert_eq!(hits.len(), 1);
+    let misses = wsgc::provenance::hook_check(&policy.state_dir, &human_target);
+    assert!(misses.is_empty());
+
+    // Prometheus exposes provenance gauges with ZERO raw paths.
+    let prom = render_prometheus(&policy, &plan2);
+    assert!(prom.contains("wsgc_provenance_bytes{origin=\"ai_agent\"}"));
+    assert!(prom.contains("wsgc_provenance_growth_bytes{origin=\"ai_agent\"}"));
+    assert!(prom.contains("wsgc_provenance_pending_nudges 1"));
+    assert!(!prom.contains("lane-1"));
+}
+
+#[test]
+fn self_tag_enforces_root_boundaries_and_writes_cachedir_tag() {
+    let tmp = TempDir::new().unwrap();
+    let inside = tmp.path().join("projects/my-app/scratch-run-1");
+    let outside = tmp.path().join("outside-dir");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let policy = base_policy(tmp.path(), Mode::Report);
+
+    // Outside configured roots -> MUST BE REJECTED!
+    assert!(wsgc::provenance::self_tag_disposable(&policy, &outside, "nope", true).is_err());
+    // Root directory itself -> MUST BE REJECTED!
+    assert!(
+        wsgc::provenance::self_tag_disposable(&policy, &tmp.path().join("projects"), "nope", true)
+            .is_err()
+    );
+    // Inside configured root -> succeeds, writes standard CACHEDIR.TAG, records in SQLite!
+    let tagged =
+        wsgc::provenance::self_tag_disposable(&policy, &inside, "throwaway sim", true).unwrap();
+    assert!(tagged.join("CACHEDIR.TAG").is_file());
+    let recs = wsgc::provenance::list_records(&policy.state_dir, None).unwrap();
+    assert!(recs.iter().any(|r| r.path == tagged && r.agent_tagged_disposable));
 }
