@@ -1580,24 +1580,31 @@ fn evaluate_candidate(
 
     // SAFETY INVARIANT: Live process, T3, lease, and external-queue detectors are NEVER cached
     // and run BEFORE walking disk so actively-building directories skip expensive 100k-file walks!
+    let proc_verdict = proc_snap.check_path(target_path);
+    let ext_verdict = ext_queues.check_path(root_name, target_path);
+    let live_build_active = class.is_regenerable_cache()
+        && (proc_verdict.state == ActivityState::Active
+            || ext_verdict.state == ActivityState::Active);
+
     let mut verdicts = vec![
         t3_snap.check_path(target_path, is_worktree_removal),
-        proc_snap.check_path(target_path),
+        proc_verdict,
         lease_store.check_path(target_path, require_collected, require_lease_done),
-        ext_queues.check_path(root_name, target_path),
+        ext_verdict,
     ];
 
-    let known_active = verdicts.iter().any(|v| v.state == ActivityState::Active);
     let stats = match precomputed_stats {
         Some(s) => s,
         None => {
-            if known_active
+            if live_build_active
                 && let Some(mut cached_active) =
                     dir_cache.and_then(|dc| dc.get_recent_any(target_path, expected_dev, now.timestamp(), 900))
+                && cached_active.file_count >= 5_000
             {
-                // Active-build skip-walk: target is already vetoed as Active, so reuse recent
-                // cached size (~50ns) instead of walking churning compiler temp files, and clamp
-                // newest_mtime to `now` so idle_hours stays 0.0.
+                // Active-build skip-walk: a live OS process or remote build queue is actively
+                // compiling inside this huge (>=5k files) regenerable build cache, so reuse
+                // its recent cached size (~50ns) instead of walking churning compiler temp files,
+                // and clamp newest_mtime to `now` so idle_hours stays 0.0.
                 cached_active.newest_mtime_secs = now.timestamp();
                 cached_active
             } else {
