@@ -1,0 +1,80 @@
+# Example wsgc host policy (drive-agnostic: works on internal or external drives, macOS & Linux)
+# Default mode is "report" — 100% read-only until you explicitly switch to "quarantine" or "enforce".
+
+version = 1
+mode = "report" # "report" | "quarantine" | "enforce"
+
+# Paths that immediately halt mutation when present (e.g. UPS battery protection).
+ups_sentinels = [
+  "/run/xuio-ups-protection/workloads-blocked.json",
+  "/var/db/xuio-ups-shutdown/workloads-blocked.json",
+]
+
+# State directory for append-only audit journal and cooperative lease files (outside managed roots).
+state_dir = "~/.local/state/wsgc"
+
+[t3]
+enabled = true
+db_path = "~/.t3/userdata/statev2.sqlite"
+worktrees_dir = "~/.t3/worktrees"
+cli_bin = "t3"
+# Fail closed if any directory under ~/.t3/worktrees is missing from T3's v2 SQLite projection.
+require_worktree_canary = true
+
+[quarantine]
+dir_name = ".wsgc-quarantine"
+grace_hours = 168            # 7 days restorable via `wsgc restore <id>`
+max_bytes_per_run = 21474836480 # 20 GiB cap per run
+
+[volumes.dev]
+mount_point = "/Volumes/Dev"
+# Optional: bind to a specific APFS/btrfs/ext4 UUID so an unmounted/swapped drive is never confused.
+# uuid = "00000000-0000-0000-0000-000000000000"
+optional = true
+warn_free_percent = 15
+warn_free_gib = 50
+pressure_free_percent = 10
+pressure_free_gib = 25
+critical_free_percent = 5
+critical_free_gib = 10
+
+[roots.projects]
+volume = "dev"
+path = "/Volumes/Dev/projects"
+kind = "projects"
+allow_project_config = true
+budget_gib = 250
+
+[roots.projects.classes.build_cache]
+enabled = true
+idle_hours = 48
+action = "delete" # Verified regenerable caches (Cargo.toml + target/CACHEDIR.TAG, etc.)
+
+[roots.projects.classes.worktree_dehydrate]
+enabled = true
+idle_hours = 24
+action = "delete" # Strips ONLY regenerable build caches inside idle worktrees
+
+[roots.projects.classes.sim_output]
+enabled = false   # Simulation outputs are protected unless explicitly declared
+idle_hours = 168
+keep_last = 5
+action = "quarantine"
+require_collected = true
+
+[roots.projects.classes.worktree_prune]
+enabled = false   # Off by default; requires clean git + remote-reachable HEAD + settled T3 thread
+idle_hours = 336
+action = "quarantine"
+
+# Example pluggable external queue detector (e.g. a remote SSH dispatcher whose active jobs
+# live on another machine). If the controller host cannot be reached, wsgc fails closed.
+# [external_queues.fsq]
+# kind = "fsq"
+# host_alias = "m6"
+# jobs_dir = "~/.fsq/jobs"           # local path, or fetch via ssh_host below
+# ssh_host = "controller.local"
+# remote_jobs_dir = "~/.fsq/jobs"
+# timing_status_cmd = ["fsq", "status"]
+# protected_roots = ["spice"]
+# min_idle_hours_between_jobs = 48

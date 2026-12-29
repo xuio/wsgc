@@ -1,0 +1,24 @@
+# Optional repo-local `.wsgc.toml`
+# IMPORTANT: Repo-local configs can ONLY TIGHTEN host policy (add protections,
+# lengthen idle thresholds, narrow artifact globs). They can NEVER add roots,
+# enable disabled classes, or weaken safety gates.
+
+version = 1
+
+# Additional relative globs inside this project that wsgc must never touch.
+protect = [
+  "out/golden/**",
+  "bench/baselines/**",
+  "reference/**",
+]
+
+# Increase the minimum idle threshold for build caches in this repo (can only be >= host idle_hours).
+[build_cache]
+min_idle_hours = 72
+
+# Narrow declared simulation outputs (only active if host policy enables `sim_output` on this root).
+[[sim_output]]
+match = ["sim_runs/run-*"]
+keep_last = 10
+min_idle_hours = 168
+pin_markers = [".keep", "BASELINE.md"]

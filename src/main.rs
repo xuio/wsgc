@@ -1,0 +1,354 @@
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use wsgc::advise;
+use wsgc::config::Policy;
+use wsgc::detectors::lease;
+use wsgc::executor;
+use wsgc::planner;
+use wsgc::planner::explain;
+use wsgc::telemetry;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wsgc",
+    version,
+    about = "Deterministic, AI-aware workspace garbage collector for build caches, worktrees, and simulation outputs"
+)]
+struct Cli {
+    /// Path to host TOML policy file
+    #[arg(long, short, global = true, default_value = "/etc/wsgc/policy.toml")]
+    config: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Scan declared roots and print a read-only human or JSON summary
+    Scan {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a deterministic cleanup plan (read-only)
+    Plan {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain every safety verdict and block reason for a candidate ID
+    Explain {
+        candidate_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a scheduled scan + policy action (strictly read-only in mode="report")
+    Run {
+        #[arg(long)]
+        prometheus_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or purge expired items in same-volume quarantine
+    Quarantine {
+        #[command(subcommand)]
+        action: QuarantineCmd,
+    },
+    /// Atomically restore a quarantined item back to its original path
+    Restore { quarantine_id: String },
+    /// Manage cooperative workspace leases for remote/SSH worker queues
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCmd,
+    },
+    /// Export sanitized metadata for a tool-less AI advisor or validate its JSON response
+    Advise {
+        #[command(subcommand)]
+        action: AdviseCmd,
+    },
+    /// Render or atomically write Prometheus textfile metrics
+    Metrics {
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QuarantineCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    PurgeExpired,
+}
+
+#[derive(Debug, Subcommand)]
+enum LeaseCmd {
+    /// Hold a cooperative lease for the lifetime of a child command
+    Run {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long, default_value_t = 21600)]
+        ttl_seconds: i64,
+        #[arg(long)]
+        collected_on_success: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Hold a lease between jobs for a bounded TTL
+    Hold {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long, default_value_t = 21600)]
+        ttl_seconds: i64,
+    },
+    /// Mark active leases on a directory as explicitly finished
+    Done {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        collected: bool,
+    },
+    /// List recorded leases
+    List {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdviseCmd {
+    /// Export sanitized, content-free metadata with opaque candidate IDs
+    Export,
+    /// Deterministically validate an AI advisor JSON proposal against a fresh plan
+    Validate { proposal_file: PathBuf },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("wsgc error: {}", err);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
+    match cli.command {
+        Commands::Lease { action } => handle_lease(&cli.config, action),
+        other => {
+            let policy = Policy::load(&cli.config)?;
+            match other {
+                Commands::Scan { json } | Commands::Plan { json } => {
+                    let plan = planner::build_plan(&policy)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&plan)?);
+                    } else {
+                        print!("{}", explain::render_plan_summary(&plan));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Explain { candidate_id, json } => {
+                    let plan = planner::build_plan(&policy)?;
+                    let Some(cand) = plan.candidates.iter().find(|c| c.id == candidate_id) else {
+                        eprintln!("candidate '{}' not found in current scan", candidate_id);
+                        return Ok(ExitCode::from(1));
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(cand)?);
+                    } else {
+                        print!("{}", explain::render_candidate_explanation(cand));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Run {
+                    prometheus_out,
+                    json,
+                } => {
+                    let plan = planner::build_plan(&policy)?;
+                    let report = executor::apply_plan(&policy, &plan)?;
+                    if let Some(ref prom_path) = prometheus_out {
+                        telemetry::write_prometheus_atomic(&policy, &plan, prom_path)?;
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "plan": plan,
+                                "apply": report,
+                            }))?
+                        );
+                    } else {
+                        print!("{}", explain::render_plan_summary(&plan));
+                        println!(
+                            "\nApply summary (mode={:?}): applied={}, quarantined={}, deleted={}, skipped={}, race_aborted={}",
+                            report.mode,
+                            report.applied_count,
+                            explain::format_bytes(report.quarantined_bytes),
+                            explain::format_bytes(report.deleted_bytes),
+                            report.skipped_count,
+                            report.race_aborted_count,
+                        );
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Quarantine { action } => match action {
+                    QuarantineCmd::List { json } => {
+                        let items = executor::list_quarantine(&policy)?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&items)?);
+                        } else if items.is_empty() {
+                            println!("Quarantine is empty.");
+                        } else {
+                            for m in items {
+                                println!(
+                                    "{}  {:>10}  purge_after={}  {}",
+                                    m.quarantine_id,
+                                    explain::format_bytes(m.size_bytes),
+                                    m.purge_after,
+                                    m.original_path.display()
+                                );
+                            }
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    QuarantineCmd::PurgeExpired => {
+                        let (count, bytes) = executor::purge_expired_quarantine(&policy)?;
+                        println!(
+                            "Purged {} expired quarantine item(s) ({}).",
+                            count,
+                            explain::format_bytes(bytes)
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
+                Commands::Restore { quarantine_id } => {
+                    let restored = executor::restore_quarantine(&policy, &quarantine_id)?;
+                    println!("Restored {} to {}", quarantine_id, restored.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Advise { action } => match action {
+                    AdviseCmd::Export => {
+                        let plan = planner::build_plan(&policy)?;
+                        let exported = advise::export_sanitized(&plan);
+                        println!("{}", serde_json::to_string_pretty(&exported)?);
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    AdviseCmd::Validate { proposal_file } => {
+                        let plan = planner::build_plan(&policy)?;
+                        let raw = std::fs::read_to_string(&proposal_file).map_err(|source| {
+                            wsgc::error::WsgcError::Io {
+                                path: proposal_file,
+                                source,
+                            }
+                        })?;
+                        let validated = advise::validate_proposal(&plan, &raw)?;
+                        println!("{}", serde_json::to_string_pretty(&validated)?);
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
+                Commands::Metrics { output } => {
+                    let plan = planner::build_plan(&policy)?;
+                    if let Some(out_path) = output {
+                        telemetry::write_prometheus_atomic(&policy, &plan, &out_path)?;
+                    } else {
+                        print!("{}", telemetry::render_prometheus(&policy, &plan));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Lease { .. } => unreachable!(),
+            }
+        }
+    }
+}
+
+fn resolve_state_dir(config: &Path, override_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(d) = override_dir {
+        return wsgc::config::expand_tilde(&d);
+    }
+    if let Ok(p) = Policy::load(config) {
+        return p.state_dir;
+    }
+    wsgc::config::expand_tilde(&PathBuf::from("~/.local/state/wsgc"))
+}
+
+fn handle_lease(config: &Path, action: LeaseCmd) -> wsgc::error::Result<ExitCode> {
+    match action {
+        LeaseCmd::Run {
+            state_dir,
+            dir,
+            owner,
+            ttl_seconds,
+            collected_on_success,
+            command,
+        } => {
+            let sd = resolve_state_dir(config, state_dir);
+            let code = lease::run_with_lease(
+                &sd,
+                &dir,
+                &owner,
+                ttl_seconds,
+                collected_on_success,
+                &command,
+            )?;
+            Ok(ExitCode::from((code & 0xff) as u8))
+        }
+        LeaseCmd::Hold {
+            state_dir,
+            dir,
+            owner,
+            ttl_seconds,
+        } => {
+            let sd = resolve_state_dir(config, state_dir);
+            let rec = lease::create_hold_lease(&sd, &dir, &owner, ttl_seconds, None)?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        LeaseCmd::Done {
+            state_dir,
+            dir,
+            collected,
+        } => {
+            let sd = resolve_state_dir(config, state_dir);
+            let n = lease::mark_lease_done(&sd, &dir, collected)?;
+            println!("Marked {} lease(s) done (collected={}).", n, collected);
+            Ok(ExitCode::SUCCESS)
+        }
+        LeaseCmd::List { state_dir, json } => {
+            let sd = resolve_state_dir(config, state_dir);
+            let store = lease::LeaseStore::load(&sd);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&store.leases)?);
+            } else if store.leases.is_empty() {
+                println!("No leases recorded in {}", store.dir.display());
+            } else {
+                for l in store.leases {
+                    println!(
+                        "{}  owner={}  done={}  collected={}  expires={}  {}",
+                        l.id,
+                        l.owner,
+                        l.done,
+                        l.collected,
+                        l.expires_at,
+                        l.path.display()
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

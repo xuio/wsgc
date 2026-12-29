@@ -1,0 +1,660 @@
+pub mod explain;
+
+use crate::config::project::ProjectConfig;
+use crate::config::{ArtifactClass, ClassAction, Policy, RootConfig, RootKind};
+use crate::detectors::external_queue::ExternalQueuesSnapshot;
+use crate::detectors::git;
+use crate::detectors::lease::LeaseStore;
+use crate::detectors::process::ProcessSnapshot;
+use crate::detectors::t3::T3Snapshot;
+use crate::detectors::{ActivityState, DetectorHealth, DetectorVerdict, aggregate_verdicts};
+use crate::error::Result;
+use crate::fs::volume::{VolumeStatus, inspect_volume};
+use crate::fs::{
+    DirStats, FileIdentity, is_hard_denied_path, measure_directory, sanitize_basename,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: String,
+    pub root: String,
+    pub volume: String,
+    pub path: PathBuf,
+    pub sanitized_name: String,
+    pub class: ArtifactClass,
+    pub identity: FileIdentity,
+    pub stats: DirStats,
+    pub idle_hours: f64,
+    pub required_idle_hours: u64,
+    pub intended_action: ClassAction,
+    pub eligible: bool,
+    pub verdicts: Vec<DetectorVerdict>,
+    pub block_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootSummary {
+    pub name: String,
+    pub volume: String,
+    pub path: PathBuf,
+    pub skipped_reason: Option<String>,
+    pub total_candidate_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub unknown_large_bytes: u64,
+    pub budget_bytes: Option<u64>,
+    pub over_budget: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub schema: u32,
+    pub plan_id: String,
+    pub created_at: DateTime<Utc>,
+    pub mode: crate::config::Mode,
+    pub ups_blocked: bool,
+    pub timing_lease_veto: Option<String>,
+    pub detectors: Vec<DetectorHealth>,
+    pub volumes: BTreeMap<String, VolumeStatus>,
+    pub roots: Vec<RootSummary>,
+    pub candidates: Vec<Candidate>,
+}
+
+pub fn build_plan(policy: &Policy) -> Result<Plan> {
+    let now = Utc::now();
+    let plan_id = format!("plan-{}", now.format("%Y%m%dT%H%M%SZ"));
+
+    let ups_blocked = policy.ups_sentinels.iter().any(|p| p.exists());
+
+    // Capture all detector snapshots up front.
+    let t3_snap = T3Snapshot::load(&policy.t3);
+    let proc_snap = ProcessSnapshot::capture();
+    let lease_store = LeaseStore::load(&policy.state_dir);
+    let ext_queues = ExternalQueuesSnapshot::load_all(&policy.external_queues);
+
+    let timing_lease_veto = ext_queues.timing_lease_veto();
+
+    let mut detectors = vec![t3_snap.health(), proc_snap.health(), lease_store.health()];
+    detectors.extend(ext_queues.health());
+
+    let mut volumes = BTreeMap::new();
+    for (vname, vcfg) in &policy.volumes {
+        volumes.insert(vname.clone(), inspect_volume(vname, vcfg)?);
+    }
+
+    let mut roots_summary = Vec::new();
+    let mut candidates = Vec::new();
+    let mut next_id = 1usize;
+
+    for (rname, rcfg) in &policy.roots {
+        let vol = &volumes[&rcfg.volume];
+        if !vol.mounted || !vol.uuid_matched {
+            roots_summary.push(RootSummary {
+                name: rname.clone(),
+                volume: rcfg.volume.clone(),
+                path: rcfg.path.clone(),
+                skipped_reason: vol
+                    .reason
+                    .clone()
+                    .or_else(|| Some("volume unavailable or UUID mismatch".into())),
+                total_candidate_bytes: 0,
+                reclaimable_bytes: 0,
+                unknown_large_bytes: 0,
+                budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                over_budget: false,
+            });
+            continue;
+        }
+        if !rcfg.path.is_dir() {
+            roots_summary.push(RootSummary {
+                name: rname.clone(),
+                volume: rcfg.volume.clone(),
+                path: rcfg.path.clone(),
+                skipped_reason: Some(format!(
+                    "root directory {} does not exist",
+                    rcfg.path.display()
+                )),
+                total_candidate_bytes: 0,
+                reclaimable_bytes: 0,
+                unknown_large_bytes: 0,
+                budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                over_budget: false,
+            });
+            continue;
+        }
+
+        let expected_dev = match std::fs::symlink_metadata(&rcfg.path) {
+            Ok(m) if !m.file_type().is_symlink() => m.dev(),
+            _ => {
+                roots_summary.push(RootSummary {
+                    name: rname.clone(),
+                    volume: rcfg.volume.clone(),
+                    path: rcfg.path.clone(),
+                    skipped_reason: Some("root path is a symlink or unreadable".into()),
+                    total_candidate_bytes: 0,
+                    reclaimable_bytes: 0,
+                    unknown_large_bytes: 0,
+                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                    over_budget: false,
+                });
+                continue;
+            }
+        };
+
+        let root_cands = scan_root(
+            policy,
+            rname,
+            rcfg,
+            expected_dev,
+            now,
+            &t3_snap,
+            &proc_snap,
+            &lease_store,
+            &ext_queues,
+            &mut next_id,
+        )?;
+
+        let total_candidate_bytes: u64 = root_cands.iter().map(|c| c.stats.total_bytes).sum();
+        let reclaimable_bytes: u64 = root_cands
+            .iter()
+            .filter(|c| c.eligible && c.intended_action != ClassAction::Report)
+            .map(|c| c.stats.total_bytes)
+            .sum();
+        let unknown_large_bytes: u64 = root_cands
+            .iter()
+            .filter(|c| c.class == ArtifactClass::UnknownLarge)
+            .map(|c| c.stats.total_bytes)
+            .sum();
+        let budget_bytes = rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024);
+        let over_budget = budget_bytes
+            .map(|b| total_candidate_bytes > b)
+            .unwrap_or(false);
+
+        roots_summary.push(RootSummary {
+            name: rname.clone(),
+            volume: rcfg.volume.clone(),
+            path: rcfg.path.clone(),
+            skipped_reason: None,
+            total_candidate_bytes,
+            reclaimable_bytes,
+            unknown_large_bytes,
+            budget_bytes,
+            over_budget,
+        });
+
+        candidates.extend(root_cands);
+    }
+
+    // Sort deterministically: largest first within each root.
+    candidates.sort_by(|a, b| {
+        b.stats
+            .total_bytes
+            .cmp(&a.stats.total_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok(Plan {
+        schema: 1,
+        plan_id,
+        created_at: now,
+        mode: policy.mode,
+        ups_blocked,
+        timing_lease_veto,
+        detectors,
+        volumes,
+        roots: roots_summary,
+        candidates,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_root(
+    policy: &Policy,
+    root_name: &str,
+    rcfg: &RootConfig,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    lease_store: &LeaseStore,
+    ext_queues: &ExternalQueuesSnapshot,
+    next_id: &mut usize,
+) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(&rcfg.path) {
+        Ok(e) => e,
+        Err(_) => return Ok(out),
+    };
+
+    let queue_min_idle = ext_queues.min_idle_hours_for_root(root_name);
+    let unknown_threshold_bytes = policy.unknown_large_mib * 1024 * 1024;
+
+    for entry in entries.flatten() {
+        let proj_dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&proj_dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name == policy.quarantine.dir_name || is_hard_denied_path(&proj_dir) {
+            continue;
+        }
+        if !rcfg.opt_in_subdirs.is_empty() && !rcfg.opt_in_subdirs.iter().any(|o| o == &dir_name) {
+            continue;
+        }
+
+        let proj_cfg = if rcfg.allow_project_config {
+            ProjectConfig::load_optional(&proj_dir).ok().flatten()
+        } else {
+            None
+        };
+        let eff = ProjectConfig::tighten(proj_cfg.as_ref(), &rcfg.protect, &rcfg.classes)?;
+
+        // If the entire project dir is protected by host/project glob, skip it.
+        if eff.protect_globs.is_match(&dir_name) {
+            continue;
+        }
+
+        let is_linked_wt = rcfg.kind == RootKind::Worktrees || proj_dir.join(".git").is_file();
+
+        // 1. Discover marker-verified regenerable build caches inside this project/worktree.
+        let cache_class = if is_linked_wt {
+            ArtifactClass::WorktreeDehydrate
+        } else {
+            ArtifactClass::BuildCache
+        };
+
+        let mut discovered_any = false;
+        let cache_dirs = find_verified_build_caches(&proj_dir, expected_dev);
+        for cache_path in cache_dirs {
+            let rel = cache_path
+                .strip_prefix(&proj_dir)
+                .unwrap_or(&cache_path)
+                .to_string_lossy();
+            if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(&cache_path) {
+                continue;
+            }
+            discovered_any = true;
+            let cp = rcfg.classes.get(&cache_class);
+            let enabled = cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
+            let req_idle = cp
+                .map(|c| c.idle_hours)
+                .unwrap_or(48)
+                .max(eff.build_cache_idle_hours)
+                .max(queue_min_idle);
+            let action = if enabled {
+                cp.map(|c| c.action).unwrap_or(ClassAction::Report)
+            } else {
+                ClassAction::Report
+            };
+
+            if let Ok(cand) = evaluate_candidate(
+                next_id,
+                root_name,
+                &rcfg.volume,
+                &cache_path,
+                &proj_dir,
+                cache_class,
+                expected_dev,
+                now,
+                req_idle,
+                action,
+                enabled,
+                false,
+                rcfg.require_lease,
+                false,
+                t3_snap,
+                proc_snap,
+                lease_store,
+                ext_queues,
+            ) {
+                out.push(cand);
+            }
+        }
+
+        // 2. Declared simulation outputs (ONLY when explicitly enabled by host AND matched by globs).
+        if let Some(sim_cp) = rcfg.classes.get(&ArtifactClass::SimOutput)
+            && sim_cp.enabled
+        {
+            let mut sim_matches = find_declared_sim_outputs(
+                &proj_dir,
+                expected_dev,
+                &sim_cp.patterns,
+                &eff.sim_rules,
+            );
+            // Sort newest first so we preserve `keep_last` newest runs unconditionally.
+            sim_matches.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep_n = sim_cp
+                .keep_last
+                .max(eff.sim_rules.iter().map(|r| r.keep_last).max().unwrap_or(0));
+
+            for (idx, (sim_path, _mtime)) in sim_matches.into_iter().enumerate() {
+                if idx < keep_n {
+                    continue; // Newest keep_last runs are strictly preserved.
+                }
+                let rel = sim_path
+                    .strip_prefix(&proj_dir)
+                    .unwrap_or(&sim_path)
+                    .to_string_lossy();
+                if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(&sim_path) {
+                    continue;
+                }
+                if has_pin_marker(&sim_path, &sim_cp.pin_markers) {
+                    continue;
+                }
+                discovered_any = true;
+                let req_idle = sim_cp.idle_hours.max(queue_min_idle);
+                if let Ok(cand) = evaluate_candidate(
+                    next_id,
+                    root_name,
+                    &rcfg.volume,
+                    &sim_path,
+                    &proj_dir,
+                    ArtifactClass::SimOutput,
+                    expected_dev,
+                    now,
+                    req_idle,
+                    sim_cp.action,
+                    true,
+                    false,
+                    rcfg.require_lease || sim_cp.require_lease_done,
+                    sim_cp.require_collected,
+                    t3_snap,
+                    proc_snap,
+                    lease_store,
+                    ext_queues,
+                ) {
+                    out.push(cand);
+                }
+            }
+        }
+
+        // 3. Worktree pruning (Phase 2 — only on linked worktrees, off by default).
+        if is_linked_wt
+            && let Some(wt_cp) = rcfg.classes.get(&ArtifactClass::WorktreePrune)
+            && wt_cp.enabled
+        {
+            discovered_any = true;
+            let req_idle = wt_cp.idle_hours.max(queue_min_idle);
+            if let Ok(cand) = evaluate_candidate(
+                next_id,
+                root_name,
+                &rcfg.volume,
+                &proj_dir,
+                &proj_dir,
+                ArtifactClass::WorktreePrune,
+                expected_dev,
+                now,
+                req_idle,
+                wt_cp.action,
+                true,
+                true,
+                rcfg.require_lease,
+                false,
+                t3_snap,
+                proc_snap,
+                lease_store,
+                ext_queues,
+            ) {
+                out.push(cand);
+            }
+        }
+
+        // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
+        if !discovered_any
+            && let Ok(stats) = measure_directory(&proj_dir, expected_dev)
+            && stats.total_bytes >= unknown_threshold_bytes
+            && let Ok(identity) = FileIdentity::capture(&proj_dir)
+        {
+            let id = format!("cand_{:04}", *next_id);
+            *next_id += 1;
+            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+            out.push(Candidate {
+                id,
+                root: root_name.to_string(),
+                volume: rcfg.volume.clone(),
+                path: proj_dir.clone(),
+                sanitized_name: sanitize_basename(&proj_dir),
+                class: ArtifactClass::UnknownLarge,
+                identity,
+                stats,
+                idle_hours,
+                required_idle_hours: u64::MAX,
+                intended_action: ClassAction::Report,
+                eligible: false,
+                verdicts: Vec::new(),
+                block_reasons: vec![
+                    "unclassified large directory (report/advise-only; never auto-cleaned)".into(),
+                ],
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate(
+    next_id: &mut usize,
+    root_name: &str,
+    volume_name: &str,
+    target_path: &Path,
+    parent_project: &Path,
+    class: ArtifactClass,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    required_idle_hours: u64,
+    intended_action: ClassAction,
+    class_enabled: bool,
+    is_worktree_removal: bool,
+    require_lease_done: bool,
+    require_collected: bool,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    lease_store: &LeaseStore,
+    ext_queues: &ExternalQueuesSnapshot,
+) -> Result<Candidate> {
+    let identity = FileIdentity::capture(target_path)?;
+    let stats = measure_directory(target_path, expected_dev)?;
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+
+    let mut verdicts = vec![
+        t3_snap.check_path(target_path, is_worktree_removal),
+        proc_snap.check_path(target_path),
+        lease_store.check_path(target_path, require_collected, require_lease_done),
+        ext_queues.check_path(root_name, target_path),
+    ];
+
+    if is_worktree_removal {
+        verdicts.push(git::verdict_for_worktree_prune(parent_project));
+    } else {
+        verdicts.push(git::verdict_for_cache_dehydration(parent_project));
+    }
+
+    let mut block_reasons = Vec::new();
+    if !class_enabled {
+        block_reasons.push(format!("class '{}' is disabled by policy", class.as_str()));
+    }
+    if idle_hours < required_idle_hours as f64 {
+        block_reasons.push(format!(
+            "idle {:.1}h is below required {}h",
+            idle_hours, required_idle_hours
+        ));
+    }
+    if stats.file_count == 0 && stats.total_bytes == 0 {
+        block_reasons.push("empty directory (skipped to avoid racing job setup)".into());
+    }
+    for v in &verdicts {
+        if v.state != ActivityState::Idle {
+            block_reasons.push(format!(
+                "{}: [{}] {}",
+                v.detector,
+                match v.state {
+                    ActivityState::Active => "active",
+                    ActivityState::Unknown => "unknown",
+                    ActivityState::Idle => "idle",
+                },
+                v.reason
+            ));
+        }
+    }
+
+    let agg = aggregate_verdicts(&verdicts);
+    let eligible = class_enabled
+        && agg == ActivityState::Idle
+        && idle_hours >= required_idle_hours as f64
+        && (stats.file_count > 0 || stats.total_bytes > 0);
+
+    let id = format!("cand_{:04}", *next_id);
+    *next_id += 1;
+
+    Ok(Candidate {
+        id,
+        root: root_name.to_string(),
+        volume: volume_name.to_string(),
+        path: target_path.to_path_buf(),
+        sanitized_name: sanitize_basename(target_path),
+        class,
+        identity,
+        stats,
+        idle_hours,
+        required_idle_hours,
+        intended_action,
+        eligible,
+        verdicts,
+        block_reasons,
+    })
+}
+
+/// Discover ONLY marker-verified regenerable build caches inside a project directory.
+/// Never matches arbitrary folders without sibling project manifest + cache evidence.
+fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+
+    // 1. Rust Cargo `target/` — requires sibling Cargo.toml AND cache marker inside target/.
+    let target = proj_dir.join("target");
+    if proj_dir.join("Cargo.toml").is_file()
+        && is_same_dev_dir(&target, expected_dev)
+        && (target.join("CACHEDIR.TAG").is_file()
+            || target.join(".rustc_info.json").is_file()
+            || target.join("debug").is_dir()
+            || target.join("release").is_dir())
+    {
+        found.push(target);
+    }
+
+    // 2. Node `node_modules/` — requires sibling package.json AND a lockfile so it is 100% reproducible.
+    let node_modules = proj_dir.join("node_modules");
+    let has_node_lock = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+    ]
+    .iter()
+    .any(|f| proj_dir.join(f).is_file());
+    if proj_dir.join("package.json").is_file()
+        && has_node_lock
+        && is_same_dev_dir(&node_modules, expected_dev)
+    {
+        found.push(node_modules);
+    }
+
+    // 3. Python `.venv/` — requires sibling pyproject.toml or requirements.txt + pyvenv.cfg inside.
+    let venv = proj_dir.join(".venv");
+    if (proj_dir.join("pyproject.toml").is_file() || proj_dir.join("requirements.txt").is_file())
+        && is_same_dev_dir(&venv, expected_dev)
+        && venv.join("pyvenv.cfg").is_file()
+    {
+        found.push(venv);
+    }
+
+    // 4. Web build caches `.next/`, `.turbo/` when sibling package.json exists.
+    if proj_dir.join("package.json").is_file() {
+        for sub in [".next", ".turbo"] {
+            let p = proj_dir.join(sub);
+            if is_same_dev_dir(&p, expected_dev) {
+                found.push(p);
+            }
+        }
+    }
+
+    found
+}
+
+fn find_declared_sim_outputs(
+    proj_dir: &Path,
+    expected_dev: u64,
+    host_patterns: &[String],
+    project_rules: &[crate::config::project::ProjectSimOutputRule],
+) -> Vec<(PathBuf, i64)> {
+    let mut patterns: Vec<String> = Vec::new();
+    if !project_rules.is_empty() {
+        for r in project_rules {
+            patterns.extend(r.r#match.iter().cloned());
+        }
+    } else {
+        patterns.extend(host_patterns.iter().cloned());
+    }
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut builder = globset::GlobSetBuilder::new();
+    for p in &patterns {
+        if let Ok(g) = globset::Glob::new(p) {
+            builder.add(g);
+        }
+    }
+    let Ok(globs) = builder.build() else {
+        return Vec::new();
+    };
+
+    // Match depth 1..=2 subdirectories inside proj_dir without following symlinks.
+    let mut matches = Vec::new();
+    for entry in jwalk::WalkDir::new(proj_dir)
+        .max_depth(2)
+        .min_depth(1)
+        .follow_links(false)
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type.is_dir() || entry.file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if !is_same_dev_dir(&path, expected_dev) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(proj_dir) else {
+            continue;
+        };
+        if globs.is_match(rel)
+            && let Ok(m) = std::fs::symlink_metadata(&path)
+        {
+            matches.push((path, m.mtime()));
+        }
+    }
+    matches
+}
+
+fn has_pin_marker(dir: &Path, markers: &[String]) -> bool {
+    if dir.join(".keep").exists() {
+        return true;
+    }
+    markers.iter().any(|m| dir.join(m).exists())
+}
+
+fn is_same_dev_dir(path: &Path, expected_dev: u64) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink() && m.dev() == expected_dev)
+        .unwrap_or(false)
+}

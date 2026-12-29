@@ -1,0 +1,377 @@
+pub mod project;
+
+use crate::error::{Result, WsgcError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Report,
+    Quarantine,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactClass {
+    BuildCache,
+    WorktreeDehydrate,
+    SimOutput,
+    WorktreePrune,
+    UnknownLarge,
+}
+
+impl ArtifactClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BuildCache => "build_cache",
+            Self::WorktreeDehydrate => "worktree_dehydrate",
+            Self::SimOutput => "sim_output",
+            Self::WorktreePrune => "worktree_prune",
+            Self::UnknownLarge => "unknown_large",
+        }
+    }
+
+    pub fn is_regenerable_cache(&self) -> bool {
+        matches!(self, Self::BuildCache | Self::WorktreeDehydrate)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassAction {
+    #[default]
+    Report,
+    Quarantine,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RootKind {
+    #[default]
+    Projects,
+    Worktrees,
+    WorkerPool,
+    Caches,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Policy {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub ups_sentinels: Vec<PathBuf>,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+    #[serde(default)]
+    pub t3: T3Config,
+    #[serde(default)]
+    pub quarantine: QuarantineConfig,
+    #[serde(default)]
+    pub volumes: BTreeMap<String, VolumeConfig>,
+    #[serde(default)]
+    pub roots: BTreeMap<String, RootConfig>,
+    #[serde(default)]
+    pub external_queues: BTreeMap<String, ExternalQueueConfig>,
+    #[serde(default = "default_unknown_large_mib")]
+    pub unknown_large_mib: u64,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_state_dir() -> PathBuf {
+    PathBuf::from("~/.local/state/wsgc")
+}
+
+fn default_unknown_large_mib() -> u64 {
+    512
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3Config {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_t3_db")]
+    pub db_path: PathBuf,
+    #[serde(default = "default_t3_worktrees")]
+    pub worktrees_dir: PathBuf,
+    #[serde(default = "default_t3_cli")]
+    pub cli_bin: String,
+    #[serde(default = "default_true")]
+    pub require_worktree_canary: bool,
+}
+
+impl Default for T3Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db_path: default_t3_db(),
+            worktrees_dir: default_t3_worktrees(),
+            cli_bin: default_t3_cli(),
+            require_worktree_canary: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_t3_db() -> PathBuf {
+    PathBuf::from("~/.t3/userdata/statev2.sqlite")
+}
+
+fn default_t3_worktrees() -> PathBuf {
+    PathBuf::from("~/.t3/worktrees")
+}
+
+fn default_t3_cli() -> String {
+    "t3".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineConfig {
+    #[serde(default = "default_quarantine_dir_name")]
+    pub dir_name: String,
+    #[serde(default = "default_grace_hours")]
+    pub grace_hours: u64,
+    #[serde(default = "default_max_bytes_per_run")]
+    pub max_bytes_per_run: u64,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            dir_name: default_quarantine_dir_name(),
+            grace_hours: default_grace_hours(),
+            max_bytes_per_run: default_max_bytes_per_run(),
+        }
+    }
+}
+
+fn default_quarantine_dir_name() -> String {
+    ".wsgc-quarantine".to_string()
+}
+
+fn default_grace_hours() -> u64 {
+    168
+}
+
+fn default_max_bytes_per_run() -> u64 {
+    20 * 1024 * 1024 * 1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeConfig {
+    pub mount_point: PathBuf,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default = "default_warn_pct")]
+    pub warn_free_percent: f64,
+    #[serde(default = "default_warn_gib")]
+    pub warn_free_gib: u64,
+    #[serde(default = "default_pressure_pct")]
+    pub pressure_free_percent: f64,
+    #[serde(default = "default_pressure_gib")]
+    pub pressure_free_gib: u64,
+    #[serde(default = "default_critical_pct")]
+    pub critical_free_percent: f64,
+    #[serde(default = "default_critical_gib")]
+    pub critical_free_gib: u64,
+}
+
+fn default_warn_pct() -> f64 {
+    15.0
+}
+fn default_warn_gib() -> u64 {
+    50
+}
+fn default_pressure_pct() -> f64 {
+    10.0
+}
+fn default_pressure_gib() -> u64 {
+    25
+}
+fn default_critical_pct() -> f64 {
+    5.0
+}
+fn default_critical_gib() -> u64 {
+    10
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootConfig {
+    pub volume: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub kind: RootKind,
+    #[serde(default = "default_true")]
+    pub allow_project_config: bool,
+    #[serde(default)]
+    pub budget_gib: Option<u64>,
+    #[serde(default)]
+    pub require_lease: bool,
+    #[serde(default)]
+    pub protect: Vec<String>,
+    #[serde(default)]
+    pub opt_in_subdirs: Vec<String>,
+    #[serde(default)]
+    pub classes: BTreeMap<ArtifactClass, ClassPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_idle_hours")]
+    pub idle_hours: u64,
+    #[serde(default)]
+    pub action: ClassAction,
+    #[serde(default)]
+    pub keep_last: usize,
+    #[serde(default)]
+    pub require_collected: bool,
+    #[serde(default)]
+    pub require_lease_done: bool,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub pin_markers: Vec<String>,
+}
+
+fn default_idle_hours() -> u64 {
+    48
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalQueueConfig {
+    pub kind: String, // e.g. "fsq"
+    pub host_alias: String,
+    #[serde(default)]
+    pub jobs_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub remote_jobs_dir: Option<String>,
+    #[serde(default)]
+    pub timing_status_cmd: Vec<String>,
+    #[serde(default)]
+    pub protected_roots: Vec<String>,
+    #[serde(default = "default_queue_idle")]
+    pub min_idle_hours_between_jobs: u64,
+}
+
+fn default_queue_idle() -> u64 {
+    48
+}
+
+impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|source| WsgcError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut policy: Policy = toml::from_str(&raw)?;
+        policy.expand_paths();
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let mut policy: Policy = toml::from_str(raw)?;
+        policy.expand_paths();
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    fn expand_paths(&mut self) {
+        self.state_dir = expand_tilde(&self.state_dir);
+        self.t3.db_path = expand_tilde(&self.t3.db_path);
+        self.t3.worktrees_dir = expand_tilde(&self.t3.worktrees_dir);
+        for s in &mut self.ups_sentinels {
+            *s = expand_tilde(s);
+        }
+        for v in self.volumes.values_mut() {
+            v.mount_point = expand_tilde(&v.mount_point);
+        }
+        for r in self.roots.values_mut() {
+            r.path = expand_tilde(&r.path);
+        }
+        for q in self.external_queues.values_mut() {
+            if let Some(ref mut d) = q.jobs_dir {
+                *d = expand_tilde(d);
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(WsgcError::Config(format!(
+                "unsupported policy version {} (expected 1)",
+                self.version
+            )));
+        }
+        if self.quarantine.dir_name.contains('/') || self.quarantine.dir_name.is_empty() {
+            return Err(WsgcError::Config(
+                "quarantine.dir_name must be a single directory name".into(),
+            ));
+        }
+        for (name, root) in &self.roots {
+            if !self.volumes.contains_key(&root.volume) {
+                return Err(WsgcError::Config(format!(
+                    "root '{}' references unknown volume '{}'",
+                    name, root.volume
+                )));
+            }
+            if !root.path.is_absolute() {
+                return Err(WsgcError::Config(format!(
+                    "root '{}' path must be absolute: {}",
+                    name,
+                    root.path.display()
+                )));
+            }
+            if root.path == Path::new("/") || crate::fs::is_hard_denied_root(&root.path) {
+                return Err(WsgcError::SafetyViolation(format!(
+                    "root '{}' points to a hard-denied system/user-critical path: {}",
+                    name,
+                    root.path.display()
+                )));
+            }
+            // Non-cache classes must NEVER use direct Delete without quarantine.
+            for (class, cp) in &root.classes {
+                if !class.is_regenerable_cache() && cp.action == ClassAction::Delete {
+                    return Err(WsgcError::SafetyViolation(format!(
+                        "root '{}' class '{}' cannot use direct 'delete'; use 'quarantine' or 'report'",
+                        name,
+                        class.as_str()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if s == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    path.to_path_buf()
+}
