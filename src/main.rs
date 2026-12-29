@@ -160,6 +160,17 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Run the hardened read-only Linux fanotify dirty-directory journal daemon
+    FsJournal {
+        #[arg(long, default_value = "/")]
+        mount: PathBuf,
+        #[arg(long, default_value = "/run/wsgc-root-telemetry/dirty-dirs.json")]
+        output: PathBuf,
+        #[arg(long, default_value_t = 8192)]
+        max_events: usize,
+        #[arg(long, default_value_t = 500)]
+        flush_ms: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -258,6 +269,15 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
     match cli.command {
+        Commands::FsJournal {
+            mount,
+            output,
+            max_events,
+            flush_ms,
+        } => {
+            wsgc::fs::fanotify_daemon::run_fs_journal(&mount, &output, max_events, flush_ms)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Lease { action } => handle_lease(&cli.config, action),
         Commands::HookCheck { cwd, json } => {
             let sd = resolve_state_dir(&cli.config, None);
@@ -629,7 +649,9 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                Commands::Lease { .. } | Commands::HookCheck { .. } => unreachable!(),
+                Commands::Lease { .. }
+                | Commands::HookCheck { .. }
+                | Commands::FsJournal { .. } => unreachable!(),
             }
         }
     }

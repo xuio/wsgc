@@ -9,11 +9,13 @@ use crate::detectors::process::ProcessSnapshot;
 use crate::detectors::t3::T3Snapshot;
 use crate::detectors::{ActivityState, DetectorHealth, DetectorVerdict, aggregate_verdicts};
 use crate::error::Result;
+use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::volume::{VolumeStatus, inspect_volume};
 use crate::fs::{
     CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS,
     DirSizeCache, DirStats, FileIdentity, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
-    git_worktree_mtimes, is_hard_denied_path, measure_directory_cached, sanitize_basename,
+    git_worktree_mtimes, is_hard_denied_path, measure_directory_cached_with_delta,
+    sanitize_basename,
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
@@ -86,41 +88,111 @@ pub fn build_plan_with_profile(
 
     let ups_blocked = policy.ups_sentinels.iter().any(|p| p.exists());
 
-    // Capture all detector snapshots up front.
-    let t3_snap = T3Snapshot::load(&policy.t3);
-    let proc_snap = ProcessSnapshot::capture();
-    let lease_store = LeaseStore::load(&policy.state_dir);
-    let ext_queues = ExternalQueuesSnapshot::load_all(&policy.external_queues);
     let dir_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
+
+    let mut watch_roots: Vec<PathBuf> = Vec::new();
+    for v in policy.volumes.values() {
+        watch_roots.push(v.mount_point.clone());
+    }
+    for r in policy.roots.values() {
+        watch_roots.push(r.path.clone());
+    }
+    for z in &policy.radar.zones {
+        watch_roots.push(z.path.clone());
+    }
+    for d in &policy.collectors.dedup.dirs {
+        watch_roots.push(d.clone());
+    }
+    for d in &policy.collectors.tmp_scratch.dirs {
+        watch_roots.push(d.clone());
+    }
+
+    // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
+    let (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta) =
+        std::thread::scope(|s| {
+            let h_t3 = s.spawn(|| T3Snapshot::load(&policy.t3));
+            let h_proc = s.spawn(ProcessSnapshot::capture);
+            let h_ext = s.spawn(|| ExternalQueuesSnapshot::load_all(&policy.external_queues));
+            let h_vols = s.spawn(|| -> Result<BTreeMap<String, VolumeStatus>> {
+                let mut vols = BTreeMap::new();
+                for (vname, vcfg) in &policy.volumes {
+                    vols.insert(vname.clone(), inspect_volume(vname, vcfg)?);
+                }
+                Ok(vols)
+            });
+            let h_delta = s.spawn(|| {
+                crate::fs::fsevents::capture_fs_delta(
+                    dir_cache.as_ref(),
+                    &watch_roots,
+                    None,
+                    now.timestamp(),
+                )
+            });
+
+            let lease_store = LeaseStore::load(&policy.state_dir);
+
+            let t3_snap = h_t3
+                .join()
+                .unwrap_or_else(|_| T3Snapshot::load(&policy.t3));
+            let proc_snap = h_proc.join().unwrap_or_else(|_| ProcessSnapshot::capture());
+            let ext_queues = h_ext
+                .join()
+                .unwrap_or_else(|_| ExternalQueuesSnapshot::load_all(&policy.external_queues));
+            let volumes_res = match h_vols.join() {
+                Ok(r) => r,
+                Err(_) => Ok(BTreeMap::new()),
+            };
+            let fs_delta = h_delta.join().unwrap_or_default();
+
+            (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta)
+        });
+    let volumes = volumes_res?;
 
     let timing_lease_veto = ext_queues.timing_lease_veto();
 
     let mut detectors = vec![t3_snap.health(), proc_snap.health(), lease_store.health()];
     detectors.extend(ext_queues.health());
+    detectors.push(DetectorHealth {
+        name: "fs_journal".into(),
+        ok: true,
+        detail: format!(
+            "source={}, available={}, dirty_dirs={}, events={}",
+            fs_delta.source,
+            fs_delta.available,
+            fs_delta.dirty_dirs.len(),
+            fs_delta.event_count
+        ),
+    });
 
-    let mut volumes = BTreeMap::new();
-    for (vname, vcfg) in &policy.volumes {
-        volumes.insert(vname.clone(), inspect_volume(vname, vcfg)?);
-    }
+    let delta_ref = fs_delta.available.then_some(&fs_delta);
 
     // Run ALL THREE major phases concurrently inside `std::thread::scope`:
     //   - Caller thread (Thread A): scan all configured `policy.roots` + sort/renumber `cand_0001..`
-    //   - Thread B: `collectors::collect_all_with_profile`
-    //   - Thread C (Full profile only): `radar::scan_radar_with_cache` sharing `&dir_cache`
+    //   - Thread B: `collectors::collect_all_with_profile_and_delta`
+    //   - Thread C (Full profile only): `radar::scan_radar_with_delta` sharing `&dir_cache` + `delta_ref`
     // After joining, strip any radar entries overlapping non-dedup collector paths and recompute
     // zone totals/counts + deterministic `rad_0001..` IDs.
     let (roots_result, collectors, mut radar) = std::thread::scope(|s| {
         let h_collectors = s.spawn(|| {
-            crate::collectors::collect_all_with_profile(policy, now, &t3_snap, &proc_snap, profile)
+            crate::collectors::collect_all_with_profile_and_delta(
+                policy,
+                now,
+                &t3_snap,
+                &proc_snap,
+                profile,
+                dir_cache.as_ref(),
+                delta_ref,
+            )
         });
         let h_radar = (profile == crate::collectors::ScanProfile::Full).then(|| {
             s.spawn(|| {
-                crate::radar::scan_radar_with_cache(
+                crate::radar::scan_radar_with_delta(
                     policy,
                     now,
                     &t3_snap,
                     &[],
                     dir_cache.as_ref(),
+                    delta_ref,
                 )
             })
         });
@@ -134,6 +206,7 @@ pub fn build_plan_with_profile(
             &lease_store,
             &ext_queues,
             dir_cache.as_ref(),
+            delta_ref,
         );
 
         let collectors: Vec<crate::collectors::CollectorReport> =
@@ -180,6 +253,13 @@ pub fn build_plan_with_profile(
         crate::radar::filter_radar_covered_paths(&mut radar, &covered_paths);
     }
 
+    // CRITICAL BOOKMARK INVARIANT: commit the shared kernel filesystem cursor ONLY after
+    // a complete `ScanProfile::Full` scan finishes, so `ScanProfile::Fast` (which skips
+    // radar/dedup/xcode/etc.) never swallows events needed by the next full scan!
+    if profile == crate::collectors::ScanProfile::Full {
+        crate::fs::fsevents::commit_fs_bookmark(dir_cache.as_ref(), &fs_delta);
+    }
+
     if let Some(ref dc) = dir_cache {
         dc.prune_stale(now.timestamp());
     }
@@ -224,6 +304,7 @@ fn scan_all_roots(
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
     dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
 ) -> Result<(Vec<RootSummary>, Vec<Candidate>)> {
     let mut roots_summary = Vec::new();
     let mut candidates = Vec::new();
@@ -294,6 +375,7 @@ fn scan_all_roots(
             lease_store,
             ext_queues,
             dir_cache,
+            delta,
         )?;
 
         let total_candidate_bytes: u64 = root_cands.iter().map(|c| c.stats.total_bytes).sum();
@@ -355,6 +437,7 @@ fn scan_root(
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
     dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
 ) -> Result<Vec<Candidate>> {
     let entries = match std::fs::read_dir(&rcfg.path) {
         Ok(e) => e,
@@ -468,6 +551,7 @@ fn scan_root(
                 lease_store,
                 ext_queues,
                 dir_cache,
+                delta,
                 None,
             ) {
                 out.push(cand);
@@ -548,6 +632,7 @@ fn scan_root(
                             lease_store,
                             ext_queues,
                             dir_cache,
+                            delta,
                             None,
                         ) {
                             wt_cache_bytes =
@@ -561,13 +646,14 @@ fn scan_root(
                     // Always inspect each individual worktree directory in the pool:
                     // even if an inner cache matched, a stale 14-15 GiB `.codex-worktrees/<wt>`
                     // checkout must never hide behind a tiny `.pytest_cache`!
-                    if let Ok(wt_stats) = measure_directory_cached(
+                    if let Ok(wt_stats) = measure_directory_cached_with_delta(
                         dir_cache,
                         wt_dir,
                         expected_dev,
                         now.timestamp(),
                         CACHE_DIR_STABLE_SECS,
                         DEFAULT_DIR_CACHE_TTL_SECS,
+                        delta,
                     ) {
                         let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
                         if residual >= unknown_threshold_bytes {
@@ -595,6 +681,7 @@ fn scan_root(
                                     lease_store,
                                     ext_queues,
                                     dir_cache,
+                                    delta,
                                     Some(wt_stats),
                                 ) {
                                     // Subtract already-emitted inner caches so totals are strictly additive.
@@ -648,13 +735,14 @@ fn scan_root(
                 // If the pool as a whole still holds >= unknown_large_mib of unaccounted smaller
                 // worktrees (e.g. many 200 MiB worktrees adding up to >1 GiB), surface the pool.
                 if pool_captured_bytes == 0
-                    && let Ok(stats) = measure_directory_cached(
+                    && let Ok(stats) = measure_directory_cached_with_delta(
                         dir_cache,
                         &pool_dir,
                         expected_dev,
                         now.timestamp(),
                         RADAR_DIR_CACHE_STABLE_SECS,
                         RADAR_DIR_CACHE_TTL_SECS,
+                        delta,
                     )
                     && stats.total_bytes >= unknown_threshold_bytes
                     && let Ok(identity) = FileIdentity::capture(&pool_dir)
@@ -735,6 +823,7 @@ fn scan_root(
                     lease_store,
                     ext_queues,
                     dir_cache,
+                    delta,
                     None,
                 ) {
                     out.push(cand);
@@ -768,6 +857,7 @@ fn scan_root(
                 lease_store,
                 ext_queues,
                 dir_cache,
+                delta,
                 None,
             ) {
                 out.push(cand);
@@ -776,13 +866,14 @@ fn scan_root(
 
         // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
         if !discovered_any {
-            if let Ok(stats) = measure_directory_cached(
+            if let Ok(stats) = measure_directory_cached_with_delta(
                 dir_cache,
                 proj_dir,
                 expected_dev,
                 now.timestamp(),
                 RADAR_DIR_CACHE_STABLE_SECS,
                 RADAR_DIR_CACHE_TTL_SECS,
+                delta,
             )
                 && stats.total_bytes >= unknown_threshold_bytes
                 && let Ok(identity) = FileIdentity::capture(proj_dir)
@@ -846,13 +937,14 @@ fn scan_root(
             }
 
             let inspect_sub = |child: &PathBuf| -> Option<Candidate> {
-                let stats = measure_directory_cached(
+                let stats = measure_directory_cached_with_delta(
                     dir_cache,
                     child,
                     expected_dev,
                     now.timestamp(),
                     RADAR_DIR_CACHE_STABLE_SECS,
                     RADAR_DIR_CACHE_TTL_SECS,
+                    delta,
                 )
                 .ok()?;
                 if stats.total_bytes < unknown_threshold_bytes {
@@ -928,18 +1020,20 @@ fn evaluate_candidate(
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
     dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
     precomputed_stats: Option<DirStats>,
 ) -> Result<Candidate> {
     let identity = FileIdentity::capture(target_path)?;
     let stats = match precomputed_stats {
         Some(s) => s,
-        None => measure_directory_cached(
+        None => measure_directory_cached_with_delta(
             dir_cache,
             target_path,
             expected_dev,
             now.timestamp(),
             CACHE_DIR_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
+            delta,
         )?,
     };
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;

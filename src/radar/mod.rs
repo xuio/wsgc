@@ -1,9 +1,10 @@
 use crate::config::{Policy, RadarConfig};
 use crate::detectors::ActivityState;
 use crate::detectors::t3::T3Snapshot;
+use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
     DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS, is_hard_denied_path,
-    measure_directory_cached, sanitize_basename,
+    measure_directory_cached_with_delta, sanitize_basename,
 };
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -132,6 +133,19 @@ pub fn scan_radar_with_cache(
     covered_paths: &[PathBuf],
     dir_cache: Option<&DirSizeCache>,
 ) -> RadarReport {
+    scan_radar_with_delta(policy, now, t3_snap, covered_paths, dir_cache, None)
+}
+
+/// Top-down read-only unmanaged bloat radar accepting a shared `DirSizeCache` and
+/// optional kernel `FsChangeDelta` (`FSEvents` / `fanotify`) for O(1) clean subtree hits.
+pub fn scan_radar_with_delta(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    covered_paths: &[PathBuf],
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> RadarReport {
     let cfg: &RadarConfig = &policy.radar;
     if !cfg.enabled || cfg.zones.is_empty() {
         return RadarReport {
@@ -209,13 +223,14 @@ pub fn scan_radar_with_cache(
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return None;
         }
-        let stats = measure_directory_cached(
+        let stats = measure_directory_cached_with_delta(
             dir_cache,
             dir,
             meta.dev(),
             now_ts,
             RADAR_DIR_CACHE_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
+            delta,
         )
         .ok()?;
         if stats.total_bytes < min_bytes {

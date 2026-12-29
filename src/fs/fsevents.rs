@@ -1,0 +1,1243 @@
+use crate::fs::DirSizeCache;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Periodic full-reconciliation interval (6 hours) even when kernel deltas are healthy.
+pub const FULL_RECONCILE_INTERVAL_SECS: i64 = 6 * 3_600;
+
+/// Default Linux root-telemetry fanotify dirty-directory journal path.
+pub const DEFAULT_LINUX_FANOTIFY_JOURNAL_PATH: &str = "/run/wsgc-root-telemetry/dirty-dirs.json";
+
+/// Maximum age (10 minutes) of the Linux fanotify journal before failing safe to full scan.
+pub const LINUX_FANOTIFY_MAX_STALE_SECS: i64 = 600;
+
+/// Maximum Linux fanotify journal file size we will read into memory (64 MiB defensive cap).
+const MAX_FANOTIFY_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// SQLite `fs_bookmarks.key` for macOS FSEvents.
+pub const MACOS_FSEVENTS_BOOKMARK_KEY: &str = "macos:fsevents";
+
+/// SQLite `fs_bookmarks.key` for Linux fanotify journal.
+pub const LINUX_FANOTIFY_BOOKMARK_KEY: &str = "linux:fanotify";
+
+/// Kernel-proven filesystem change delta captured since the previous persisted `FsBookmark`.
+#[derive(Debug, Clone, Default)]
+pub struct FsChangeDelta {
+    pub available: bool,
+    pub source: String,
+    pub dirty_dirs: HashSet<PathBuf>,
+    pub dirty_ancestors: HashSet<PathBuf>,
+    pub must_rescan_subtrees: HashSet<PathBuf>,
+    pub next_bookmark: Option<FsBookmark>,
+    pub event_count: usize,
+}
+
+/// Persisted cursor stored in `dir_cache.sqlite` (`fs_bookmarks` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBookmark {
+    pub key: String, // e.g. "macos:fsevents" or "linux:fanotify"
+    pub volume_uuid_or_boot_id: String,
+    pub cursor: u64, // FSEventStreamEventId or fanotify seq
+    pub overflow_epoch: u64,
+    pub updated_at: i64,
+    pub full_reconcile_at: i64,
+}
+
+/// Zero-syscall path normalization aligning event paths and query paths across
+/// trailing slashes and macOS `/tmp`, `/var`, `/etc` -> `/private/...` firmlinks/symlinks.
+pub fn normalize_event_path(p: &Path) -> PathBuf {
+    let mut bytes = p.as_os_str().as_bytes();
+    while bytes.len() > 1 && bytes.ends_with(b"/") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for prefix in [b"/tmp".as_slice(), b"/var".as_slice(), b"/etc".as_slice()] {
+            if bytes == prefix
+                || (bytes.len() > prefix.len()
+                    && bytes.starts_with(prefix)
+                    && bytes[prefix.len()] == b'/')
+            {
+                let mut out = Vec::with_capacity(b"/private".len() + bytes.len());
+                out.extend_from_slice(b"/private");
+                out.extend_from_slice(bytes);
+                return PathBuf::from(std::ffi::OsStr::from_bytes(&out));
+            }
+        }
+    }
+
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+impl FsChangeDelta {
+    /// Record a normal dirty directory event and mark all strict ancestors dirty.
+    pub fn record_dirty_dir(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let norm = normalize_event_path(dir);
+        if norm.as_os_str().is_empty() {
+            return;
+        }
+        for anc in norm.ancestors().skip(1) {
+            self.dirty_ancestors.insert(anc.to_path_buf());
+        }
+        self.dirty_dirs.insert(norm);
+        self.event_count = self.event_count.saturating_add(1);
+    }
+
+    /// Record a `MustScanSubDirs` / `RootChanged` / `Mount` / `Unmount` subtree invalidation.
+    pub fn record_must_rescan_subtree(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let norm = normalize_event_path(dir);
+        if norm.as_os_str().is_empty() {
+            return;
+        }
+        for anc in norm.ancestors().skip(1) {
+            self.dirty_ancestors.insert(anc.to_path_buf());
+        }
+        self.must_rescan_subtrees.insert(norm);
+        self.event_count = self.event_count.saturating_add(1);
+    }
+
+    /// Returns `true` ONLY when kernel telemetry proves that NOTHING inside `dir`
+    /// (at any depth) has changed since the last persisted bookmark.
+    pub fn is_subtree_clean(&self, dir: &Path) -> bool {
+        if !self.available {
+            return false;
+        }
+        let norm = normalize_event_path(dir);
+        if self.dirty_dirs.contains(&norm) || self.dirty_ancestors.contains(&norm) {
+            return false;
+        }
+        if !self.must_rescan_subtrees.is_empty()
+            && norm
+                .ancestors()
+                .any(|anc| self.must_rescan_subtrees.contains(anc))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` ONLY when kernel telemetry proves that the immediate directory
+    /// listing of `dir` itself did not change (even if a deeper subdirectory changed).
+    pub fn is_dir_itself_clean(&self, dir: &Path) -> bool {
+        if !self.available {
+            return false;
+        }
+        let norm = normalize_event_path(dir);
+        if self.dirty_dirs.contains(&norm) {
+            return false;
+        }
+        if !self.must_rescan_subtrees.is_empty()
+            && norm
+                .ancestors()
+                .any(|anc| self.must_rescan_subtrees.contains(anc))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Capture the kernel filesystem change delta since the last saved `FsBookmark`.
+///
+/// - On macOS: performs a fast one-shot `FSEvents` historical replay (or <1ms zero-event
+///   short-circuit when `saved.cursor == FSEventsGetCurrentEventId()`).
+/// - On Linux: reads the root-telemetry `fanotify` dirty-directory journal JSON.
+/// - Fail-safe everywhere: any gap, overflow, UUID/boot-id change, stale journal, or
+///   6-hour periodic reconciliation returns `available = false` while populating
+///   `next_bookmark` so the following scan can use the fast path.
+pub fn capture_fs_delta(
+    dir_cache: Option<&DirSizeCache>,
+    watch_roots: &[PathBuf],
+    fanotify_journal_path: Option<&Path>,
+    now_ts: i64,
+) -> FsChangeDelta {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fanotify_journal_path;
+        macos::capture_macos_fsevents_delta(dir_cache, watch_roots, now_ts)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = watch_roots;
+        capture_linux_fanotify_delta(dir_cache, fanotify_journal_path, now_ts)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (dir_cache, watch_roots, fanotify_journal_path, now_ts);
+        FsChangeDelta {
+            available: false,
+            source: "unsupported".into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Persist `delta.next_bookmark` into `dir_cache.sqlite` AFTER a scan finishes.
+pub fn commit_fs_bookmark(dir_cache: Option<&DirSizeCache>, delta: &FsChangeDelta) {
+    if let (Some(cache), Some(bm)) = (dir_cache, delta.next_bookmark.as_ref()) {
+        cache.put_fs_bookmark(bm);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FanotifyJournal {
+    boot_id: String,
+    #[allow(dead_code)]
+    mount_point: String,
+    overflow_epoch: u64,
+    seq: u64,
+    min_seq: u64,
+    updated_at: i64,
+    events: Vec<FanotifyEvent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FanotifyEvent {
+    seq: u64,
+    dir: String,
+}
+
+/// Read and validate the Linux `fanotify` dirty-directory journal JSON.
+/// Compiled on all Unix platforms so cross-platform unit tests verify every fallback edge case.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn capture_linux_fanotify_delta(
+    dir_cache: Option<&DirSizeCache>,
+    fanotify_journal_path: Option<&Path>,
+    now_ts: i64,
+) -> FsChangeDelta {
+    let journal_path =
+        fanotify_journal_path.unwrap_or(Path::new(DEFAULT_LINUX_FANOTIFY_JOURNAL_PATH));
+
+    let Ok(meta) = std::fs::symlink_metadata(journal_path) else {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (missing)".into(),
+            ..Default::default()
+        };
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (rejected non-regular/symlink)".into(),
+            ..Default::default()
+        };
+    }
+    if meta.len() > MAX_FANOTIFY_JOURNAL_BYTES {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (oversized journal)".into(),
+            ..Default::default()
+        };
+    }
+    if now_ts.saturating_sub(meta.mtime()) > LINUX_FANOTIFY_MAX_STALE_SECS {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (stale mtime)".into(),
+            ..Default::default()
+        };
+    }
+
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(journal_path)
+    else {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (open failed)".into(),
+            ..Default::default()
+        };
+    };
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (read failed)".into(),
+            ..Default::default()
+        };
+    }
+
+    let Ok(journal) = serde_json::from_str::<FanotifyJournal>(&raw) else {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (invalid json)".into(),
+            ..Default::default()
+        };
+    };
+    if journal.boot_id.trim().is_empty() {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (empty boot_id)".into(),
+            ..Default::default()
+        };
+    }
+    if journal.updated_at > 0
+        && now_ts.saturating_sub(journal.updated_at) > LINUX_FANOTIFY_MAX_STALE_SECS
+    {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (stale updated_at)".into(),
+            ..Default::default()
+        };
+    }
+
+    let reconcile_bm = FsBookmark {
+        key: LINUX_FANOTIFY_BOOKMARK_KEY.into(),
+        volume_uuid_or_boot_id: journal.boot_id.clone(),
+        cursor: journal.seq,
+        overflow_epoch: journal.overflow_epoch,
+        updated_at: now_ts,
+        full_reconcile_at: now_ts,
+    };
+
+    let Some(saved) = dir_cache.and_then(|c| c.get_fs_bookmark(LINUX_FANOTIFY_BOOKMARK_KEY)) else {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (initial bookmark)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    };
+
+    if saved.volume_uuid_or_boot_id != journal.boot_id {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (boot_id changed)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    }
+    if saved.overflow_epoch != journal.overflow_epoch {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (overflow_epoch changed)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    }
+    if journal.seq < saved.cursor {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (seq regressed)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    }
+    if now_ts < saved.full_reconcile_at
+        || now_ts.saturating_sub(saved.full_reconcile_at) > FULL_RECONCILE_INTERVAL_SECS
+    {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (periodic full reconcile)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    }
+
+    let next_bm = FsBookmark {
+        key: LINUX_FANOTIFY_BOOKMARK_KEY.into(),
+        volume_uuid_or_boot_id: journal.boot_id,
+        cursor: journal.seq,
+        overflow_epoch: journal.overflow_epoch,
+        updated_at: now_ts,
+        full_reconcile_at: saved.full_reconcile_at,
+    };
+
+    if journal.seq == saved.cursor {
+        return FsChangeDelta {
+            available: true,
+            source: "linux:fanotify (0 events)".into(),
+            next_bookmark: Some(next_bm),
+            ..Default::default()
+        };
+    }
+
+    // Ring buffer wrapped past our cursor (`min_seq > saved.cursor + 1`), or events missing.
+    if journal.events.is_empty() || journal.min_seq > saved.cursor.saturating_add(1) {
+        return FsChangeDelta {
+            available: false,
+            source: "linux:fanotify (ring wrapped)".into(),
+            next_bookmark: Some(reconcile_bm),
+            ..Default::default()
+        };
+    }
+
+    let mut delta = FsChangeDelta {
+        available: true,
+        source: "linux:fanotify".into(),
+        next_bookmark: Some(next_bm),
+        ..Default::default()
+    };
+    for ev in &journal.events {
+        if ev.seq > saved.cursor && !ev.dir.is_empty() {
+            delta.record_dirty_dir(Path::new(&ev.dir));
+        }
+    }
+    delta
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::ffi::{CStr, CString, OsStr, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::ptr;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type CFAllocatorRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFUUIDRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type CFTimeInterval = f64;
+    type FSEventStreamRef = *mut c_void;
+    type ConstFSEventStreamRef = *const c_void;
+    type FSEventStreamEventId = u64;
+    type FSEventStreamCreateFlags = u32;
+    type FSEventStreamEventFlags = u32;
+    type DispatchQueueT = *mut c_void;
+    type DispatchQueueAttrT = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF: FSEventStreamCreateFlags = 0x0000_0008;
+
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS: FSEventStreamEventFlags = 0x0000_0001;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED: FSEventStreamEventFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED: FSEventStreamEventFlags = 0x0000_0004;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED: FSEventStreamEventFlags = 0x0000_0008;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE: FSEventStreamEventFlags = 0x0000_0010;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
+
+    const REPLAY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    type FSEventStreamCallback = unsafe extern "C" fn(
+        stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        event_ids: *const FSEventStreamEventId,
+    );
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: *const c_void,
+        release: *const c_void,
+        copy_description: *const c_void,
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventsGetCurrentEventId() -> FSEventStreamEventId;
+        fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> CFUUIDRef;
+        fn FSEventStreamCreate(
+            allocator: CFAllocatorRef,
+            callback: FSEventStreamCallback,
+            context: *mut FSEventStreamContext,
+            paths_to_watch: CFArrayRef,
+            since_when: FSEventStreamEventId,
+            latency: CFTimeInterval,
+            flags: FSEventStreamCreateFlags,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueueT);
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        fn FSEventStreamStop(stream_ref: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
+        fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFArrayRef;
+        fn CFStringCreateWithCString(
+            allocator: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> u8;
+        fn CFUUIDCreateString(allocator: CFAllocatorRef, uuid: CFUUIDRef) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(
+            label: *const c_char,
+            attr: DispatchQueueAttrT,
+        ) -> DispatchQueueT;
+        fn dispatch_sync_f(
+            queue: DispatchQueueT,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_release(object: DispatchQueueT);
+    }
+
+    unsafe extern "C" fn noop_queue_barrier(_ctx: *mut c_void) {}
+
+    struct CallbackBatch {
+        events: Vec<(PathBuf, FSEventStreamEventFlags)>,
+        saw_history_done: bool,
+    }
+
+    struct CallbackState {
+        tx: Option<mpsc::Sender<CallbackBatch>>,
+        done_sent: bool,
+    }
+
+    unsafe extern "C" fn fsevents_callback(
+        _stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        _event_ids: *const FSEventStreamEventId,
+    ) {
+        if client_callback_info.is_null() {
+            return;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = unsafe { &mut *(client_callback_info as *mut CallbackState) };
+            if state.done_sent {
+                return;
+            }
+            let paths_ptr = event_paths as *const *const c_char;
+            let mut events = Vec::with_capacity(num_events);
+            let mut saw_history_done = false;
+            for i in 0..num_events {
+                let flags = if event_flags.is_null() {
+                    0
+                } else {
+                    unsafe { *event_flags.add(i) }
+                };
+                if (flags & K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE) != 0 {
+                    saw_history_done = true;
+                    continue;
+                }
+                let path = if paths_ptr.is_null() {
+                    PathBuf::new()
+                } else {
+                    let c_ptr = unsafe { *paths_ptr.add(i) };
+                    if c_ptr.is_null() {
+                        PathBuf::new()
+                    } else {
+                        let bytes = unsafe { CStr::from_ptr(c_ptr).to_bytes() };
+                        PathBuf::from(OsStr::from_bytes(bytes))
+                    }
+                };
+                events.push((path, flags));
+            }
+            if let Some(ref tx) = state.tx {
+                let _ = tx.send(CallbackBatch {
+                    events,
+                    saw_history_done,
+                });
+            }
+            if saw_history_done {
+                state.done_sent = true;
+                state.tx = None;
+            }
+        }));
+    }
+
+    pub(super) fn current_event_id() -> u64 {
+        unsafe { FSEventsGetCurrentEventId() }
+    }
+
+    fn uuid_for_device(dev: libc::dev_t) -> Option<String> {
+        let uuid_ref = unsafe { FSEventsCopyUUIDForDevice(dev) };
+        if uuid_ref.is_null() {
+            return None;
+        }
+        let str_ref = unsafe { CFUUIDCreateString(ptr::null(), uuid_ref) };
+        unsafe { CFRelease(uuid_ref) };
+        if str_ref.is_null() {
+            return None;
+        }
+        let mut buf = [0i8; 128];
+        let ok = unsafe {
+            CFStringGetCString(
+                str_ref,
+                buf.as_mut_ptr(),
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        unsafe { CFRelease(str_ref) };
+        if ok == 0 {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn uuid_for_root_volume() -> Option<(u64, String)> {
+        for probe in ["/", "/System/Volumes/Data", "/Users"] {
+            if let Ok(meta) = std::fs::metadata(probe)
+                && let Some(uuid) = uuid_for_device(meta.dev() as libc::dev_t)
+            {
+                return Some((meta.dev(), uuid));
+            }
+        }
+        None
+    }
+
+    /// Collect `"/"` plus any distinct mounted `/Volumes/<Name>` volume roots referenced
+    /// by `watch_roots`, returning `(paths_to_watch, combined_uuid, untracked_mounts)`.
+    fn resolve_watch_volumes(watch_roots: &[PathBuf]) -> Option<(Vec<PathBuf>, String, Vec<PathBuf>)> {
+        let (root_dev, root_uuid) = uuid_for_root_volume()?;
+        let mut extra_mounts: Vec<PathBuf> = Vec::new();
+        let mut seen_devs: HashSet<u64> = HashSet::new();
+        seen_devs.insert(root_dev);
+
+        for root in watch_roots {
+            let norm = normalize_event_path(root);
+            let mut comps = norm.components();
+            let is_volumes = matches!(
+                (comps.next(), comps.next()),
+                (
+                    Some(std::path::Component::RootDir),
+                    Some(std::path::Component::Normal(v))
+                ) if v == "Volumes"
+            );
+            if !is_volumes {
+                continue;
+            }
+            if let Some(std::path::Component::Normal(vol_name)) = comps.next() {
+                let mount_root = Path::new("/Volumes").join(vol_name);
+                if let Ok(meta) = std::fs::symlink_metadata(&mount_root)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && seen_devs.insert(meta.dev())
+                {
+                    extra_mounts.push(mount_root);
+                }
+            }
+        }
+
+        extra_mounts.sort();
+
+        let mut paths_to_watch = vec![PathBuf::from("/")];
+        let mut uuid_parts = vec![root_uuid];
+        let mut untracked_mounts = Vec::new();
+
+        for mount in extra_mounts {
+            match std::fs::metadata(&mount)
+                .ok()
+                .and_then(|m| uuid_for_device(m.dev() as libc::dev_t))
+            {
+                Some(vol_uuid) => {
+                    uuid_parts.push(format!("{}={}", mount.display(), vol_uuid));
+                    paths_to_watch.push(mount);
+                }
+                None => {
+                    // Read-only or non-FSEvents volume (e.g. SMB/NFS): force rescan of that
+                    // mountpoint while still accelerating `/`!
+                    untracked_mounts.push(mount);
+                }
+            }
+        }
+
+        Some((paths_to_watch, uuid_parts.join("|"), untracked_mounts))
+    }
+
+    pub(super) fn capture_macos_fsevents_delta(
+        dir_cache: Option<&DirSizeCache>,
+        watch_roots: &[PathBuf],
+        now_ts: i64,
+    ) -> FsChangeDelta {
+        let Some((paths_to_watch, volume_uuid, untracked_mounts)) =
+            resolve_watch_volumes(watch_roots)
+        else {
+            return FsChangeDelta {
+                available: false,
+                source: "macos:fsevents (no volume uuid)".into(),
+                ..Default::default()
+            };
+        };
+
+        let current_id = current_event_id();
+        let reconcile_bm = FsBookmark {
+            key: MACOS_FSEVENTS_BOOKMARK_KEY.into(),
+            volume_uuid_or_boot_id: volume_uuid.clone(),
+            cursor: current_id,
+            overflow_epoch: 0,
+            updated_at: now_ts,
+            full_reconcile_at: now_ts,
+        };
+
+        let Some(saved) = dir_cache.and_then(|c| c.get_fs_bookmark(MACOS_FSEVENTS_BOOKMARK_KEY))
+        else {
+            return FsChangeDelta {
+                available: false,
+                source: "macos:fsevents (initial bookmark)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            };
+        };
+
+        if saved.volume_uuid_or_boot_id != volume_uuid {
+            return FsChangeDelta {
+                available: false,
+                source: "macos:fsevents (volume uuid changed)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            };
+        }
+        if saved.cursor > current_id {
+            return FsChangeDelta {
+                available: false,
+                source: "macos:fsevents (cursor regressed)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            };
+        }
+        if now_ts < saved.full_reconcile_at
+            || now_ts.saturating_sub(saved.full_reconcile_at) > FULL_RECONCILE_INTERVAL_SECS
+        {
+            return FsChangeDelta {
+                available: false,
+                source: "macos:fsevents (periodic full reconcile)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            };
+        }
+
+        let next_bm = FsBookmark {
+            key: MACOS_FSEVENTS_BOOKMARK_KEY.into(),
+            volume_uuid_or_boot_id: volume_uuid,
+            cursor: current_id,
+            overflow_epoch: 0,
+            updated_at: now_ts,
+            full_reconcile_at: saved.full_reconcile_at,
+        };
+
+        // Zero-event fast path (<1ms): no FSEvents stream needed!
+        if saved.cursor == current_id {
+            let mut delta = FsChangeDelta {
+                available: true,
+                source: "macos:fsevents (0 events)".into(),
+                next_bookmark: Some(next_bm),
+                ..Default::default()
+            };
+            for m in &untracked_mounts {
+                delta.record_must_rescan_subtree(m);
+            }
+            return delta;
+        }
+
+        // One-shot historical replay from `saved.cursor` until `HistoryDone`.
+        match replay_fsevents(&paths_to_watch, saved.cursor) {
+            ReplayOutcome::Complete(batches) => {
+                let mut delta = FsChangeDelta {
+                    available: true,
+                    source: "macos:fsevents".into(),
+                    next_bookmark: Some(next_bm),
+                    ..Default::default()
+                };
+                for m in &untracked_mounts {
+                    delta.record_must_rescan_subtree(m);
+                }
+                for (path, flags) in batches {
+                    if (flags
+                        & (K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED
+                            | K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED
+                            | K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED))
+                        != 0
+                    {
+                        return FsChangeDelta {
+                            available: false,
+                            source: "macos:fsevents (dropped/wrapped)".into(),
+                            next_bookmark: Some(reconcile_bm),
+                            ..Default::default()
+                        };
+                    }
+                    if (flags
+                        & (K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS
+                            | K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED
+                            | K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT
+                            | K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT))
+                        != 0
+                    {
+                        if path.as_os_str().is_empty() {
+                            delta.record_must_rescan_subtree(Path::new("/"));
+                        } else {
+                            delta.record_must_rescan_subtree(&path);
+                        }
+                    } else if !path.as_os_str().is_empty() {
+                        delta.record_dirty_dir(&path);
+                    }
+                }
+                delta
+            }
+            ReplayOutcome::Failed(reason) => FsChangeDelta {
+                available: false,
+                source: format!("macos:fsevents ({})", reason),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            },
+        }
+    }
+
+    enum ReplayOutcome {
+        Complete(Vec<(PathBuf, FSEventStreamEventFlags)>),
+        Failed(&'static str),
+    }
+
+    fn replay_fsevents(paths_to_watch: &[PathBuf], since_when: u64) -> ReplayOutcome {
+        let mut cf_strings: Vec<CFStringRef> = Vec::with_capacity(paths_to_watch.len());
+        for p in paths_to_watch {
+            let Ok(c_path) = CString::new(p.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let cf_str = unsafe {
+                CFStringCreateWithCString(ptr::null(), c_path.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+            };
+            if !cf_str.is_null() {
+                cf_strings.push(cf_str);
+            }
+        }
+        if cf_strings.is_empty() {
+            return ReplayOutcome::Failed("no watch paths");
+        }
+
+        let cf_array = unsafe {
+            CFArrayCreate(
+                ptr::null(),
+                cf_strings.as_ptr(),
+                cf_strings.len() as CFIndex,
+                &kCFTypeArrayCallBacks as *const c_void,
+            )
+        };
+        // CFArrayCreate retains each CFString; release our local references immediately.
+        for s in cf_strings {
+            unsafe { CFRelease(s) };
+        }
+        if cf_array.is_null() {
+            return ReplayOutcome::Failed("CFArrayCreate failed");
+        }
+
+        let (tx, rx) = mpsc::channel::<CallbackBatch>();
+        let state_ptr = Box::into_raw(Box::new(CallbackState {
+            tx: Some(tx),
+            done_sent: false,
+        }));
+
+        let mut context = FSEventStreamContext {
+            version: 0,
+            info: state_ptr as *mut c_void,
+            retain: ptr::null(),
+            release: ptr::null(),
+            copy_description: ptr::null(),
+        };
+
+        let flags =
+            K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER | K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF;
+        let stream = unsafe {
+            FSEventStreamCreate(
+                ptr::null(),
+                fsevents_callback,
+                &mut context,
+                cf_array,
+                since_when,
+                0.0,
+                flags,
+            )
+        };
+        unsafe { CFRelease(cf_array) };
+
+        if stream.is_null() {
+            unsafe { drop(Box::from_raw(state_ptr)) };
+            return ReplayOutcome::Failed("FSEventStreamCreate failed");
+        }
+
+        let queue_label = c"io.github.xuio.wsgc.fsevents";
+        let queue = unsafe { dispatch_queue_create(queue_label.as_ptr(), ptr::null()) };
+        if queue.is_null() {
+            unsafe {
+                FSEventStreamRelease(stream);
+                drop(Box::from_raw(state_ptr));
+            }
+            return ReplayOutcome::Failed("dispatch_queue_create failed");
+        }
+
+        unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
+        let started = unsafe { FSEventStreamStart(stream) } != 0;
+
+        let outcome = if !started {
+            ReplayOutcome::Failed("FSEventStreamStart failed")
+        } else {
+            let mut collected = Vec::new();
+            let deadline = Instant::now() + REPLAY_TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break ReplayOutcome::Failed("timeout");
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(batch) => {
+                        collected.extend(batch.events);
+                        if batch.saw_history_done {
+                            break ReplayOutcome::Complete(collected);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        break ReplayOutcome::Failed("timeout");
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break ReplayOutcome::Failed("channel disconnected");
+                    }
+                }
+            }
+        };
+
+        // Strict Apple FSEvents teardown order + serial dispatch queue barrier so NO
+        // in-flight callback can touch `state_ptr` after we drop it.
+        unsafe {
+            if started {
+                FSEventStreamStop(stream);
+            }
+            FSEventStreamInvalidate(stream);
+            dispatch_sync_f(queue, ptr::null_mut(), noop_queue_barrier);
+            FSEventStreamRelease(stream);
+            dispatch_release(queue);
+            drop(Box::from_raw(state_ptr));
+        }
+
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn delta_is_subtree_clean_and_must_rescan_subtrees() {
+        let mut delta = FsChangeDelta::default();
+        assert!(!delta.is_subtree_clean(Path::new("/a/b")));
+        assert!(!delta.is_dir_itself_clean(Path::new("/a/b")));
+
+        delta.available = true;
+        delta.record_dirty_dir(Path::new("/work/proj/target/debug/"));
+
+        assert!(!delta.is_subtree_clean(Path::new("/work/proj/target/debug")));
+        assert!(!delta.is_subtree_clean(Path::new("/work/proj/target")));
+        assert!(!delta.is_subtree_clean(Path::new("/work/proj")));
+        assert!(!delta.is_subtree_clean(Path::new("/work")));
+        assert!(!delta.is_subtree_clean(Path::new("/")));
+
+        // Untouched sibling subtrees are kernel-proven clean!
+        assert!(delta.is_subtree_clean(Path::new("/work/proj/target/release")));
+        assert!(delta.is_subtree_clean(Path::new("/work/other")));
+
+        // Immediate parent listing itself was NOT modified, only a deep child was!
+        assert!(!delta.is_dir_itself_clean(Path::new("/work/proj/target/debug")));
+        assert!(delta.is_dir_itself_clean(Path::new("/work/proj/target")));
+        assert!(delta.is_dir_itself_clean(Path::new("/work/proj")));
+
+        // MustScanSubDirs invalidates the target dir, all descendants, and all ancestors' subtrees.
+        delta.record_must_rescan_subtree(Path::new("/work/rescan_zone"));
+        assert!(!delta.is_subtree_clean(Path::new("/work/rescan_zone")));
+        assert!(!delta.is_subtree_clean(Path::new("/work/rescan_zone/deep/leaf")));
+        assert!(!delta.is_dir_itself_clean(Path::new("/work/rescan_zone")));
+        assert!(!delta.is_dir_itself_clean(Path::new("/work/rescan_zone/deep/leaf")));
+        assert!(!delta.is_subtree_clean(Path::new("/work")));
+        assert!(delta.is_subtree_clean(Path::new("/work/other")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_path_normalization_matches_private_aliases() {
+        let mut delta = FsChangeDelta {
+            available: true,
+            ..Default::default()
+        };
+        delta.record_dirty_dir(Path::new("/private/var/folders/aa/bb/T/demo/sub"));
+        assert!(!delta.is_subtree_clean(Path::new("/var/folders/aa/bb/T/demo")));
+        assert!(!delta.is_subtree_clean(Path::new("/private/var/folders/aa/bb/T/demo")));
+        assert!(!delta.is_subtree_clean(Path::new("/var/folders/aa/bb/T/demo/sub")));
+        assert!(delta.is_subtree_clean(Path::new("/var/folders/aa/bb/T/other")));
+
+        delta.record_dirty_dir(Path::new("/tmp/foo"));
+        assert!(!delta.is_subtree_clean(Path::new("/private/tmp/foo")));
+        assert!(!delta.is_subtree_clean(Path::new("/tmp/foo")));
+    }
+
+    #[test]
+    fn linux_fanotify_journal_parsing_and_fallback_guards() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let journal_path = tmp.path().join("dirty-dirs.json");
+        let now_ts = Utc::now().timestamp();
+
+        let write_journal = |body: &serde_json::Value| {
+            std::fs::write(&journal_path, body.to_string()).unwrap();
+        };
+
+        // 1. Initial run (no bookmark yet): fail-safe unavailable, but yields next_bookmark.
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 100,
+            "min_seq": 1,
+            "updated_at": now_ts,
+            "events": [
+                { "seq": 99, "dir": "/home/operator/old" },
+                { "seq": 100, "dir": "/home/operator/init" }
+            ]
+        }));
+        let d0 = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts);
+        assert!(!d0.available);
+        assert_eq!(d0.next_bookmark.as_ref().unwrap().cursor, 100);
+        commit_fs_bookmark(Some(&cache), &d0);
+
+        // 2. Zero new events (`seq == saved.cursor`): available = true, 0 dirty dirs!
+        let d_zero = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 5);
+        assert!(d_zero.available);
+        assert_eq!(d_zero.event_count, 0);
+        assert!(d_zero.is_subtree_clean(Path::new("/home/operator/dev/proj")));
+
+        // 3. New events 101..102: ONLY events with seq > 100 are included!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 102,
+            "min_seq": 99,
+            "updated_at": now_ts + 10,
+            "events": [
+                { "seq": 100, "dir": "/home/operator/already_seen" },
+                { "seq": 101, "dir": "/tmp/foo" },
+                { "seq": 102, "dir": "/home/operator/dev/proj/target" }
+            ]
+        }));
+        let d1 = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 10);
+        assert!(d1.available);
+        assert_eq!(d1.event_count, 2);
+        assert!(d1.is_subtree_clean(Path::new("/home/operator/already_seen")));
+        assert!(!d1.is_subtree_clean(Path::new("/tmp/foo")));
+        assert!(!d1.is_subtree_clean(Path::new("/home/operator/dev/proj/target")));
+        assert!(!d1.is_subtree_clean(Path::new("/home/operator/dev/proj")));
+        assert!(d1.is_subtree_clean(Path::new("/home/operator/dev/other")));
+        assert_eq!(d1.next_bookmark.as_ref().unwrap().cursor, 102);
+        assert_eq!(d1.next_bookmark.as_ref().unwrap().full_reconcile_at, now_ts);
+        commit_fs_bookmark(Some(&cache), &d1);
+
+        // 4. boot_id mismatch -> fail-safe unavailable, resets bookmark!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-2",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 105,
+            "min_seq": 103,
+            "updated_at": now_ts + 20,
+            "events": [{ "seq": 105, "dir": "/tmp/a" }]
+        }));
+        let d_boot = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 20);
+        assert!(!d_boot.available);
+        assert!(d_boot.source.contains("boot_id"));
+        assert_eq!(
+            d_boot.next_bookmark.as_ref().unwrap().volume_uuid_or_boot_id,
+            "boot-uuid-2"
+        );
+
+        // 5. overflow_epoch changed -> fail-safe unavailable!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 1,
+            "seq": 105,
+            "min_seq": 103,
+            "updated_at": now_ts + 20,
+            "events": [{ "seq": 105, "dir": "/tmp/a" }]
+        }));
+        let d_ovf = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 20);
+        assert!(!d_ovf.available);
+        assert!(d_ovf.source.contains("overflow_epoch"));
+
+        // 6. Ring wrapped past cursor (`min_seq = 105 > saved.cursor + 1 = 103`) -> fail-safe!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 200,
+            "min_seq": 105,
+            "updated_at": now_ts + 20,
+            "events": [{ "seq": 200, "dir": "/tmp/b" }]
+        }));
+        let d_wrap = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 20);
+        assert!(!d_wrap.available);
+        assert!(d_wrap.source.contains("ring wrapped"));
+
+        // 7. Sequence regressed (`seq < saved.cursor`) -> fail-safe!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 50,
+            "min_seq": 1,
+            "updated_at": now_ts + 20,
+            "events": [{ "seq": 50, "dir": "/tmp/c" }]
+        }));
+        let d_reg = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 20);
+        assert!(!d_reg.available);
+        assert!(d_reg.source.contains("regressed"));
+
+        // 8. Periodic 6-hour full reconciliation -> fail-safe!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-uuid-1",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 102,
+            "min_seq": 100,
+            "updated_at": now_ts + FULL_RECONCILE_INTERVAL_SECS + 10,
+            "events": []
+        }));
+        // Touch mtime to match the future now_ts by checking updated_at / mtime guard:
+        let future_now = now_ts + FULL_RECONCILE_INTERVAL_SECS + 10;
+        let cpath = std::ffi::CString::new(journal_path.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: future_now as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: future_now as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) }, 0);
+        let d_reconcile =
+            capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), future_now);
+        assert!(!d_reconcile.available);
+        assert!(d_reconcile.source.contains("reconcile"));
+
+        // 9. Stale journal (>600s old) -> rejected!
+        let d_stale = capture_linux_fanotify_delta(
+            Some(&cache),
+            Some(&journal_path),
+            future_now + LINUX_FANOTIFY_MAX_STALE_SECS + 5,
+        );
+        assert!(!d_stale.available);
+        assert!(d_stale.source.contains("stale"));
+
+        // 10. Symlink journal -> rejected!
+        let link_path = tmp.path().join("dirty-dirs-link.json");
+        symlink(&journal_path, &link_path).unwrap();
+        let d_sym = capture_linux_fanotify_delta(Some(&cache), Some(&link_path), future_now);
+        assert!(!d_sym.available);
+        assert!(d_sym.source.contains("symlink"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_fsevents_replay_detects_created_temp_file() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let dirty_dir = tmp.path().join("dirty_sub");
+        let clean_dir = tmp.path().join("clean_sub");
+        std::fs::create_dir_all(&dirty_dir).unwrap();
+        std::fs::create_dir_all(&clean_dir).unwrap();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let now_ts = Utc::now().timestamp();
+
+        // Wait briefly so the initial mkdir events flush before we snapshot the starting cursor.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // First call creates initial bookmark (available = false).
+        let d0 = capture_fs_delta(Some(&cache), &[tmp.path().to_path_buf()], None, now_ts);
+        assert!(!d0.available, "first call must create initial bookmark");
+        let start_cursor = d0
+            .next_bookmark
+            .as_ref()
+            .expect("initial bookmark must be populated")
+            .cursor;
+        commit_fs_bookmark(Some(&cache), &d0);
+
+        // Mutate ONLY `dirty_dir` by creating and syncing a new file.
+        let created = dirty_dir.join("fsevents_probe.txt");
+        {
+            let f = std::fs::File::create(&created).unwrap();
+            use std::io::Write;
+            let mut f = f;
+            f.write_all(b"hello fsevents").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Wait up to 2s for fseventsd to advance its global event ID past `start_cursor`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while macos::current_event_id() <= start_cursor
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // Small grace for fseventsd to finish committing the path to its journal.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Second call replays live FSEvents since `start_cursor`!
+        let d1 = capture_fs_delta(Some(&cache), &[tmp.path().to_path_buf()], None, now_ts + 1);
+        assert!(
+            d1.available,
+            "expected live macOS FSEvents delta to be available, got source={}",
+            d1.source
+        );
+        assert!(
+            !d1.is_subtree_clean(&dirty_dir),
+            "expected dirty_dir ({}) to be flagged dirty by FSEvents (dirty_dirs count={})",
+            dirty_dir.display(),
+            d1.dirty_dirs.len()
+        );
+        assert!(
+            !d1.is_subtree_clean(tmp.path()),
+            "parent of dirty_dir must also be flagged as dirty ancestor"
+        );
+        assert!(
+            d1.is_subtree_clean(&clean_dir),
+            "untouched sibling clean_dir ({}) must be kernel-proven clean",
+            clean_dir.display()
+        );
+        commit_fs_bookmark(Some(&cache), &d1);
+    }
+}

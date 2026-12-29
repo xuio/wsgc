@@ -76,6 +76,25 @@ in
 {
   imports = [ (import ./common-options.nix { inherit config lib pkgs self; }) ];
 
+  options.services.wsgc.fsJournal = {
+    enable = lib.mkEnableOption "hardened read-only Linux fanotify dirty-directory journal for instant incremental wsgc scans";
+    mountPoint = lib.mkOption {
+      type = lib.types.str;
+      default = "/";
+      description = "Filesystem mountpoint watched via FAN_MARK_FILESYSTEM.";
+    };
+    outputFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/wsgc-root-telemetry/dirty-dirs.json";
+      description = "Atomic JSON dirty-directory journal path readable by unprivileged wsgc.";
+    };
+    maxEvents = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 8192;
+      description = "Bounded ring-buffer capacity for recent dirty directory events.";
+    };
+  };
+
   config = lib.mkIf cfg.enable {
     assertions = [
       {
@@ -150,6 +169,37 @@ in
           MemoryMax = "128M";
           NoNewPrivileges = true;
           PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
+        };
+      };
+    }
+    // lib.optionalAttrs cfg.fsJournal.enable {
+      wsgc-fs-journal = {
+        description = "Hardened read-only Linux fanotify dirty-directory journal for wsgc";
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "simple";
+          Restart = "on-failure";
+          RestartSec = "5s";
+          ExecStart = "${lib.getExe cfg.package} fs-journal --mount ${lib.escapeShellArg cfg.fsJournal.mountPoint} --output ${lib.escapeShellArg cfg.fsJournal.outputFile} --max-events ${toString cfg.fsJournal.maxEvents}";
+          CapabilityBoundingSet = [
+            "CAP_SYS_ADMIN"
+            "CAP_DAC_READ_SEARCH"
+          ];
+          AmbientCapabilities = [
+            "CAP_SYS_ADMIN"
+            "CAP_DAC_READ_SEARCH"
+          ];
+          ProtectSystem = "strict";
+          ProtectHome = "read-only";
+          ReadWritePaths = [ (builtins.dirOf cfg.fsJournal.outputFile) ];
+          RuntimeDirectory = "wsgc-root-telemetry";
+          RuntimeDirectoryMode = "0755";
+          RuntimeDirectoryPreserve = "yes";
+          MemoryMax = "32M";
+          CPUQuota = "2%";
+          Nice = 19;
+          IOSchedulingClass = "idle";
+          PrivateNetwork = true;
         };
       };
     };

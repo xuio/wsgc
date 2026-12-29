@@ -20,18 +20,27 @@ pub struct ProcessSnapshot {
 
 impl ProcessSnapshot {
     pub fn capture() -> Self {
-        let tmux_paths = collect_tmux_pane_paths();
-        let docker_mounts = collect_container_bind_mounts();
-        let running_comms = collect_running_process_names();
-        #[cfg(target_os = "linux")]
-        let (proc_ok, proc_paths, proc_path_comms) = {
-            let (ok, paths) = collect_linux_proc_paths();
-            (ok, paths, Vec::new())
-        };
-        #[cfg(target_os = "macos")]
-        let (proc_ok, proc_paths, proc_path_comms) = collect_macos_lsof_snapshot();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let (proc_ok, proc_paths, proc_path_comms) = (true, Vec::new(), Vec::new());
+        let (tmux_paths, docker_mounts, running_comms, (proc_ok, proc_paths, proc_path_comms)) =
+            std::thread::scope(|s| {
+                let h_tmux = s.spawn(collect_tmux_pane_paths);
+                let h_docker = s.spawn(collect_container_bind_mounts);
+                let h_comms = s.spawn(collect_running_process_names);
+
+                #[cfg(target_os = "linux")]
+                let proc_res = {
+                    let (ok, paths) = collect_linux_proc_paths();
+                    (ok, paths, Vec::new())
+                };
+                #[cfg(target_os = "macos")]
+                let proc_res = collect_macos_proc_snapshot();
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let proc_res = (true, Vec::new(), Vec::new());
+
+                let tmux_paths = h_tmux.join().unwrap_or_default();
+                let docker_mounts = h_docker.join().unwrap_or_default();
+                let running_comms = h_comms.join().unwrap_or_default();
+                (tmux_paths, docker_mounts, running_comms, proc_res)
+            });
 
         Self {
             healthy: proc_ok,
@@ -154,9 +163,9 @@ pub fn has_open_files_now(path: &Path) -> Result<bool, String> {
     let canon = canonical_or_raw(path);
     #[cfg(target_os = "macos")]
     {
-        let (ok, paths, _) = collect_macos_lsof_snapshot();
+        let (ok, paths, _) = collect_macos_proc_snapshot();
         if !ok {
-            return Err("lsof open-file snapshot failed (fail-closed)".into());
+            return Err("macOS open-file snapshot failed (fail-closed)".into());
         }
         Ok(paths.iter().any(|p| p.starts_with(&canon)))
     }
@@ -173,6 +182,339 @@ pub fn has_open_files_now(path: &Path) -> Result<bool, String> {
         let _ = canon;
         Ok(false)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_interesting_macos_proc_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path != "/"
+        && !path.starts_with("/dev/")
+        && !path.starts_with("/System/")
+        && !path.starts_with("/usr/")
+        && !path.starts_with("/nix/store/")
+}
+
+/// Fast macOS open-FD / CWD snapshot: tries zero-subprocess native `libproc` first
+/// (~10ms), falling back to `lsof` automatically if `proc_listallpids` fails.
+#[cfg(target_os = "macos")]
+fn collect_macos_proc_snapshot() -> (bool, Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    if let Some((paths, path_comms)) = collect_macos_libproc_snapshot() {
+        return (true, paths, path_comms);
+    }
+    collect_macos_lsof_snapshot()
+}
+
+#[cfg(target_os = "macos")]
+type MacosProcPaths = (Vec<PathBuf>, Vec<(PathBuf, String)>);
+
+/// Zero-subprocess native macOS open-file/CWD inspector using `libproc` FFI
+/// (`proc_listallpids`, `PROC_PIDTBSDINFO`, `PROC_PIDVNODEPATHINFO`,
+/// `PROC_PIDLISTFDS`, and `PROC_PIDFDVNODEPATHINFO`).
+#[cfg(target_os = "macos")]
+fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
+    use std::ffi::{OsStr, c_char, c_int, c_void};
+    use std::mem::{offset_of, size_of};
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    const MAXCOMLEN: usize = 16;
+    const MAXPATHLEN: usize = 1024;
+    const PROC_PIDLISTFDS: c_int = 1;
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const PROC_PIDVNODEPATHINFO: c_int = 9;
+    const PROC_PIDFDVNODEPATHINFO: c_int = 2;
+    const PROX_FDTYPE_VNODE: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: libc::uid_t,
+        pbi_gid: libc::gid_t,
+        pbi_ruid: libc::uid_t,
+        pbi_rgid: libc::gid_t,
+        pbi_svuid: libc::uid_t,
+        pbi_svgid: libc::gid_t,
+        rfu_1: u32,
+        pbi_comm: [c_char; MAXCOMLEN],
+        pbi_name: [c_char; 2 * MAXCOMLEN],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFdInfo {
+        proc_fd: i32,
+        proc_fdtype: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VinfoStat {
+        vst_dev: u32,
+        vst_mode: u16,
+        vst_nlink: u16,
+        vst_ino: u64,
+        vst_uid: libc::uid_t,
+        vst_gid: libc::gid_t,
+        vst_atime: i64,
+        vst_atimensec: i64,
+        vst_mtime: i64,
+        vst_mtimensec: i64,
+        vst_ctime: i64,
+        vst_ctimensec: i64,
+        vst_birthtime: i64,
+        vst_birthtimensec: i64,
+        vst_size: libc::off_t,
+        vst_blocks: i64,
+        vst_blksize: i32,
+        vst_flags: u32,
+        vst_gen: u32,
+        vst_rdev: u32,
+        vst_qspare: [i64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VnodeInfo {
+        vi_stat: VinfoStat,
+        vi_type: c_int,
+        vi_pad: c_int,
+        vi_fsid: libc::fsid_t,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VnodeInfoPath {
+        vip_vi: VnodeInfo,
+        vip_path: [u8; MAXPATHLEN],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcVnodePathInfo {
+        pvi_cdir: VnodeInfoPath,
+        pvi_rdir: VnodeInfoPath,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VnodeFdInfoWithPath {
+        pfi: ProcFileInfo,
+        pvip: VnodeInfoPath,
+    }
+
+    // Compile-time Darwin ABI verification against <sys/proc_info.h>.
+    const _: () = assert!(size_of::<ProcBsdInfo>() == 136);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_uid) == 20);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_comm) == 48);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_name) == 64);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_nfiles) == 96);
+    const _: () = assert!(size_of::<ProcFdInfo>() == 8);
+    const _: () = assert!(size_of::<VinfoStat>() == 136);
+    const _: () = assert!(size_of::<VnodeInfo>() == 152);
+    const _: () = assert!(size_of::<VnodeInfoPath>() == 1176);
+    const _: () = assert!(size_of::<ProcFileInfo>() == 24);
+    const _: () = assert!(size_of::<ProcVnodePathInfo>() == 2352);
+    const _: () = assert!(offset_of!(ProcVnodePathInfo, pvi_cdir) + offset_of!(VnodeInfoPath, vip_path) == 152);
+    const _: () = assert!(size_of::<VnodeFdInfoWithPath>() == 1200);
+    const _: () = assert!(offset_of!(VnodeFdInfoWithPath, pvip) + offset_of!(VnodeInfoPath, vip_path) == 176);
+
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidfdinfo(
+            pid: c_int,
+            fd: c_int,
+            flavor: c_int,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+
+    fn c_char_buf_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn path_buf_from_c_bytes(buf: &[u8]) -> Option<PathBuf> {
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if nul == 0 {
+            return None;
+        }
+        let slice = &buf[..nul];
+        let lossy = String::from_utf8_lossy(slice);
+        if !is_interesting_macos_proc_path(&lossy) {
+            return None;
+        }
+        Some(PathBuf::from(OsStr::from_bytes(slice)))
+    }
+
+    let my_uid = unsafe { libc::geteuid() };
+    let est_count = unsafe { proc_listallpids(ptr::null_mut(), 0) };
+    if est_count <= 0 {
+        return None;
+    }
+
+    let mut pids = vec![0 as libc::pid_t; (est_count as usize).saturating_add(128)];
+    let got_pids = unsafe {
+        proc_listallpids(
+            pids.as_mut_ptr().cast::<c_void>(),
+            (pids.len() * size_of::<libc::pid_t>()) as c_int,
+        )
+    };
+    if got_pids <= 0 {
+        return None;
+    }
+    pids.truncate((got_pids as usize).min(pids.len()));
+
+    let mut paths = Vec::new();
+    let mut path_comms = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut bsd: ProcBsdInfo = unsafe { std::mem::zeroed() };
+    let mut vpi: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
+    let mut vfd: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+    let mut fd_buf: Vec<ProcFdInfo> = Vec::with_capacity(128);
+
+    let bsd_size = size_of::<ProcBsdInfo>() as c_int;
+    let vpi_size = size_of::<ProcVnodePathInfo>() as c_int;
+    let vfd_size = size_of::<VnodeFdInfoWithPath>() as c_int;
+    let fd_elem_size = size_of::<ProcFdInfo>();
+
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        let br = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd as *mut ProcBsdInfo).cast::<c_void>(),
+                bsd_size,
+            )
+        };
+        if br < bsd_size {
+            continue;
+        }
+        if bsd.pbi_uid != my_uid && bsd.pbi_ruid != my_uid {
+            continue;
+        }
+
+        let name = c_char_buf_to_string(&bsd.pbi_name);
+        let comm = if !name.is_empty() {
+            name
+        } else {
+            let c = c_char_buf_to_string(&bsd.pbi_comm);
+            if c.is_empty() {
+                String::from("process")
+            } else {
+                c
+            }
+        };
+
+        // 1. Current working directory (CWD)
+        let vr = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut vpi as *mut ProcVnodePathInfo).cast::<c_void>(),
+                vpi_size,
+            )
+        };
+        if vr >= vpi_size
+            && let Some(p) = path_buf_from_c_bytes(&vpi.pvi_cdir.vip_path)
+            && seen.insert(p.clone())
+        {
+            paths.push(p.clone());
+            path_comms.push((p, comm.clone()));
+        }
+
+        // 2. Open vnode file descriptors
+        let fd_bytes = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+        if fd_bytes <= 0 {
+            continue;
+        }
+        let needed_fds = (fd_bytes as usize / fd_elem_size).saturating_add(32);
+        if fd_buf.len() < needed_fds {
+            fd_buf.resize(
+                needed_fds,
+                ProcFdInfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0,
+                },
+            );
+        }
+        let got_fd_bytes = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDLISTFDS,
+                0,
+                fd_buf.as_mut_ptr().cast::<c_void>(),
+                (fd_buf.len() * fd_elem_size) as c_int,
+            )
+        };
+        if got_fd_bytes <= 0 {
+            continue;
+        }
+        let n_fds = (got_fd_bytes as usize / fd_elem_size).min(fd_buf.len());
+        for fd_entry in &fd_buf[..n_fds] {
+            if fd_entry.proc_fdtype != PROX_FDTYPE_VNODE {
+                continue;
+            }
+            let fr = unsafe {
+                proc_pidfdinfo(
+                    pid,
+                    fd_entry.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    (&mut vfd as *mut VnodeFdInfoWithPath).cast::<c_void>(),
+                    vfd_size,
+                )
+            };
+            if fr >= vfd_size
+                && let Some(p) = path_buf_from_c_bytes(&vfd.pvip.vip_path)
+                && seen.insert(p.clone())
+            {
+                paths.push(p.clone());
+                path_comms.push((p, comm.clone()));
+            }
+        }
+    }
+
+    Some((paths, path_comms))
 }
 
 /// Capture all open file/CWD paths for our UID in ONE fast kernel-table `lsof` pass
@@ -205,12 +547,7 @@ fn collect_macos_lsof_snapshot() -> (bool, Vec<PathBuf>, Vec<(PathBuf, String)>)
         if let Some(rest) = line.strip_prefix('c') {
             cur_comm = rest.to_string();
         } else if let Some(rest) = line.strip_prefix('n')
-            && rest.starts_with('/')
-            && !rest.starts_with("/dev/")
-            && !rest.starts_with("/System/")
-            && !rest.starts_with("/usr/")
-            && !rest.starts_with("/nix/store/")
-            && rest != "/"
+            && is_interesting_macos_proc_path(rest)
         {
             let p = PathBuf::from(rest);
             if seen.insert(p.clone()) {
@@ -448,42 +785,86 @@ fn collect_tmux_pane_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-fn collect_container_bind_mounts() -> Vec<PathBuf> {
-    let mut mounts = HashSet::new();
-    for bin in ["docker", "podman"] {
-        let Ok(ps) = Command::new(bin).args(["ps", "-q"]).output() else {
-            continue;
-        };
-        if !ps.status.success() {
-            continue;
+fn has_docker_socket() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let is_live_sock = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket());
+    for fixed in ["/var/run/docker.sock", "/run/docker.sock"] {
+        if is_live_sock(Path::new(fixed)) {
+            return true;
         }
-        let ids: Vec<String> = String::from_utf8_lossy(&ps.stdout)
-            .lines()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "inspect",
-            "--format",
-            "{{range .Mounts}}{{.Source}}\n{{end}}",
-        ]);
-        for id in &ids {
-            cmd.arg(id);
-        }
-        if let Ok(insp) = cmd.output()
-            && insp.status.success()
-        {
-            for line in String::from_utf8_lossy(&insp.stdout).lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    mounts.insert(canonical_or_raw(Path::new(t)));
-                }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let hp = Path::new(&home);
+        for rel in [
+            ".docker/run/docker.sock",
+            ".orbstack/run/docker.sock",
+            ".colima/default/docker.sock",
+            ".rd/docker.sock",
+        ] {
+            if is_live_sock(&hp.join(rel)) {
+                return true;
             }
         }
+    }
+    false
+}
+
+fn collect_single_engine_bind_mounts(bin: &str) -> Vec<PathBuf> {
+    let Ok(ps) = Command::new(bin).args(["ps", "-q"]).output() else {
+        return Vec::new();
+    };
+    if !ps.status.success() {
+        return Vec::new();
+    }
+    let ids: Vec<String> = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "inspect",
+        "--format",
+        "{{range .Mounts}}{{.Source}}\n{{end}}",
+    ]);
+    for id in &ids {
+        cmd.arg(id);
+    }
+    let mut out = Vec::new();
+    if let Ok(insp) = cmd.output()
+        && insp.status.success()
+    {
+        for line in String::from_utf8_lossy(&insp.stdout).lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                out.push(canonical_or_raw(Path::new(t)));
+            }
+        }
+    }
+    out
+}
+
+fn collect_container_bind_mounts() -> Vec<PathBuf> {
+    let check_docker = has_docker_socket();
+    let (docker_mounts, podman_mounts) = std::thread::scope(|s| {
+        let h_docker = check_docker.then(|| s.spawn(|| collect_single_engine_bind_mounts("docker")));
+        let podman_mounts = collect_single_engine_bind_mounts("podman");
+        let docker_mounts = h_docker
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (docker_mounts, podman_mounts)
+    });
+
+    let mut mounts = HashSet::new();
+    for m in docker_mounts.into_iter().chain(podman_mounts) {
+        mounts.insert(m);
     }
     mounts.into_iter().collect()
 }
@@ -603,5 +984,49 @@ mod tests {
             libc::flock(file.as_raw_fd(), libc::LOCK_UN);
         }
         assert!(!is_uv_cache_locked(tmp.path()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_libproc_snapshot_detects_own_cwd_and_open_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open_file_path = tmp.path().join("held_open.bin");
+        let held = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&open_file_path)
+            .unwrap();
+
+        let canon_file = canonical_or_raw(&open_file_path);
+        let canon_cwd = canonical_or_raw(&std::env::current_dir().unwrap());
+
+        let (paths, _path_comms) =
+            collect_macos_libproc_snapshot().expect("native macOS libproc snapshot must succeed");
+        assert!(
+            paths.iter().any(|p| p == &canon_file),
+            "expected libproc to detect open file {}",
+            canon_file.display()
+        );
+        if is_interesting_macos_proc_path(&canon_cwd.to_string_lossy()) {
+            assert!(
+                paths.iter().any(|p| p == &canon_cwd),
+                "expected libproc to detect own CWD {}",
+                canon_cwd.display()
+            );
+        }
+
+        let snap = ProcessSnapshot::capture();
+        assert!(snap.healthy);
+        assert_eq!(
+            snap.check_path(tmp.path()).state,
+            ActivityState::Active,
+            "open file inside tempdir must block check_path"
+        );
+        assert_eq!(has_open_files_now(tmp.path()), Ok(true));
+
+        drop(held);
+        assert_eq!(has_open_files_now(tmp.path()), Ok(false));
     }
 }

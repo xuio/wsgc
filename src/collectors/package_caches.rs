@@ -2,9 +2,10 @@ use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_c
 use crate::config::PackageCachesCollectorConfig;
 use crate::detectors::process::{ProcessSnapshot, is_uv_cache_locked, is_uv_mutator_active};
 use crate::detectors::{ActivityState, canonical_or_raw, paths_overlap};
+use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
     CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS,
-    RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached,
+    RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached_with_delta,
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
@@ -27,6 +28,12 @@ pub fn collect(
     collect_with_cache(cfg, now, proc_snap, None, next_id)
 }
 
+#[derive(Clone, Copy)]
+struct DirCacheView<'a> {
+    cache: Option<&'a DirSizeCache>,
+    delta: Option<&'a FsChangeDelta>,
+}
+
 /// Inspect globally shared developer & AI tool caches in parallel across `cfg.targets`,
 /// optionally reusing `DirSizeCache` for cold untouched cache directories while always
 /// measuring active/warm caches live.
@@ -37,7 +44,31 @@ pub fn collect_with_cache(
     dir_cache: Option<&DirSizeCache>,
     next_id: &mut usize,
 ) -> CollectorReport {
-    collect_inner(cfg, None, now, proc_snap, dir_cache, None, next_id)
+    collect_with_delta(cfg, now, proc_snap, dir_cache, None, next_id)
+}
+
+/// Same as `collect_with_cache`, also leveraging an optional kernel `FsChangeDelta`
+/// (`FSEvents` / `fanotify`) to serve kernel-clean package cache dirs from SQLite in O(1).
+pub fn collect_with_delta(
+    cfg: &PackageCachesCollectorConfig,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_inner(
+        cfg,
+        None,
+        now,
+        proc_snap,
+        DirCacheView {
+            cache: dir_cache,
+            delta,
+        },
+        None,
+        next_id,
+    )
 }
 
 /// Hermetic variant of `collect_with_cache` that expands `~/` targets relative to
@@ -50,7 +81,18 @@ pub fn collect_with_cache_in_home(
     dir_cache: Option<&DirSizeCache>,
     next_id: &mut usize,
 ) -> CollectorReport {
-    collect_inner(cfg, Some(home_dir), now, proc_snap, dir_cache, None, next_id)
+    collect_inner(
+        cfg,
+        Some(home_dir),
+        now,
+        proc_snap,
+        DirCacheView {
+            cache: dir_cache,
+            delta: None,
+        },
+        None,
+        next_id,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -59,7 +101,7 @@ fn collect_inner(
     home_override: Option<&Path>,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     uv_mutator_override: Option<bool>,
     next_id: &mut usize,
 ) -> CollectorReport {
@@ -635,7 +677,7 @@ fn inspect_removable_cache_dir(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
     let Some(path) = resolve_cache_path(raw_path, home_override) else {
@@ -680,7 +722,7 @@ fn inspect_cache_dir(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     uv_mutator_active: bool,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
@@ -693,13 +735,14 @@ fn inspect_cache_dir(
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(stats) = measure_directory_cached(
-        dir_cache,
+    let Ok(stats) = measure_directory_cached_with_delta(
+        dir_cache.cache,
         &path,
         meta.dev(),
         now.timestamp(),
         CACHE_DIR_STABLE_SECS,
         DEFAULT_DIR_CACHE_TTL_SECS,
+        dir_cache.delta,
     ) else {
         return false;
     };
@@ -784,7 +827,7 @@ fn inspect_shipit_updaters(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
     let Some(caches_dir) = resolve_cache_path("~/Library/Caches", home_override) else {
@@ -807,13 +850,14 @@ fn inspect_shipit_updaters(
 
     let eval_one = |(name, p): &(String, PathBuf)| -> Option<CollectorItem> {
         let meta = std::fs::symlink_metadata(p).ok()?;
-        let stats = measure_directory_cached(
-            dir_cache,
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
             p,
             meta.dev(),
             now.timestamp(),
             CACHE_DIR_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
         )
         .ok()?;
         if stats.total_bytes < min_bytes {
@@ -875,7 +919,7 @@ fn inspect_report_only_cache_dir(
     label: &str,
     min_bytes: u64,
     now: DateTime<Utc>,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
     let Some(path) = resolve_cache_path(raw_path, home_override) else {
@@ -887,13 +931,14 @@ fn inspect_report_only_cache_dir(
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(stats) = measure_directory_cached(
-        dir_cache,
+    let Ok(stats) = measure_directory_cached_with_delta(
+        dir_cache.cache,
         &path,
         meta.dev(),
         now.timestamp(),
         RADAR_DIR_CACHE_STABLE_SECS,
         RADAR_DIR_CACHE_TTL_SECS,
+        dir_cache.delta,
     ) else {
         return false;
     };
@@ -924,7 +969,7 @@ fn inspect_untracked_xdg_caches(
     home_override: Option<&Path>,
     min_bytes: u64,
     now: DateTime<Utc>,
-    dir_cache: Option<&DirSizeCache>,
+    dir_cache: DirCacheView<'_>,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
     const NAMED_XDG_CACHES: &[&str] = &[
@@ -965,13 +1010,14 @@ fn inspect_untracked_xdg_caches(
 
     let eval_one = |p: &PathBuf| -> Option<CollectorItem> {
         let meta = std::fs::symlink_metadata(p).ok()?;
-        let stats = measure_directory_cached(
-            dir_cache,
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
             p,
             meta.dev(),
             now.timestamp(),
             RADAR_DIR_CACHE_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
         )
         .ok()?;
         if stats.total_bytes < min_bytes {
@@ -1049,6 +1095,11 @@ mod tests {
             running_comms: HashSet::from(["uv".to_string()]),
         };
 
+        let empty_cache = DirCacheView {
+            cache: None,
+            delta: None,
+        };
+
         // 1. With uv_mutator_override = Some(false): eligible despite "uv" in running_comms & archive-v0 FD!
         let mut next_id = 1;
         let rep = collect_inner(
@@ -1056,7 +1107,7 @@ mod tests {
             Some(tmp.path()),
             cold_now,
             &proc_snap,
-            None,
+            empty_cache,
             Some(false),
             &mut next_id,
         );
@@ -1074,7 +1125,7 @@ mod tests {
             Some(tmp.path()),
             cold_now,
             &proc_snap,
-            None,
+            empty_cache,
             Some(true),
             &mut next_id,
         );
@@ -1104,7 +1155,7 @@ mod tests {
             Some(tmp.path()),
             cold_now,
             &proc_snap,
-            None,
+            empty_cache,
             Some(false),
             &mut next_id,
         );
@@ -1131,7 +1182,7 @@ mod tests {
             Some(tmp.path()),
             cold_now,
             &proc_snap,
-            None,
+            empty_cache,
             Some(false),
             &mut next_id,
         );

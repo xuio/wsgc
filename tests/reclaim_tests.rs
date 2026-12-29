@@ -17,8 +17,10 @@ use wsgc::fs::{DirStats, FileIdentity, sanitize_basename};
 use wsgc::planner::{Candidate, Plan};
 use wsgc::radar::{RadarEntry, RadarReport};
 use wsgc::reclaim::compress::{
-    apply_cold_compression, compute_compressible_ratio, evaluate_already_compressed_ratio,
-    plan_cold_compression, render_cold_compression,
+    FS_NOCOMP_FL, FS_NOCOW_FL, apply_cold_compression, btrfs_compression_xattr_disallows,
+    compute_compressible_ratio, evaluate_already_compressed_ratio,
+    inode_flags_disallow_compression, parse_mountinfo_disallows_compression, plan_cold_compression,
+    render_cold_compression,
 };
 use wsgc::reclaim::inode_prune::{prune_stale_tmp_entries, render_inode_prune};
 use wsgc::reclaim::worktrees::{WorktreeDisposition, audit_worktrees, render_worktrees_audit};
@@ -1100,4 +1102,84 @@ fn compress_cold_detects_already_compressed_files_and_blocks_redundant_recompres
         assert!(rendered_after.contains("already_comp=100.0%"));
         assert!(rendered_after.contains("uncomp="));
     }
+}
+
+#[test]
+fn compress_cold_vetoes_btrfs_nocow_nocomp_and_nodatacow_mount() {
+    // 1. Inode flags: +C (FS_NOCOW_FL) and +m (FS_NOCOMP_FL) must hard-veto compression.
+    let nocow_reason = inode_flags_disallow_compression(FS_NOCOW_FL)
+        .expect("FS_NOCOW_FL (+C) must disallow compression");
+    assert!(nocow_reason.contains("NOCOW"));
+    assert!(nocow_reason.contains("+C"));
+
+    let nocomp_reason = inode_flags_disallow_compression(FS_NOCOMP_FL)
+        .expect("FS_NOCOMP_FL (+m) must disallow compression");
+    assert!(nocomp_reason.contains("NOCOMP"));
+    assert!(nocomp_reason.contains("+m"));
+
+    assert!(inode_flags_disallow_compression(FS_NOCOW_FL | FS_NOCOMP_FL).is_some());
+    assert_eq!(inode_flags_disallow_compression(0), None);
+    // Unrelated flags (e.g. FS_EXTENT_FL = 0x80000) must not trigger a false veto.
+    assert_eq!(inode_flags_disallow_compression(0x0008_0000), None);
+
+    // 2. btrfs.compression xattr values.
+    assert!(btrfs_compression_xattr_disallows(b"no"));
+    assert!(btrfs_compression_xattr_disallows(b"none"));
+    assert!(btrfs_compression_xattr_disallows(b"NO\n"));
+    assert!(btrfs_compression_xattr_disallows(b"none\0"));
+    assert!(!btrfs_compression_xattr_disallows(b"zstd"));
+    assert!(!btrfs_compression_xattr_disallows(b"zstd:3"));
+    assert!(!btrfs_compression_xattr_disallows(b""));
+
+    // 3. Realistic /proc/self/mountinfo parsing with longest-prefix matching and \040 escapes.
+    let mountinfo = "\
+29 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvol=/@
+74 29 0:25 /@libvirt /var/lib/libvirt/images rw,relatime shared:32 - btrfs /dev/nvme0n1p2 rw,nodatacow,ssd,space_cache=v2,subvol=/@libvirt
+75 29 0:25 /@vm-nocomp /var/lib/vm-nocomp rw,noatime shared:33 - btrfs /dev/nvme0n1p2 rw,compress=no,ssd,subvol=/@vm-nocomp
+76 29 0:25 /@vm-none /var/lib/vm-none rw,compress=none shared:34 - btrfs /dev/nvme0n1p2 rw,ssd,subvol=/@vm-none
+77 29 0:25 /@vm-space /srv/my\\040vm\\040images rw,relatime shared:35 - btrfs /dev/nvme0n1p2 rw,nodatacow,subvol=/@vm-space
+78 29 0:26 /@share /srv/share rw,relatime shared:36 - btrfs /dev/sda1 rw,compress=zstd:3,space_cache=v2,subvol=/@share
+";
+
+    // /var/lib/libvirt/images and anything inside it MUST be blocked due to `nodatacow`.
+    let libvirt_block =
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/var/lib/libvirt/images"))
+            .expect("/var/lib/libvirt/images mounted nodatacow must be blocked");
+    assert!(libvirt_block.contains("nodatacow"));
+
+    let win_vm_block = parse_mountinfo_disallows_compression(
+        mountinfo,
+        Path::new("/var/lib/libvirt/images/win11/disk"),
+    )
+    .expect("subdirectory under nodatacow mount must inherit block");
+    assert!(win_vm_block.contains("nodatacow"));
+
+    // Component-boundary check: `/var/lib/libvirt/images2` falls back to `/` (compress=zstd:3) -> allowed.
+    assert_eq!(
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/var/lib/libvirt/images2/cold")),
+        None
+    );
+
+    // `compress=no` in superblock options and `compress=none` in mount options (field 5).
+    let nocomp_block =
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/var/lib/vm-nocomp/disk"))
+            .expect("compress=no mount must be blocked");
+    assert!(nocomp_block.contains("compress=no"));
+
+    let none_block =
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/var/lib/vm-none/disk"))
+            .expect("compress=none mount option must be blocked");
+    assert!(none_block.contains("compress=none"));
+
+    // Octal `\040` escaped mount path.
+    let escaped_block =
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/srv/my vm images/win11"))
+            .expect("octal-escaped mount path with nodatacow must be blocked");
+    assert!(escaped_block.contains("nodatacow"));
+
+    // `/srv/share` mounted `compress=zstd:3` MUST be allowed!
+    assert_eq!(
+        parse_mountinfo_disallows_compression(mountinfo, Path::new("/srv/share/cold-archive")),
+        None
+    );
 }

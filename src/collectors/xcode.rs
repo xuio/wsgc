@@ -3,9 +3,13 @@ use crate::collectors::{
 };
 use crate::config::XcodeSimulatorsCollectorConfig;
 use crate::detectors::process::ProcessSnapshot;
-use crate::fs::measure_directory;
+use crate::fs::fsevents::FsChangeDelta;
+use crate::fs::{
+    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
+    measure_directory_cached_with_delta,
+};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +24,35 @@ const ACTIVE_XCODE_PROCS: &[&str] = &[
     "com.apple.CoreSimulator.CoreSimulatorService",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+const XCODE_CACHE_BYPASS_PROCS: &[&str] = &[
+    "Xcode",
+    "xcodebuild",
+    "Simulator",
+    "simctl",
+    "CoreSimulatorService",
+    "com.apple.CoreSimulator.CoreSimulatorService",
+];
+
+/// Cache TTL (30 minutes) for parsed `xcrun simctl` runtime & device JSON output.
+const XCODE_SIMCTL_CACHE_TTL_SECS: i64 = 30 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct XcodeCacheMtimes {
+    devices_mtime: Option<i64>,
+    volumes_mtime: Option<i64>,
+    images_mtime: Option<i64>,
+    derived_data_mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct XcodeSimctlCache {
+    cached_at: i64,
+    mtimes: XcodeCacheMtimes,
+    runtimes: Vec<SimRuntimeEntry>,
+    devices: SimDevicesResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimRuntimeEntry {
     pub identifier: String,
@@ -42,13 +74,13 @@ pub struct SimRuntimeEntry {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimDevicesResponse {
     #[serde(default)]
     devices: BTreeMap<String, Vec<SimDeviceEntry>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SimDeviceEntry {
     udid: String,
@@ -65,10 +97,105 @@ struct SimDeviceEntry {
     last_used_at: Option<String>,
 }
 
+fn path_mtime(path: &Path) -> Option<i64> {
+    std::fs::symlink_metadata(path).ok().map(|m| m.mtime())
+}
+
+fn capture_xcode_cache_mtimes() -> XcodeCacheMtimes {
+    XcodeCacheMtimes {
+        devices_mtime: path_mtime(&crate::config::expand_tilde(&PathBuf::from(
+            "~/Library/Developer/CoreSimulator/Devices",
+        ))),
+        volumes_mtime: path_mtime(Path::new("/Library/Developer/CoreSimulator/Volumes")),
+        images_mtime: path_mtime(Path::new("/Library/Developer/CoreSimulator/Images")),
+        derived_data_mtime: path_mtime(&crate::config::expand_tilde(&PathBuf::from(
+            "~/Library/Developer/Xcode/DerivedData",
+        ))),
+    }
+}
+
+fn load_valid_simctl_cache(
+    state_dir: &Path,
+    expected_mtimes: &XcodeCacheMtimes,
+    now_ts: i64,
+    bypass_active: bool,
+) -> Option<XcodeSimctlCache> {
+    if bypass_active {
+        return None;
+    }
+    let cache_path = state_dir.join("xcode_simctl_cache.json");
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let parsed: XcodeSimctlCache = serde_json::from_str(&raw).ok()?;
+    if parsed.mtimes != *expected_mtimes {
+        return None;
+    }
+    let cache_age = now_ts.checked_sub(parsed.cached_at)?;
+    if !(0..=XCODE_SIMCTL_CACHE_TTL_SECS).contains(&cache_age) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn save_simctl_cache(
+    state_dir: &Path,
+    mtimes: &XcodeCacheMtimes,
+    now_ts: i64,
+    runtimes: &[SimRuntimeEntry],
+    devices: &SimDevicesResponse,
+) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let payload = XcodeSimctlCache {
+        cached_at: now_ts,
+        mtimes: mtimes.clone(),
+        runtimes: runtimes.to_vec(),
+        devices: devices.clone(),
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let target = state_dir.join("xcode_simctl_cache.json");
+    let tmp = state_dir.join(format!(
+        ".xcode_simctl_cache.json.tmp.{}",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn collect(
     cfg: &XcodeSimulatorsCollectorConfig,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_state_dir(cfg, None, now, proc_snap, next_id)
+}
+
+/// Same as `collect`, with optional `state_dir` caching of parsed `xcrun simctl` runtime
+/// and device JSON (`<state_dir>/xcode_simctl_cache.json`, 30m TTL, mtime-invalidated,
+/// bypassed whenever Xcode/simctl/CoreSimulatorService is running).
+pub fn collect_with_state_dir(
+    cfg: &XcodeSimulatorsCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_delta(cfg, state_dir, now, proc_snap, None, None, next_id)
+}
+
+/// Same as `collect_with_state_dir`, sharing an existing `DirSizeCache` and optional
+/// kernel `FsChangeDelta` for O(1) measurement of untouched DerivedData/CoreSimulator dirs.
+pub fn collect_with_delta(
+    cfg: &XcodeSimulatorsCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    shared_dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
     if !cfg!(target_os = "macos") {
@@ -86,95 +213,123 @@ pub fn collect(
     let mut items = Vec::new();
     let mut details = Vec::new();
     let mut ok = true;
+    let now_ts = now.timestamp();
 
     let xcode_busy = proc_snap.any_process_named(&ACTIVE_XCODE_PROCS[..5]);
+    let cache_bypass_active = proc_snap.any_process_named(XCODE_CACHE_BYPASS_PROCS);
 
-    // 1. Outdated / unused iOS / watchOS / tvOS / visionOS Simulator runtimes.
+    // 1 & 2. Outdated/unused Simulator runtimes + Simulator devices (cached in `<state_dir>/xcode_simctl_cache.json`).
     let mut superseded_runtime_ids: HashSet<String> = HashSet::new();
     if Path::new("/usr/bin/xcrun").is_file() {
-        match run_cmd_with_timeout(
-            "/usr/bin/xcrun",
-            &["simctl", "runtime", "list", "-j"],
-            Duration::from_secs(20),
-        ) {
-            Ok(out) if out.success => match parse_sim_runtimes_json(&out.stdout) {
-                Ok(runtimes) => {
-                    details.push(format!("runtimes={}", runtimes.len()));
-                    let decisions = evaluate_runtimes(
-                        &runtimes,
-                        now,
-                        cfg.keep_latest_runtimes,
-                        cfg.runtime_idle_days,
-                    );
-                    for eval in decisions {
-                        let rt = eval.runtime;
-                        let outdated = eval.outdated;
-                        let idle_hours = eval.idle_hours;
-                        let eligible = eval.eligible;
-                        let mut blocks = eval.block_reasons;
-                        if outdated && !rt.runtime_identifier.is_empty() {
-                            superseded_runtime_ids.insert(rt.runtime_identifier.clone());
-                        }
-                        if xcode_busy {
-                            blocks.push("Xcode/Simulator process active".into());
-                        }
-                        let final_eligible = eligible && blocks.is_empty();
-                        items.push(CollectorItem {
-                            id: next_collector_id(next_id),
-                            collector: "xcode_simulators".into(),
-                            kind: if outdated {
-                                "simulator_runtime_outdated".into()
-                            } else {
-                                "simulator_runtime".into()
-                            },
-                            label: format!(
-                                "Simulator runtime {} ({}, {})",
-                                rt.version,
-                                short_platform(&rt.platform_identifier),
-                                rt.build
-                            ),
-                            path: None,
-                            size_bytes: rt.size_bytes,
-                            reclaimable_bytes: if final_eligible || outdated {
-                                rt.size_bytes
-                            } else {
-                                0
-                            },
-                            idle_hours,
-                            eligible: final_eligible,
-                            action: cfg.action,
-                            prune_op: CollectorPruneOp::SimctlDeleteRuntime {
-                                identifier: rt.identifier,
-                            },
-                            block_reasons: blocks,
-                        });
+        let current_mtimes = state_dir.map(|_| capture_xcode_cache_mtimes());
+        let cached = state_dir.and_then(|sd| {
+            let mtimes = current_mtimes.as_ref()?;
+            load_valid_simctl_cache(sd, mtimes, now_ts, cache_bypass_active)
+        });
+
+        let (runtimes_opt, devices_opt) = if let Some(hit) = cached {
+            details.push("simctl_cache=hit".into());
+            (Some(hit.runtimes), Some(hit.devices))
+        } else {
+            let rts = match run_cmd_with_timeout(
+                "/usr/bin/xcrun",
+                &["simctl", "runtime", "list", "-j"],
+                Duration::from_secs(20),
+            ) {
+                Ok(out) if out.success => match parse_sim_runtimes_json(&out.stdout) {
+                    Ok(runtimes) => Some(runtimes),
+                    Err(e) => {
+                        ok = false;
+                        details.push(format!("runtime_parse_err={}", e));
+                        None
                     }
+                },
+                Ok(out) => {
+                    // On hosts without Xcode / CoreSimulator installed, xcrun exits non-zero cleanly.
+                    details.push(format!(
+                        "simctl runtimes unavailable ({})",
+                        out.stderr.lines().next().unwrap_or("not installed")
+                    ));
+                    None
                 }
                 Err(e) => {
-                    ok = false;
-                    details.push(format!("runtime_parse_err={}", e));
+                    details.push(format!("simctl skipped ({})", e));
+                    None
                 }
-            },
-            Ok(out) => {
-                // On hosts without Xcode / CoreSimulator installed, xcrun exits non-zero cleanly.
-                details.push(format!(
-                    "simctl runtimes unavailable ({})",
-                    out.stderr.lines().next().unwrap_or("not installed")
-                ));
+            };
+
+            let devs = run_cmd_with_timeout(
+                "/usr/bin/xcrun",
+                &["simctl", "list", "devices", "-j"],
+                Duration::from_secs(20),
+            )
+            .ok()
+            .filter(|out| out.success)
+            .and_then(|out| serde_json::from_str::<SimDevicesResponse>(&out.stdout).ok());
+
+            if let (Some(sd), Some(mtimes), Some(r), Some(d)) =
+                (state_dir, current_mtimes.as_ref(), rts.as_ref(), devs.as_ref())
+            {
+                save_simctl_cache(sd, mtimes, now_ts, r, d);
             }
-            Err(e) => {
-                details.push(format!("simctl skipped ({})", e));
+
+            (rts, devs)
+        };
+
+        if let Some(runtimes) = runtimes_opt {
+            details.push(format!("runtimes={}", runtimes.len()));
+            let decisions = evaluate_runtimes(
+                &runtimes,
+                now,
+                cfg.keep_latest_runtimes,
+                cfg.runtime_idle_days,
+            );
+            for eval in decisions {
+                let rt = eval.runtime;
+                let outdated = eval.outdated;
+                let idle_hours = eval.idle_hours;
+                let eligible = eval.eligible;
+                let mut blocks = eval.block_reasons;
+                if outdated && !rt.runtime_identifier.is_empty() {
+                    superseded_runtime_ids.insert(rt.runtime_identifier.clone());
+                }
+                if xcode_busy {
+                    blocks.push("Xcode/Simulator process active".into());
+                }
+                let final_eligible = eligible && blocks.is_empty();
+                items.push(CollectorItem {
+                    id: next_collector_id(next_id),
+                    collector: "xcode_simulators".into(),
+                    kind: if outdated {
+                        "simulator_runtime_outdated".into()
+                    } else {
+                        "simulator_runtime".into()
+                    },
+                    label: format!(
+                        "Simulator runtime {} ({}, {})",
+                        rt.version,
+                        short_platform(&rt.platform_identifier),
+                        rt.build
+                    ),
+                    path: None,
+                    size_bytes: rt.size_bytes,
+                    reclaimable_bytes: if final_eligible || outdated {
+                        rt.size_bytes
+                    } else {
+                        0
+                    },
+                    idle_hours,
+                    eligible: final_eligible,
+                    action: cfg.action,
+                    prune_op: CollectorPruneOp::SimctlDeleteRuntime {
+                        identifier: rt.identifier,
+                    },
+                    block_reasons: blocks,
+                });
             }
         }
 
-        // 2. Simulator devices: unavailable devices + bloated Shutdown devices idle > device_idle_days.
-        if let Ok(out) = run_cmd_with_timeout(
-            "/usr/bin/xcrun",
-            &["simctl", "list", "devices", "-j"],
-            Duration::from_secs(20),
-        ) && out.success
-            && let Ok(parsed) = serde_json::from_str::<SimDevicesResponse>(&out.stdout)
-        {
+        if let Some(parsed) = devices_opt {
             let mut unavail_count = 0usize;
             let mut unavail_bytes = 0u64;
             let mut total_dev_count = 0usize;
@@ -273,6 +428,8 @@ pub fn collect(
         }
     }
 
+    let mut lazy_dir_cache: Option<Option<DirSizeCache>> = None;
+
     // 3. ~/Library/Developer/CoreSimulator/Caches (dyld shared caches for simulators — 100% regenerable).
     collect_xcode_dir_entries(
         &crate::config::expand_tilde(&PathBuf::from("~/Library/Developer/CoreSimulator/Caches")),
@@ -283,6 +440,10 @@ pub fn collect(
         cfg.action,
         now,
         proc_snap,
+        state_dir,
+        shared_dir_cache,
+        delta,
+        &mut lazy_dir_cache,
         next_id,
         &mut items,
     );
@@ -297,6 +458,10 @@ pub fn collect(
         cfg.action,
         now,
         proc_snap,
+        state_dir,
+        shared_dir_cache,
+        delta,
+        &mut lazy_dir_cache,
         next_id,
         &mut items,
     );
@@ -313,6 +478,10 @@ pub fn collect(
         cfg.action,
         now,
         proc_snap,
+        state_dir,
+        shared_dir_cache,
+        delta,
+        &mut lazy_dir_cache,
         next_id,
         &mut items,
     );
@@ -349,6 +518,10 @@ fn collect_xcode_dir_entries(
     action: crate::config::CollectorAction,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
+    state_dir: Option<&Path>,
+    shared_dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    lazy_dir_cache: &mut Option<Option<DirSizeCache>>,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
 ) {
@@ -371,7 +544,20 @@ fn collect_xcode_dir_entries(
         if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
             continue;
         }
-        let Ok(stats) = measure_directory(&p, expected_dev) else {
+        let dir_cache = shared_dir_cache.or_else(|| {
+            lazy_dir_cache
+                .get_or_insert_with(|| state_dir.and_then(DirSizeCache::open_optional))
+                .as_ref()
+        });
+        let Ok(stats) = measure_directory_cached_with_delta(
+            dir_cache,
+            &p,
+            expected_dev,
+            now.timestamp(),
+            CACHE_DIR_STABLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            delta,
+        ) else {
             continue;
         };
         if stats.total_bytes < 64 * 1024 * 1024 {
@@ -543,5 +729,65 @@ mod tests {
         assert_eq!(by_ver["27.1"], (false, false));
         assert_eq!(by_ver["27.0"], (true, true));
         assert_eq!(by_ver["26.5"], (true, true));
+    }
+
+    #[test]
+    fn simctl_cache_honors_mtimes_ttl_and_active_process_bypass() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let mtimes = XcodeCacheMtimes {
+            devices_mtime: Some(1_000),
+            volumes_mtime: Some(2_000),
+            images_mtime: None,
+            derived_data_mtime: Some(3_000),
+        };
+        let runtimes = vec![SimRuntimeEntry {
+            identifier: "RT-1".into(),
+            platform_identifier: "com.apple.platform.iphonesimulator".into(),
+            runtime_identifier: "iOS-27-0".into(),
+            version: "27.0".into(),
+            build: "24A1".into(),
+            deletable: true,
+            size_bytes: 1_000_000_000,
+            last_used_at: None,
+            state: "Ready".into(),
+        }];
+        let devices = SimDevicesResponse {
+            devices: BTreeMap::new(),
+        };
+
+        let now_ts = 1_700_000_000;
+        save_simctl_cache(&state_dir, &mtimes, now_ts, &runtimes, &devices);
+
+        // Fresh + matching mtimes + idle -> HIT!
+        let hit = load_valid_simctl_cache(&state_dir, &mtimes, now_ts + 600, false)
+            .expect("expected simctl cache hit");
+        assert_eq!(hit.runtimes.len(), 1);
+        assert_eq!(hit.runtimes[0].identifier, "RT-1");
+
+        // Active Xcode / simctl / CoreSimulatorService process -> BYPASS (miss)!
+        assert!(load_valid_simctl_cache(&state_dir, &mtimes, now_ts + 600, true).is_none());
+
+        // Any mtime change -> INVALIDATE (miss)!
+        let mut changed = mtimes.clone();
+        changed.devices_mtime = Some(1_001);
+        assert!(load_valid_simctl_cache(&state_dir, &changed, now_ts + 600, false).is_none());
+
+        let mut images_created = mtimes.clone();
+        images_created.images_mtime = Some(4_000);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &images_created, now_ts + 600, false).is_none()
+        );
+
+        // Expired TTL (>30 min) -> MISS!
+        assert!(
+            load_valid_simctl_cache(
+                &state_dir,
+                &mtimes,
+                now_ts + XCODE_SIMCTL_CACHE_TTL_SECS + 1,
+                false
+            )
+            .is_none()
+        );
     }
 }

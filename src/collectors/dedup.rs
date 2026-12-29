@@ -343,6 +343,43 @@ struct DedupWalkCtx<'a> {
     dir_index: &'a HashMap<String, DedupDirIndexRow>,
     pending_upserts: &'a Mutex<Vec<DedupDirIndexUpsert>>,
     dir_index_hits: &'a AtomicUsize,
+    delta_hits: &'a AtomicUsize,
+    is_subtree_clean: Option<&'a (dyn Fn(&Path) -> bool + Sync)>,
+}
+
+/// Returns `true` on Linux when `path` has `FS_NOCOW_FL` (`chattr +C`, `0x0080_0000`)
+/// set via `FS_IOC_GETFLAGS` (`0x8008_6601`). Works on both regular files and directories
+/// without following symlinks. Always returns `false` on non-Linux OSes or filesystems
+/// that do not support `FS_IOC_GETFLAGS`.
+pub fn is_btrfs_nocow(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+        const FS_NOCOW_FL: u32 = 0x0080_0000;
+
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        else {
+            return false;
+        };
+        // `FS_IOC_GETFLAGS` writes a 32-bit `int` flag word; a 2-element array
+        // guarantees 8 zero-initialized bytes across 64-bit ABIs while reading `flags[0]`
+        // cleanly regardless of endianness.
+        let mut flags: [u32; 2] = [0, 0];
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS as _, flags.as_mut_ptr()) };
+        rc == 0 && (flags[0] & FS_NOCOW_FL) != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 struct SubdirWork {
@@ -382,6 +419,100 @@ fn is_dedup_dir_index_hit(
     (0..=DEDUP_DIR_INDEX_TTL_SECS).contains(&cache_age)
 }
 
+/// Kernel-delta cache match for `dedup_dir_index`: ignores the 2-hour `top_mtime` stability
+/// threshold and skips `symlink_metadata` / `read_dir` completely when the kernel event stream
+/// confirms zero mutations under the directory since the last scan.
+fn is_dedup_dir_index_delta_hit(
+    row: &DedupDirIndexRow,
+    expected_dev: Option<u64>,
+    min_bytes: u64,
+    remaining_depth: usize,
+    now_ts: i64,
+) -> bool {
+    if let Some(dev) = expected_dev
+        && row.dev != dev
+    {
+        return false;
+    }
+    if row.min_bytes != min_bytes || row.max_depth != remaining_depth {
+        return false;
+    }
+    let Some(cache_age) = now_ts.checked_sub(row.cached_at) else {
+        return false;
+    };
+    (0..=DEDUP_DIR_INDEX_TTL_SECS).contains(&cache_age)
+}
+
+fn decode_cached_file_cands(
+    files_json: &str,
+    expected_dev: u64,
+    min_bytes: u64,
+) -> Option<Vec<FileCand>> {
+    let cached_cands = serde_json::from_str::<Vec<CachedFileCand>>(files_json).ok()?;
+    Some(
+        cached_cands
+            .into_iter()
+            .filter_map(|c| {
+                let p = PathBuf::from(c.path);
+                if is_hard_denied_path(&p) || c.dev != expected_dev || c.size < min_bytes {
+                    return None;
+                }
+                Some(FileCand {
+                    path: p,
+                    dev: c.dev,
+                    ino: c.ino,
+                    size: c.size,
+                    mtime: c.mtime,
+                    ctime: c.ctime,
+                    phys_offset: None,
+                })
+            })
+            .collect(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_dir_index_upsert(
+    pending_upserts: &Mutex<Vec<DedupDirIndexUpsert>>,
+    dir: &Path,
+    dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    min_bytes: u64,
+    remaining_depth: usize,
+    files: &[FileCand],
+) {
+    let Some(dir_key) = dir.to_str() else {
+        return;
+    };
+    if !files.iter().all(|c| c.path.to_str().is_some()) {
+        return;
+    }
+    let compact: Vec<CachedFileCand> = files
+        .iter()
+        .map(|c| CachedFileCand {
+            path: c.path.to_string_lossy().into_owned(),
+            dev: c.dev,
+            ino: c.ino,
+            size: c.size,
+            mtime: c.mtime,
+            ctime: c.ctime,
+        })
+        .collect();
+    if let Ok(files_json) = serde_json::to_string(&compact) {
+        let mut guard = pending_upserts.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(DedupDirIndexUpsert {
+            dir_path: dir_key.to_string(),
+            dev,
+            top_mtime,
+            top_ctime,
+            min_bytes,
+            max_depth: remaining_depth,
+            files_json,
+        });
+    }
+}
+
 fn file_cand_from_path(path: PathBuf, expected_dev: u64, min_bytes: u64) -> Option<FileCand> {
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
@@ -393,6 +524,9 @@ fn file_cand_from_path(path: PathBuf, expected_dev: u64, min_bytes: u64) -> Opti
     }
     let alloc = meta.blocks().saturating_mul(512);
     if alloc < min_bytes / 2 {
+        return None;
+    }
+    if is_btrfs_nocow(&path) {
         return None;
     }
     Some(FileCand {
@@ -516,10 +650,38 @@ fn enumerate_dedup_dir(
                 if !descend_subdirs {
                     continue;
                 }
+                // Kernel-delta fast path: if this depth 1..=3 subdir is clean and has a valid
+                // cached index row on `expected_dev`, skip `symlink_metadata` and `FS_IOC_GETFLAGS`
+                // completely and let `process_dedup_subdir` serve cached candidates in O(1).
+                if check_cache
+                    && let Some(clean_fn) = ctx.is_subtree_clean
+                    && clean_fn(&p)
+                    && let Some(dir_key) = p.to_str()
+                    && let Some(row) = ctx.dir_index.get(dir_key)
+                    && is_dedup_dir_index_delta_hit(
+                        row,
+                        Some(ctx.expected_dev),
+                        ctx.min_bytes,
+                        ctx.max_depth.saturating_sub(child_depth),
+                        ctx.now_ts,
+                    )
+                {
+                    subdirs.push(SubdirWork {
+                        path: p,
+                        cache_meta: None,
+                        needs_dev_check: false,
+                    });
+                    continue;
+                }
                 let Ok(m) = std::fs::symlink_metadata(&p) else {
                     continue;
                 };
                 if !m.is_dir() || m.file_type().is_symlink() || m.dev() != ctx.expected_dev {
+                    continue;
+                }
+                // Hard safety veto: never enter Linux Btrfs NOCOW (`chattr +C`) directories
+                // (e.g. VM image pools or databases).
+                if is_btrfs_nocow(&p) {
                     continue;
                 }
                 subdirs.push(SubdirWork {
@@ -548,6 +710,27 @@ fn process_dedup_subdir(
     let remaining_depth = ctx.max_depth.saturating_sub(child_depth);
 
     if (1..=3).contains(&child_depth) {
+        // Kernel-delta fast path: skip `symlink_metadata` and `read_dir` completely when the
+        // kernel watcher guarantees this subtree had zero writes since `row.cached_at`.
+        if let Some(clean_fn) = ctx.is_subtree_clean
+            && clean_fn(&sub.path)
+            && let Some(dir_key) = sub.path.to_str()
+            && let Some(row) = ctx.dir_index.get(dir_key)
+            && is_dedup_dir_index_delta_hit(
+                row,
+                Some(ctx.expected_dev),
+                ctx.min_bytes,
+                remaining_depth,
+                ctx.now_ts,
+            )
+            && let Some(cands) =
+                decode_cached_file_cands(&row.files_json, ctx.expected_dev, ctx.min_bytes)
+        {
+            ctx.dir_index_hits.fetch_add(1, Ordering::Relaxed);
+            ctx.delta_hits.fetch_add(1, Ordering::Relaxed);
+            return cands;
+        }
+
         let (sub_mtime, sub_ctime) = match sub.cache_meta {
             Some(mc) => mc,
             None => {
@@ -555,6 +738,9 @@ fn process_dedup_subdir(
                     return Vec::new();
                 };
                 if !m.is_dir() || m.file_type().is_symlink() || m.dev() != ctx.expected_dev {
+                    return Vec::new();
+                }
+                if is_btrfs_nocow(&sub.path) {
                     return Vec::new();
                 }
                 (m.mtime(), m.ctime())
@@ -572,60 +758,25 @@ fn process_dedup_subdir(
                 remaining_depth,
                 ctx.now_ts,
             )
-            && let Ok(cached_cands) = serde_json::from_str::<Vec<CachedFileCand>>(&row.files_json)
+            && let Some(cands) =
+                decode_cached_file_cands(&row.files_json, ctx.expected_dev, ctx.min_bytes)
         {
             ctx.dir_index_hits.fetch_add(1, Ordering::Relaxed);
-            return cached_cands
-                .into_iter()
-                .filter_map(|c| {
-                    let p = PathBuf::from(c.path);
-                    if is_hard_denied_path(&p) || c.dev != ctx.expected_dev || c.size < ctx.min_bytes
-                    {
-                        return None;
-                    }
-                    Some(FileCand {
-                        path: p,
-                        dev: c.dev,
-                        ino: c.ino,
-                        size: c.size,
-                        mtime: c.mtime,
-                        ctime: c.ctime,
-                        phys_offset: None,
-                    })
-                })
-                .collect();
+            return cands;
         }
 
         // Cache MISS: walk this subtree recursively in parallel, then record for batch upsert.
         let subtree_files = walk_dir_dedup(&sub.path, child_depth, ctx);
-
-        if let Some(dir_key) = sub.path.to_str()
-            && subtree_files.iter().all(|c| c.path.to_str().is_some())
-        {
-            let compact: Vec<CachedFileCand> = subtree_files
-                .iter()
-                .map(|c| CachedFileCand {
-                    path: c.path.to_string_lossy().into_owned(),
-                    dev: c.dev,
-                    ino: c.ino,
-                    size: c.size,
-                    mtime: c.mtime,
-                    ctime: c.ctime,
-                })
-                .collect();
-            if let Ok(files_json) = serde_json::to_string(&compact) {
-                let mut guard = ctx.pending_upserts.lock().unwrap_or_else(|e| e.into_inner());
-                guard.push(DedupDirIndexUpsert {
-                    dir_path: dir_key.to_string(),
-                    dev: ctx.expected_dev,
-                    top_mtime: sub_mtime,
-                    top_ctime: sub_ctime,
-                    min_bytes: ctx.min_bytes,
-                    max_depth: remaining_depth,
-                    files_json,
-                });
-            }
-        }
+        queue_dir_index_upsert(
+            ctx.pending_upserts,
+            &sub.path,
+            ctx.expected_dev,
+            sub_mtime,
+            sub_ctime,
+            ctx.min_bytes,
+            remaining_depth,
+            &subtree_files,
+        );
 
         return subtree_files;
     }
@@ -635,6 +786,9 @@ fn process_dedup_subdir(
             return Vec::new();
         };
         if !m.is_dir() || m.file_type().is_symlink() || m.dev() != ctx.expected_dev {
+            return Vec::new();
+        }
+        if is_btrfs_nocow(&sub.path) {
             return Vec::new();
         }
     }
@@ -723,7 +877,7 @@ pub fn collect(
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
-    collect_with_extra_candidates(cfg, state_dir, proc_snap, &[], next_id)
+    collect_with_delta(cfg, state_dir, proc_snap, &[], None, next_id)
 }
 
 /// Same as `collect`, plus optional pre-discovered `extra_files` fed directly into Stage 1
@@ -733,6 +887,23 @@ pub fn collect_with_extra_candidates(
     state_dir: &Path,
     proc_snap: &ProcessSnapshot,
     extra_files: &[PathBuf],
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_delta(cfg, state_dir, proc_snap, extra_files, None, next_id)
+}
+
+/// Kernel-delta-aware duplicate file collector.
+///
+/// When `is_subtree_clean` is `Some(clean_fn)`, checks `dedup_dir_index` at depth 0
+/// (configured `cfg.dirs` roots) AND depths 1..=3. Any clean directory with a non-expired
+/// cached index row (`<= 6h`, matching `dev`, `min_bytes`, and `remaining_depth`) emits
+/// its cached `FileCand`s directly in O(1) without calling `symlink_metadata` or `read_dir`.
+pub fn collect_with_delta(
+    cfg: &DedupCollectorConfig,
+    state_dir: &Path,
+    proc_snap: &ProcessSnapshot,
+    extra_files: &[PathBuf],
+    is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let min_bytes = cfg.min_file_mib * 1024 * 1024;
@@ -750,12 +921,32 @@ pub fn collect_with_extra_candidates(
         .unwrap_or_default();
     let pending_upserts: Mutex<Vec<DedupDirIndexUpsert>> = Mutex::new(Vec::new());
     let dir_index_hits = AtomicUsize::new(0);
+    let delta_hits = AtomicUsize::new(0);
 
     let walk_root = |root_dir: &PathBuf| -> Vec<FileCand> {
+        if is_hard_denied_path(root_dir) {
+            return Vec::new();
+        }
+        // Depth-0 kernel-delta fast path: emit cached root candidates in O(1) without touching disk!
+        if let Some(clean_fn) = is_subtree_clean
+            && clean_fn(root_dir)
+            && let Some(root_key) = root_dir.to_str()
+            && let Some(row) = dir_index.get(root_key)
+            && is_dedup_dir_index_delta_hit(row, None, min_bytes, cfg.max_depth, now_ts)
+            && let Some(cands) = decode_cached_file_cands(&row.files_json, row.dev, min_bytes)
+        {
+            dir_index_hits.fetch_add(1, Ordering::Relaxed);
+            delta_hits.fetch_add(1, Ordering::Relaxed);
+            return cands;
+        }
+
         let Ok(root_meta) = std::fs::symlink_metadata(root_dir) else {
             return Vec::new();
         };
         if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+            return Vec::new();
+        }
+        if is_btrfs_nocow(root_dir) {
             return Vec::new();
         }
         let ctx = DedupWalkCtx {
@@ -767,8 +958,22 @@ pub fn collect_with_extra_candidates(
             dir_index: &dir_index,
             pending_upserts: &pending_upserts,
             dir_index_hits: &dir_index_hits,
+            delta_hits: &delta_hits,
+            is_subtree_clean,
         };
-        walk_dir_dedup(root_dir, 0, &ctx)
+        let root_files = walk_dir_dedup(root_dir, 0, &ctx);
+        // Persist depth-0 root index so subsequent kernel-clean runs finish in O(1).
+        queue_dir_index_upsert(
+            &pending_upserts,
+            root_dir,
+            root_meta.dev(),
+            root_meta.mtime(),
+            root_meta.ctime(),
+            min_bytes,
+            cfg.max_depth,
+            &root_files,
+        );
+        root_files
     };
 
     let mut discovered_cands: Vec<FileCand> = if cfg.dirs.len() > 1 {
@@ -783,7 +988,7 @@ pub fn collect_with_extra_candidates(
             .collect()
     };
 
-    // Persist newly walked depth 1..=3 subtree indices in ONE single SQLite transaction.
+    // Persist newly walked depth 0..=3 subtree indices in ONE single SQLite transaction.
     if let Some(ref mut cache) = hash_cache {
         let upserts = pending_upserts
             .into_inner()
@@ -822,6 +1027,9 @@ pub fn collect_with_extra_candidates(
         }
         let alloc = meta.blocks().saturating_mul(512);
         if alloc < min_bytes / 2 {
+            continue;
+        }
+        if is_btrfs_nocow(extra) {
             continue;
         }
         if !seen_inodes.insert((meta.dev(), meta.ino())) {
@@ -944,13 +1152,15 @@ pub fn collect_with_extra_candidates(
     }
     full_ready.extend(newly_full);
 
-    // LIVE existence + physical extent check (never cached) to skip vanished files and CoW clones.
+    // LIVE existence + NOCOW + physical extent check (never cached) to skip vanished files,
+    // Btrfs NOCOW (+C) files, and already-CoW-cloned files.
     let verify_and_phys = |(mut cand, fh): (FileCand, [u8; 32])| -> Option<(FileCand, [u8; 32])> {
         let m = std::fs::symlink_metadata(&cand.path).ok()?;
         if !m.is_file()
             || m.file_type().is_symlink()
             || m.dev() != cand.dev
             || m.len() != cand.size
+            || is_btrfs_nocow(&cand.path)
         {
             return None;
         }
@@ -1071,21 +1281,36 @@ pub fn collect_with_extra_candidates(
         .map(|i| i.reclaimable_bytes)
         .sum();
     let total_dir_index_hits = dir_index_hits.load(Ordering::Relaxed);
+    let total_delta_hits = delta_hits.load(Ordering::Relaxed);
 
     CollectorReport {
         name: "dedup".into(),
         enabled: true,
         ok: true,
-        detail: format!(
-            "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={})",
-            scanned_files,
-            cfg.min_file_mib,
-            items.len(),
-            already_cloned_groups,
-            cache_hits,
-            full_hashed,
-            total_dir_index_hits,
-        ),
+        detail: if total_delta_hits > 0 {
+            format!(
+                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={}, delta_hits={})",
+                scanned_files,
+                cfg.min_file_mib,
+                items.len(),
+                already_cloned_groups,
+                cache_hits,
+                full_hashed,
+                total_dir_index_hits,
+                total_delta_hits,
+            )
+        } else {
+            format!(
+                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={})",
+                scanned_files,
+                cfg.min_file_mib,
+                items.len(),
+                already_cloned_groups,
+                cache_hits,
+                full_hashed,
+                total_dir_index_hits,
+            )
+        },
         total_bytes,
         reclaimable_bytes,
         items,
@@ -1094,7 +1319,8 @@ pub fn collect_with_extra_candidates(
 
 /// Zero-data-loss CoW deduplication: replace each duplicate file with an atomic
 /// APFS clone (`cp -c`) or Linux btrfs/xfs reflink (`cp --reflink=always`) of `canonical`,
-/// after verifying both files still have identical live full BLAKE3 hashes and no open FDs.
+/// after verifying both files still have identical live full BLAKE3 hashes, no open FDs,
+/// and neither file carries the Linux Btrfs `FS_NOCOW_FL` (`+C`) attribute.
 pub fn cow_deduplicate_group(
     canonical: &Path,
     duplicates: &[PathBuf],
@@ -1107,8 +1333,12 @@ pub fn cow_deduplicate_group(
     if !canon_meta.is_file() || canon_meta.file_type().is_symlink() || canon_meta.dev() != expected_dev {
         return Err("canonical file changed or crossed device".into());
     }
+    if is_btrfs_nocow(canonical) {
+        return Err("refusing to CoW-reflink Btrfs NOCOW (+C) canonical file".into());
+    }
     let canon_hash = full_blake3(canonical).map_err(|e| e.to_string())?;
     let mut deduped = 0usize;
+    let mut nocow_skipped = 0usize;
 
     for dup in duplicates {
         if is_hard_denied_path(dup) {
@@ -1120,6 +1350,10 @@ pub fn cow_deduplicate_group(
         if !dm.is_file() || dm.file_type().is_symlink() || dm.dev() != expected_dev || dm.len() != canon_meta.len() {
             continue;
         }
+        if is_btrfs_nocow(dup) {
+            nocow_skipped += 1;
+            continue;
+        }
         if crate::detectors::process::has_open_files_now(dup).unwrap_or(true) {
             continue;
         }
@@ -1127,6 +1361,15 @@ pub fn cow_deduplicate_group(
             continue;
         };
         if dh != canon_hash {
+            continue;
+        }
+        // Re-check Btrfs NOCOW (`+C`) immediately before `cp --reflink=always` so a concurrent
+        // `chattr +C` never loses VM/DB nodatacow performance.
+        if is_btrfs_nocow(canonical) {
+            return Err("refusing to CoW-reflink Btrfs NOCOW (+C) canonical file".into());
+        }
+        if is_btrfs_nocow(dup) {
+            nocow_skipped += 1;
             continue;
         }
         let Some(parent) = dup.parent() else {
@@ -1167,7 +1410,20 @@ pub fn cow_deduplicate_group(
         }
     }
 
-    Ok(format!("CoW-deduplicated {} duplicate file(s)", deduped))
+    if deduped == 0 && nocow_skipped > 0 {
+        return Err(format!(
+            "refused to CoW-reflink {} Btrfs NOCOW (+C) duplicate file(s)",
+            nocow_skipped
+        ));
+    }
+    if nocow_skipped > 0 {
+        Ok(format!(
+            "CoW-deduplicated {} duplicate file(s) ({} Btrfs NOCOW +C skipped)",
+            deduped, nocow_skipped
+        ))
+    } else {
+        Ok(format!("CoW-deduplicated {} duplicate file(s)", deduped))
+    }
 }
 
 fn partial_blake3(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
@@ -1318,5 +1574,89 @@ mod tests {
         let digest = full_blake3(&f).unwrap();
         let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
         assert_eq!(hex, abc_hex);
+    }
+
+    #[test]
+    fn dedup_delta_fast_path_hits_depth0_and_depth1_without_age_requirement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_dir = tmp.path().join("scan_root");
+        let sub_a = root_dir.join("fresh_sub_a");
+        let sub_b = root_dir.join("fresh_sub_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let payload: Vec<u8> = (0..(1_200 * 1024)).map(|i| ((i * 5 + 1) % 251) as u8).collect();
+        std::fs::write(sub_a.join("a.bin"), &payload).unwrap();
+        std::fs::write(sub_b.join("b.bin"), &payload).unwrap();
+
+        let state_dir = tmp.path().join("state");
+        let cfg = DedupCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![root_dir.clone()],
+            min_file_mib: 1,
+            max_depth: 4,
+            max_files_hashed: 100,
+            exclude: Vec::new(),
+        };
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+
+        // Run 1: cold walk populates depth-0 AND depth-1..=3 rows in `dedup_dir_index`.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta(&cfg, &state_dir, &proc_snap, &[], None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 1);
+        assert!(rep1.detail.contains("dir_index_hits=0"));
+        assert!(!rep1.detail.contains("delta_hits="));
+
+        // Run 2: kernel delta says entire root is clean -> depth-0 O(1) hit even though files are <2h old!
+        let mut id2 = 1usize;
+        let always_clean = |_: &Path| true;
+        let rep2 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &proc_snap,
+            &[],
+            Some(&always_clean),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert_eq!(rep2.items.len(), 1);
+        assert!(
+            rep2.detail.contains("dir_index_hits=1") && rep2.detail.contains("delta_hits=1"),
+            "expected depth-0 delta hit, got: {}",
+            rep2.detail
+        );
+
+        // Run 3: root dirty, sub_a clean, sub_b dirty -> depth-1 delta hit on sub_a even though <2h old!
+        let mut id3 = 1usize;
+        let sub_a_only_clean = |p: &Path| p == sub_a;
+        let rep3 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &proc_snap,
+            &[],
+            Some(&sub_a_only_clean),
+            &mut id3,
+        );
+        assert!(rep3.ok);
+        assert_eq!(rep3.items.len(), 1);
+        assert!(
+            rep3.detail.contains("dir_index_hits=1") && rep3.detail.contains("delta_hits=1"),
+            "expected depth-1 delta hit on sub_a, got: {}",
+            rep3.detail
+        );
+
+        // Smoke-check `is_btrfs_nocow` on normal regular file & dir (returns false on non-NOCOW / non-Linux).
+        assert!(!is_btrfs_nocow(&sub_a));
+        assert!(!is_btrfs_nocow(&sub_a.join("a.bin")));
     }
 }

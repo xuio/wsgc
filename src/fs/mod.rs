@@ -1,3 +1,5 @@
+pub mod fanotify_daemon;
+pub mod fsevents;
 pub mod volume;
 
 use crate::error::{Result, WsgcError};
@@ -257,6 +259,19 @@ struct CachedDirRow {
 }
 
 impl CachedDirRow {
+    fn into_dir_stats(self) -> DirStats {
+        let markers: Vec<String> = serde_json::from_str(&self.markers_json).unwrap_or_default();
+        let extension_bytes: BTreeMap<String, u64> =
+            serde_json::from_str(&self.ext_json).unwrap_or_default();
+        DirStats {
+            total_bytes: self.size_bytes,
+            file_count: self.file_count,
+            newest_mtime_secs: self.newest_mtime,
+            extension_bytes,
+            markers,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn into_valid_cold(
         self,
@@ -276,17 +291,45 @@ impl CachedDirRow {
             && cache_age < ttl_secs
             && idle_age >= cold_idle_secs
         {
-            let markers: Vec<String> =
-                serde_json::from_str(&self.markers_json).unwrap_or_default();
-            let extension_bytes: BTreeMap<String, u64> =
-                serde_json::from_str(&self.ext_json).unwrap_or_default();
-            Some(DirStats {
-                total_bytes: self.size_bytes,
-                file_count: self.file_count,
-                newest_mtime_secs: self.newest_mtime,
-                extension_bytes,
-                markers,
-            })
+            Some(self.into_dir_stats())
+        } else {
+            None
+        }
+    }
+
+    /// Serve cached stats for a kernel-proven clean subtree with zero `stat()` calls.
+    fn into_valid_delta_clean(
+        self,
+        expected_dev: u64,
+        now_ts: i64,
+        ttl_secs: i64,
+    ) -> Option<DirStats> {
+        let cache_age = now_ts.saturating_sub(self.cached_at);
+        if self.dev == expected_dev && now_ts >= self.cached_at && cache_age <= ttl_secs {
+            Some(self.into_dir_stats())
+        } else {
+            None
+        }
+    }
+
+    /// Serve cached stats for a kernel-proven clean subtree, cross-checked against
+    /// `(dev, top_mtime, top_ctime)` (free from `getattrlistbulk` for children).
+    fn into_valid_delta_clean_with_meta(
+        self,
+        expected_dev: u64,
+        top_mtime: i64,
+        top_ctime: i64,
+        now_ts: i64,
+        ttl_secs: i64,
+    ) -> Option<DirStats> {
+        let cache_age = now_ts.saturating_sub(self.cached_at);
+        if self.dev == expected_dev
+            && self.top_mtime == top_mtime
+            && self.top_ctime == top_ctime
+            && now_ts >= self.cached_at
+            && cache_age <= ttl_secs
+        {
+            Some(self.into_dir_stats())
         } else {
             None
         }
@@ -334,6 +377,14 @@ impl DirSizeCache {
                  git_packed_refs_mtime INTEGER NOT NULL,
                  cached_at INTEGER NOT NULL,
                  verdict_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS fs_bookmarks (
+                 key TEXT PRIMARY KEY,
+                 volume_uuid_or_boot_id TEXT NOT NULL,
+                 cursor INTEGER NOT NULL,
+                 overflow_epoch INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 full_reconcile_at INTEGER NOT NULL
              );",
         )?;
         // Forward-compatible migration if a minimal 8-column table already existed.
@@ -381,6 +432,54 @@ impl DirSizeCache {
         );
         conn.execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
             .unwrap_or(0)
+    }
+
+    /// Fetch a persisted kernel filesystem change bookmark (`fs_bookmarks` table).
+    pub fn get_fs_bookmark(&self, key: &str) -> Option<fsevents::FsBookmark> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+             FROM fs_bookmarks WHERE key = ?1",
+            params![key],
+            |row| {
+                Ok(fsevents::FsBookmark {
+                    key: row.get(0)?,
+                    volume_uuid_or_boot_id: row.get(1)?,
+                    cursor: row.get::<_, i64>(2)? as u64,
+                    overflow_epoch: row.get::<_, i64>(3)? as u64,
+                    updated_at: row.get(4)?,
+                    full_reconcile_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Persist (upsert) a kernel filesystem change bookmark into `fs_bookmarks`.
+    pub fn put_fs_bookmark(&self, bm: &fsevents::FsBookmark) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO fs_bookmarks (
+                 key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+                 volume_uuid_or_boot_id = excluded.volume_uuid_or_boot_id,
+                 cursor = excluded.cursor,
+                 overflow_epoch = excluded.overflow_epoch,
+                 updated_at = excluded.updated_at,
+                 full_reconcile_at = excluded.full_reconcile_at",
+            params![
+                bm.key,
+                bm.volume_uuid_or_boot_id,
+                bm.cursor as i64,
+                bm.overflow_epoch as i64,
+                bm.updated_at,
+                bm.full_reconcile_at,
+            ],
+        );
     }
 
     /// Return cached `DirStats` ONLY if the stored entry is genuinely cold, within TTL,
@@ -721,6 +820,57 @@ pub fn measure_directory_cached(
     cold_idle_secs: i64,
     ttl_secs: i64,
 ) -> Result<DirStats> {
+    measure_directory_cached_with_delta(
+        cache,
+        path,
+        expected_dev,
+        now_ts,
+        cold_idle_secs,
+        ttl_secs,
+        None,
+    )
+}
+
+/// Delta-aware cached directory measurement leveraging kernel filesystem change journals
+/// (macOS `FSEvents` / Linux `fanotify`).
+///
+/// When `delta` is `Some(d)` and `d.is_subtree_clean(path)`:
+/// - Serves a cached SQLite row in O(1) within `ttl_secs` EVEN for hot/recently-active
+///   directories (bypassing `cold_idle_secs` and skipping the top-level `stat()` syscall
+///   whenever the immediate parent directory is also kernel-clean).
+///
+/// When `delta` is `Some(d)` and `d.available` but `!d.is_subtree_clean(path)`:
+/// - Invalidates depth 0 immediately (never serving a stale cold row) and descends
+///   recursively up to `max_cache_depth = 3`, serving every kernel-clean child subtree
+///   from SQLite in O(1) and walking ONLY the specific dirty branch(es).
+#[allow(clippy::too_many_arguments)]
+pub fn measure_directory_cached_with_delta(
+    cache: Option<&DirSizeCache>,
+    path: &Path,
+    expected_dev: u64,
+    now_ts: i64,
+    cold_idle_secs: i64,
+    ttl_secs: i64,
+    delta: Option<&fsevents::FsChangeDelta>,
+) -> Result<DirStats> {
+    let active_delta = delta.filter(|d| d.available);
+
+    // Zero-syscall O(1) fast path: kernel proves neither `path`'s subtree nor its immediate
+    // parent entry changed since the last scan, and SQLite holds a fresh row on `expected_dev`.
+    // (Symlinks are never cached in `dir_sizes`, so uncached/symlink paths always fall through.)
+    if let (Some(c), Some(d)) = (cache, active_delta)
+        && d.is_subtree_clean(path)
+        && path.parent().is_none_or(|p| d.is_dir_itself_clean(p))
+    {
+        let path_key = path.to_string_lossy();
+        if let Some(row) = c.lookup(path_key.as_ref())
+            && let Some(stats) = row.into_valid_delta_clean(expected_dev, now_ts, ttl_secs)
+        {
+            c.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(stats);
+        }
+    }
+
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
         path: path.to_path_buf(),
         source,
@@ -747,7 +897,25 @@ pub fn measure_directory_cached(
     let top_mtime = root_meta.mtime();
     let top_ctime = root_meta.ctime();
 
-    if let Some(stats) = c.get_cold_valid(
+    if let Some(d) = active_delta {
+        if d.is_subtree_clean(path) {
+            let path_key = path.to_string_lossy();
+            if let Some(row) = c.lookup(path_key.as_ref())
+                && let Some(stats) = row.into_valid_delta_clean_with_meta(
+                    expected_dev,
+                    top_mtime,
+                    top_ctime,
+                    now_ts,
+                    ttl_secs,
+                )
+            {
+                c.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(stats);
+            }
+        }
+        // If `d.available && !d.is_subtree_clean(path)`, kernel explicitly flagged a change
+        // inside this subtree (potentially deep without bumping `top_mtime`) -> MUST miss!
+    } else if let Some(stats) = c.get_cold_valid(
         path,
         expected_dev,
         top_mtime,
@@ -787,6 +955,7 @@ pub fn measure_directory_cached(
         ttl_secs,
         0,
         DEFAULT_MAX_CACHE_DEPTH,
+        active_delta,
         &mut batch_writes,
     )?;
 
@@ -813,6 +982,7 @@ fn measure_dir_cached_recursive(
     ttl_secs: i64,
     depth: usize,
     max_cache_depth: usize,
+    delta: Option<&fsevents::FsChangeDelta>,
     batch_writes: &mut Vec<CacheUpsertRow>,
 ) -> Result<DirStats> {
     if depth >= max_cache_depth {
@@ -867,7 +1037,9 @@ fn measure_dir_cached_recursive(
                             // Empty APFS directories need zero open/stat/cache lookups!
                             if entry.dir_entry_count != Some(0) {
                                 let cp = path.join(&entry.name);
-                                if let Ok(cm) = std::fs::symlink_metadata(&cp)
+                                if let Some(ctime) = entry.ctime_secs {
+                                    child_dirs.push((cp, entry.mtime_secs, ctime));
+                                } else if let Ok(cm) = std::fs::symlink_metadata(&cp)
                                     && cm.is_dir()
                                     && !cm.file_type().is_symlink()
                                     && cm.dev() == expected_dev
@@ -948,14 +1120,29 @@ fn measure_dir_cached_recursive(
     {
         if let Some(row) = cached_row {
             let prev_files = row.file_count;
-            if let Some(valid_stats) = row.into_valid_cold(
-                expected_dev,
-                child_mtime,
-                child_ctime,
-                now_ts,
-                cold_idle_secs,
-                ttl_secs,
-            ) {
+            let hit_stats = if let Some(d) = delta {
+                if d.is_subtree_clean(&child_path) {
+                    row.into_valid_delta_clean_with_meta(
+                        expected_dev,
+                        child_mtime,
+                        child_ctime,
+                        now_ts,
+                        ttl_secs,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                row.into_valid_cold(
+                    expected_dev,
+                    child_mtime,
+                    child_ctime,
+                    now_ts,
+                    cold_idle_secs,
+                    ttl_secs,
+                )
+            };
+            if let Some(valid_stats) = hit_stats {
                 dc.child_hits.fetch_add(1, Ordering::Relaxed);
                 stats.merge_child(&valid_stats);
                 continue;
@@ -966,6 +1153,7 @@ fn measure_dir_cached_recursive(
         }
     }
 
+    let delta_active = delta.is_some();
     let measure_child = |(child_path, child_mtime, child_ctime, prev_files): (
         PathBuf,
         i64,
@@ -973,8 +1161,11 @@ fn measure_dir_cached_recursive(
         u64,
     )|
      -> Option<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> {
-        if depth + 1 < max_cache_depth && (prev_files >= HIERARCHICAL_RECURSE_MIN_FILES || depth == 0)
-        {
+        let should_recurse = depth + 1 < max_cache_depth
+            && (depth == 0
+                || prev_files >= HIERARCHICAL_RECURSE_MIN_FILES
+                || (delta_active && prev_files >= CHILD_CACHE_MIN_FILES));
+        if should_recurse {
             let mut local_writes = Vec::new();
             let cs = measure_dir_cached_recursive(
                 dc,
@@ -986,6 +1177,7 @@ fn measure_dir_cached_recursive(
                 ttl_secs,
                 depth + 1,
                 max_cache_depth,
+                delta,
                 &mut local_writes,
             )
             .ok()?;
@@ -1048,6 +1240,8 @@ pub struct FastDirEntry {
     pub file_type: FastFileType,
     pub dev: Option<u64>,
     pub mtime_secs: i64,
+    /// Inode metadata change time (`ATTR_CMN_CHGTIME` on macOS, matches `st_ctime`).
+    pub ctime_secs: Option<i64>,
     pub uid: u32,
     pub file_id: u64,
     /// Number of immediate items inside a directory (`ATTR_DIR_ENTRYCOUNT` on macOS).
@@ -1077,6 +1271,7 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
+    const ATTR_CMN_CHGTIME: libc::attrgroup_t = 0x0000_0800;
     const ATTR_CMN_ERROR: libc::attrgroup_t = 0x2000_0000;
     const DIR_MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
     const DIR_MNTSTATUS_TRIGGER: u32 = 0x0000_0002;
@@ -1119,6 +1314,7 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
         | libc::ATTR_CMN_DEVID
         | libc::ATTR_CMN_OBJTYPE
         | libc::ATTR_CMN_MODTIME
+        | ATTR_CMN_CHGTIME
         | libc::ATTR_CMN_OWNERID
         | libc::ATTR_CMN_FILEID
         | ATTR_CMN_ERROR;
@@ -1178,6 +1374,7 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
 
             if let Some(parsed) = parse_getattrlistbulk_entry(
                 entry_slice,
+                ATTR_CMN_CHGTIME,
                 ATTR_CMN_ERROR,
                 DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER,
                 VREG,
@@ -1195,6 +1392,7 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
 #[cfg(target_os = "macos")]
 fn parse_getattrlistbulk_entry(
     entry: &[u8],
+    attr_cmn_chgtime: libc::attrgroup_t,
     attr_cmn_error: libc::attrgroup_t,
     mnt_flags_mask: u32,
     vreg: u32,
@@ -1319,6 +1517,11 @@ fn parse_getattrlistbulk_entry(
         mtime_secs = read_timespec_secs(entry, &mut cur)?;
     }
 
+    let mut ctime_secs: Option<i64> = None;
+    if (ret_common & attr_cmn_chgtime) != 0 {
+        ctime_secs = Some(read_timespec_secs(entry, &mut cur)?);
+    }
+
     let mut uid = u32::MAX;
     if (ret_common & libc::ATTR_CMN_OWNERID) != 0 {
         uid = read_u32(entry, &mut cur)?;
@@ -1364,6 +1567,7 @@ fn parse_getattrlistbulk_entry(
         file_type,
         dev,
         mtime_secs,
+        ctime_secs,
         uid,
         file_id,
         dir_entry_count,
@@ -2172,5 +2376,178 @@ mod tests {
         );
         assert_eq!(s_ttl.total_bytes, live4.total_bytes);
         assert_eq!(s_ttl.file_count, live4.file_count);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fast_list_dir_entries_chgtime_matches_symlink_metadata_ctime() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("chgtime_test");
+        let sub = root.join("child_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("file.bin"), vec![42u8; 4096]).unwrap();
+        std::fs::write(sub.join("inner.txt"), b"hello").unwrap();
+
+        let entries = fast_list_dir_entries(&root).unwrap();
+        assert_eq!(entries.len(), 2);
+        for fe in entries {
+            let meta = std::fs::symlink_metadata(root.join(&fe.name)).unwrap();
+            assert_eq!(
+                fe.ctime_secs,
+                Some(meta.ctime()),
+                "ATTR_CMN_CHGTIME mismatch for {}",
+                fe.name
+            );
+            assert_eq!(
+                fe.mtime_secs,
+                meta.mtime(),
+                "ATTR_CMN_MODTIME mismatch for {}",
+                fe.name
+            );
+        }
+    }
+
+    #[test]
+    fn fs_bookmarks_roundtrip_and_upsert() {
+        let tmp = TempDir::new().unwrap();
+        let cache = DirSizeCache::open(tmp.path()).unwrap();
+        assert!(cache.get_fs_bookmark("macos:fsevents").is_none());
+
+        let bm1 = fsevents::FsBookmark {
+            key: "macos:fsevents".into(),
+            volume_uuid_or_boot_id: "UUID-AAA".into(),
+            cursor: 123_456_789,
+            overflow_epoch: 0,
+            updated_at: 1_700_000_000,
+            full_reconcile_at: 1_700_000_000,
+        };
+        cache.put_fs_bookmark(&bm1);
+        assert_eq!(cache.get_fs_bookmark("macos:fsevents"), Some(bm1.clone()));
+
+        let bm2 = fsevents::FsBookmark {
+            cursor: u64::MAX - 7,
+            overflow_epoch: 3,
+            updated_at: 1_700_000_120,
+            ..bm1
+        };
+        cache.put_fs_bookmark(&bm2);
+        assert_eq!(cache.get_fs_bookmark("macos:fsevents"), Some(bm2));
+    }
+
+    #[test]
+    fn measure_directory_cached_with_delta_hits_hot_clean_dir_and_rewalks_dirty_branch() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let root = tmp.path().join("hot_project");
+        let clean_child = root.join("clean_crate");
+        let dirty_child = root.join("dirty_crate");
+        std::fs::create_dir_all(&clean_child).unwrap();
+        std::fs::create_dir_all(&dirty_child).unwrap();
+
+        // Both children have >= CHILD_CACHE_MIN_FILES (32) so depth-1 caching persists both.
+        for i in 0..40usize {
+            std::fs::write(clean_child.join(format!("c_{:02}.o", i)), vec![1u8; 2048]).unwrap();
+            std::fs::write(dirty_child.join(format!("d_{:02}.o", i)), vec![2u8; 2048]).unwrap();
+        }
+
+        let dev = std::fs::symlink_metadata(&root).unwrap().dev();
+        let now_ts = Utc::now().timestamp();
+        // Brand-new HOT directory (modified 10s ago << 7-day cold_idle_secs!).
+        set_tree_mtime(&root, now_ts - 10);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+
+        // 1. Prime cache without delta (cold miss -> walks disk and persists root + both children).
+        let s1 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            None,
+        )
+        .unwrap();
+        let live1 = measure_directory(&root, dev).unwrap();
+        assert_eq!(s1.total_bytes, live1.total_bytes);
+        assert_eq!(s1.file_count, 80);
+        assert_eq!(cache.stats(), (0, 1));
+
+        // Inject sentinel into root row in SQLite to prove O(1) cache hit without touching disk!
+        let root_sentinel: i64 = 99_000_000;
+        let clean_child_sentinel: i64 = 44_000_000;
+        {
+            let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![root_sentinel, root.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![clean_child_sentinel, clean_child.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1
+            );
+        }
+
+        // 2. With kernel-clean delta: HOT dir hits in O(1) (returns sentinel)!
+        let clean_delta = fsevents::FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let s_hit = measure_directory_cached_with_delta(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 15,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&clean_delta),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (1, 1), "hot kernel-clean dir MUST hit in O(1)");
+        assert_eq!(s_hit.total_bytes, root_sentinel as u64);
+
+        // 3. Mutate `dirty_crate` and pass a delta flagging ONLY `dirty_crate`:
+        //    - Depth 0 (`root`) MUST miss & re-walk (dropping root_sentinel),
+        //    - `clean_crate` (still HOT, still kernel-clean!) MUST hit SQLite in O(1) (keeping clean_child_sentinel),
+        //    - `dirty_crate` MUST re-walk live and pick up the newly written file!
+        std::fs::write(dirty_child.join("new_artifact.o"), vec![7u8; 8192]).unwrap();
+        let mut dirty_delta = fsevents::FsChangeDelta {
+            available: true,
+            source: "test:dirty".into(),
+            ..Default::default()
+        };
+        dirty_delta.record_dirty_dir(&dirty_child);
+
+        let s_dirty = measure_directory_cached_with_delta(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 30,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&dirty_delta),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (1, 2), "kernel-dirty root must miss depth 0");
+        assert_eq!(
+            cache.child_hits(),
+            1,
+            "untouched hot sibling clean_crate must hit in O(1) via delta"
+        );
+        assert_eq!(s_dirty.file_count, 81);
+        assert!(
+            s_dirty.total_bytes >= clean_child_sentinel as u64 + 8192,
+            "expected clean_child sentinel + live dirty_child bytes, got {}",
+            s_dirty.total_bytes
+        );
     }
 }

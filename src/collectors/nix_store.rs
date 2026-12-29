@@ -6,6 +6,7 @@ use crate::detectors::process::ProcessSnapshot;
 use crate::fs::measure_directory;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,9 +23,90 @@ const ACTIVE_NIX_PROCS: &[&str] = &[
 const MAX_STALE_GCROOTS_ATTRIBUTION: usize = 40;
 const STALE_GCROOT_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const NIX_DB_PATH: &str = "/nix/var/nix/db/db.sqlite";
+const NIX_DB_WAL_PATH: &str = "/nix/var/nix/db/db.sqlite-wal";
+const NIX_CONF_PATH: &str = "/etc/nix/nix.conf";
+const NIX_CUSTOM_CONF_PATH: &str = "/etc/nix/nix.custom.conf";
+const NIX_STORE_CACHE_FILENAME: &str = "nix_store_cache.json";
+const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 1;
+const NIX_STORE_CACHE_TTL_SECS: i64 = 600; // 10 minutes
 const MAX_GCROOT_WALK_DEPTH: usize = 8;
 const MAX_SYMLINK_HOPS: usize = 8;
 const MAX_TEMPROOT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+
+/// Parse Nix GC retention flags `(keep_derivations, keep_outputs)` from one or more `nix.conf`
+/// file contents in precedence order (later lines and later files override earlier ones;
+/// `#` comments are ignored).
+///
+/// Defaults to `(true, false)` per the Nix 2.x specification (`keep-derivations = true`,
+/// `keep-outputs = false`).
+pub fn parse_nix_keep_flags(conf_texts: &[&str]) -> (bool, bool) {
+    let mut keep_derivations = true;
+    let mut keep_outputs = false;
+
+    for text in conf_texts {
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            let parsed = match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            };
+            let Some(flag) = parsed else {
+                continue;
+            };
+            match key {
+                "keep-derivations" | "gc-keep-derivations" => keep_derivations = flag,
+                "keep-outputs" | "gc-keep-outputs" => keep_outputs = flag,
+                _ => {}
+            }
+        }
+    }
+
+    (keep_derivations, keep_outputs)
+}
+
+fn read_host_nix_keep_flags() -> (bool, bool) {
+    let mut owned: Vec<String> = Vec::with_capacity(2);
+    for path in [NIX_CONF_PATH, NIX_CUSTOM_CONF_PATH] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            owned.push(content);
+        }
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    parse_nix_keep_flags(&refs)
+}
+
+/// Extract unique `/nix/store/<entry>` root paths held open by running processes in `proc_snap`,
+/// mirroring Nix's live-process root protection during `nix-store --gc`.
+pub fn collect_process_nix_store_roots(proc_snap: &ProcessSnapshot) -> Vec<String> {
+    let mut roots = Vec::new();
+    for p in &proc_snap.proc_active_paths {
+        if let Some(root) = extract_store_root_path(p) {
+            roots.push(root);
+        }
+    }
+    for (p, _) in &proc_snap.proc_path_comms {
+        if let Some(root) = extract_store_root_path(p) {
+            roots.push(root);
+        }
+    }
+    for p in &proc_snap.tmux_paths {
+        if let Some(root) = extract_store_root_path(p) {
+            roots.push(root);
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
 
 /// In-memory directed reference graph loaded directly (read-only) from Nix's `db.sqlite`.
 #[derive(Debug, Clone)]
@@ -33,6 +115,8 @@ pub struct NixDbGraph {
     paths: Vec<String>,
     nar_sizes: Vec<u64>,
     refs: Vec<Vec<usize>>,
+    deriver_idx: Vec<Option<usize>>,
+    outputs_of_drv: Vec<Vec<usize>>,
 }
 
 impl NixDbGraph {
@@ -76,20 +160,42 @@ impl NixDbGraph {
         let mut path_to_idx: HashMap<String, usize> = HashMap::new();
         let mut paths: Vec<String> = Vec::new();
         let mut nar_sizes: Vec<u64> = Vec::new();
+        let mut raw_derivers: Vec<Option<String>> = Vec::new();
 
         {
             let mut stmt =
-                conn.prepare("SELECT id, path, COALESCE(narSize, 0) FROM ValidPaths")?;
+                conn.prepare("SELECT id, path, COALESCE(narSize, 0), deriver FROM ValidPaths")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
                 let path: String = row.get(1)?;
                 let nar_size: i64 = row.get(2)?;
+                let deriver: Option<String> = row.get(3)?;
                 let idx = paths.len();
                 id_to_idx.insert(id, idx);
                 path_to_idx.insert(path.clone(), idx);
                 paths.push(path);
                 nar_sizes.push(nar_size.max(0) as u64);
+                raw_derivers.push(deriver);
+            }
+        }
+
+        let mut deriver_idx: Vec<Option<usize>> = vec![None; paths.len()];
+        let mut outputs_of_drv: Vec<Vec<usize>> = vec![Vec::new(); paths.len()];
+        for (out_idx, maybe_drv) in raw_derivers.into_iter().enumerate() {
+            if let Some(drv_str) = maybe_drv
+                && !drv_str.is_empty()
+            {
+                let resolved_drv = path_to_idx.get(&drv_str).copied().or_else(|| {
+                    extract_store_root_path(Path::new(&drv_str))
+                        .and_then(|norm| path_to_idx.get(&norm).copied())
+                });
+                if let Some(d_idx) = resolved_drv
+                    && d_idx != out_idx
+                {
+                    deriver_idx[out_idx] = Some(d_idx);
+                    outputs_of_drv[d_idx].push(out_idx);
+                }
             }
         }
 
@@ -113,6 +219,8 @@ impl NixDbGraph {
             paths,
             nar_sizes,
             refs,
+            deriver_idx,
+            outputs_of_drv,
         })
     }
 
@@ -132,8 +240,21 @@ impl NixDbGraph {
         self.path_to_idx.get(&normalized).copied()
     }
 
-    /// Iterative DFS marking all store paths reachable from `root_paths` (inclusive).
+    /// Iterative DFS marking all store paths reachable from `root_paths` (inclusive),
+    /// following runtime `Refs` edges only (equivalent to `nix-store --query --requisites`).
     pub fn closure_mask(&self, root_paths: &[String]) -> Vec<bool> {
+        self.closure_mask_with_flags(root_paths, false, false)
+    }
+
+    /// Iterative DFS marking all store paths reachable from `root_paths` (inclusive),
+    /// honoring Nix's `keep-derivations` (`ValidPaths.deriver` forward edges) and
+    /// `keep-outputs` (reverse `.drv -> outputs` edges).
+    pub fn closure_mask_with_flags(
+        &self,
+        root_paths: &[String],
+        keep_derivations: bool,
+        keep_outputs: bool,
+    ) -> Vec<bool> {
         let mut mask = vec![false; self.paths.len()];
         let mut stack = Vec::with_capacity(root_paths.len().min(self.paths.len()));
 
@@ -151,6 +272,21 @@ impl NixDbGraph {
                 if !mask[v] {
                     mask[v] = true;
                     stack.push(v);
+                }
+            }
+            if keep_derivations
+                && let Some(d_idx) = self.deriver_idx[u]
+                && !mask[d_idx]
+            {
+                mask[d_idx] = true;
+                stack.push(d_idx);
+            }
+            if keep_outputs {
+                for &out_idx in &self.outputs_of_drv[u] {
+                    if !mask[out_idx] {
+                        mask[out_idx] = true;
+                        stack.push(out_idx);
+                    }
                 }
             }
         }
@@ -233,9 +369,21 @@ impl NixDbGraph {
     }
 
     /// Compute `(dead_path_count, dead_nar_bytes)` for all valid paths unreachable from
-    /// `all_live_roots`.
+    /// `all_live_roots` using runtime `Refs` edges only.
     pub fn dead_paths_stats(&self, all_live_roots: &[String]) -> (usize, u64) {
-        let live_mask = self.closure_mask(all_live_roots);
+        self.dead_paths_stats_with_flags(all_live_roots, false, false)
+    }
+
+    /// Compute `(dead_path_count, dead_nar_bytes)` for all valid paths unreachable from
+    /// `all_live_roots`, honoring Nix's `keep-derivations` and `keep-outputs` GC settings.
+    pub fn dead_paths_stats_with_flags(
+        &self,
+        all_live_roots: &[String],
+        keep_derivations: bool,
+        keep_outputs: bool,
+    ) -> (usize, u64) {
+        let live_mask =
+            self.closure_mask_with_flags(all_live_roots, keep_derivations, keep_outputs);
         let mut dead_count = 0usize;
         let mut dead_bytes = 0u64;
         for (idx, &is_live) in live_mask.iter().enumerate() {
@@ -405,25 +553,214 @@ pub struct StaleAutoGcroot {
     pub age_days: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NixStoreCacheFingerprint {
+    db_mtime: i64,
+    db_size: u64,
+    db_wal_mtime: i64,
+    db_wal_size: u64,
+    profiles_mtime: i64,
+    gcroots_auto_mtime: i64,
+    nix_conf_mtime: i64,
+    nix_conf_size: u64,
+    nix_custom_conf_mtime: i64,
+    nix_custom_conf_size: u64,
+    user_nix_cache_mtime: i64,
+    nix_busy: bool,
+    proc_store_roots_hash: String,
+    cfg_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NixStoreReportCache {
+    schema_version: u32,
+    cached_at: i64,
+    fingerprint: NixStoreCacheFingerprint,
+    report: CollectorReport,
+}
+
+fn stat_mtime_size(path: &Path) -> (i64, u64) {
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.mtime(), m.len()))
+        .unwrap_or((0, 0))
+}
+
+fn max_mtime_across(paths: &[&Path]) -> i64 {
+    let mut best = 0i64;
+    for p in paths {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            best = best.max(m.mtime());
+        }
+    }
+    best
+}
+
+fn hash_nix_store_cfg(cfg: &NixStoreCollectorConfig) -> String {
+    let bytes = serde_json::to_vec(cfg).unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+fn hash_string_slice(items: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for item in items {
+        hasher.update(item.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn capture_nix_store_fingerprint(
+    cfg: &NixStoreCollectorConfig,
+    nix_busy: bool,
+    proc_store_roots: &[String],
+) -> NixStoreCacheFingerprint {
+    let (db_mtime, db_size) = stat_mtime_size(Path::new(NIX_DB_PATH));
+    let (db_wal_mtime, db_wal_size) = stat_mtime_size(Path::new(NIX_DB_WAL_PATH));
+    let xdg_profiles = crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
+    let user_nix_profile = crate::config::expand_tilde(&PathBuf::from("~/.nix-profile"));
+    let profiles_mtime = max_mtime_across(&[
+        Path::new("/nix/var/nix/profiles"),
+        Path::new("/nix/var/nix/profiles/per-user"),
+        xdg_profiles.as_path(),
+        user_nix_profile.as_path(),
+        Path::new("/run/current-system"),
+        Path::new("/run/booted-system"),
+    ]);
+    let gcroots_auto_mtime = max_mtime_across(&[
+        Path::new("/nix/var/nix/gcroots/auto"),
+        Path::new("/nix/var/nix/gcroots"),
+        Path::new("/nix/var/nix/temproots"),
+    ]);
+    let (nix_conf_mtime, nix_conf_size) = stat_mtime_size(Path::new(NIX_CONF_PATH));
+    let (nix_custom_conf_mtime, nix_custom_conf_size) =
+        stat_mtime_size(Path::new(NIX_CUSTOM_CONF_PATH));
+    let user_cache_dir = crate::config::expand_tilde(&PathBuf::from("~/.cache/nix"));
+    let (user_nix_cache_mtime, _) = stat_mtime_size(&user_cache_dir);
+
+    NixStoreCacheFingerprint {
+        db_mtime,
+        db_size,
+        db_wal_mtime,
+        db_wal_size,
+        profiles_mtime,
+        gcroots_auto_mtime,
+        nix_conf_mtime,
+        nix_conf_size,
+        nix_custom_conf_mtime,
+        nix_custom_conf_size,
+        user_nix_cache_mtime,
+        nix_busy,
+        proc_store_roots_hash: hash_string_slice(proc_store_roots),
+        cfg_hash: hash_nix_store_cfg(cfg),
+    }
+}
+
+fn load_cached_nix_store_report(
+    state_dir: &Path,
+    expected_fp: &NixStoreCacheFingerprint,
+    now_ts: i64,
+    next_id: &mut usize,
+) -> Option<CollectorReport> {
+    let cache_path = state_dir.join(NIX_STORE_CACHE_FILENAME);
+    let raw = std::fs::read(&cache_path).ok()?;
+    let mut cached: NixStoreReportCache = serde_json::from_slice(&raw).ok()?;
+    if cached.schema_version != NIX_STORE_CACHE_SCHEMA_VERSION || !cached.report.ok {
+        return None;
+    }
+    let age = now_ts.checked_sub(cached.cached_at)?;
+    if !(0..=NIX_STORE_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    if cached.fingerprint != *expected_fp {
+        return None;
+    }
+    for item in &mut cached.report.items {
+        item.id = next_collector_id(next_id);
+    }
+    if cached.report.detail == "ok" {
+        cached.report.detail = "cache=hit".into();
+    } else if !cached.report.detail.contains("cache=hit") {
+        cached.report.detail.push_str(", cache=hit");
+    }
+    Some(cached.report)
+}
+
+fn save_cached_nix_store_report(
+    state_dir: &Path,
+    fingerprint: NixStoreCacheFingerprint,
+    now_ts: i64,
+    report: &CollectorReport,
+) {
+    if !report.ok {
+        return;
+    }
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let envelope = NixStoreReportCache {
+        schema_version: NIX_STORE_CACHE_SCHEMA_VERSION,
+        cached_at: now_ts,
+        fingerprint,
+        report: report.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&envelope) else {
+        return;
+    };
+    let cache_path = state_dir.join(NIX_STORE_CACHE_FILENAME);
+    let tmp_path = state_dir.join(format!(
+        ".{}.tmp.{}",
+        NIX_STORE_CACHE_FILENAME,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp_path, bytes).is_ok()
+        && std::fs::rename(&tmp_path, &cache_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
 pub fn collect(
     cfg: &NixStoreCollectorConfig,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_state_dir(cfg, None, now, proc_snap, next_id)
+}
+
+pub fn collect_with_state_dir(
+    cfg: &NixStoreCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    next_id: &mut usize,
+) -> CollectorReport {
+    let nix_busy = proc_snap.any_process_named(ACTIVE_NIX_PROCS) || has_active_nix_build_tmp();
+    let proc_store_roots = collect_process_nix_store_roots(proc_snap);
+
+    let cache_fp = state_dir.map(|_| capture_nix_store_fingerprint(cfg, nix_busy, &proc_store_roots));
+    if let (Some(dir), Some(fp)) = (state_dir, cache_fp.as_ref())
+        && let Some(cached) = load_cached_nix_store_report(dir, fp, now.timestamp(), next_id)
+    {
+        return cached;
+    }
+
     let mut items = Vec::new();
     let mut details = Vec::new();
     let mut ok = true;
 
-    let nix_busy = proc_snap.any_process_named(ACTIVE_NIX_PROCS) || has_active_nix_build_tmp();
     let timeout = Duration::from_secs(cfg.timeout_seconds);
+    let (keep_derivations, keep_outputs) = read_host_nix_keep_flags();
 
     let need_store_graph =
         cfg.scan_dead_paths || cfg.scan_old_generations || cfg.scan_stale_gcroots;
     let (db_graph, all_live_roots) = if need_store_graph {
         match NixDbGraph::load(Path::new(NIX_DB_PATH)) {
             Ok(graph) => {
-                let roots = collect_all_filesystem_gc_roots();
+                let mut roots = collect_all_filesystem_gc_roots();
+                roots.extend(proc_store_roots.iter().cloned());
+                roots.sort();
+                roots.dedup();
                 let has_valid_root =
                     graph.is_empty() || roots.iter().any(|r| graph.resolve_idx(r).is_some());
                 if !roots.is_empty() && has_valid_root {
@@ -441,7 +778,7 @@ pub fn collect(
     // 1. Inspect dead Nix store paths (fast SQLite graph path with `nix-store` CLI fallback).
     if cfg.scan_dead_paths {
         let dead_result = if let Some(graph) = db_graph.as_ref() {
-            Ok(graph.dead_paths_stats(&all_live_roots))
+            Ok(graph.dead_paths_stats_with_flags(&all_live_roots, keep_derivations, keep_outputs))
         } else {
             inspect_dead_nix_store(timeout)
         };
@@ -618,7 +955,7 @@ pub fn collect(
         .map(|i| i.reclaimable_bytes)
         .sum();
 
-    CollectorReport {
+    let report = CollectorReport {
         name: "nix_store".into(),
         enabled: true,
         ok,
@@ -630,7 +967,13 @@ pub fn collect(
         total_bytes,
         reclaimable_bytes,
         items,
+    };
+
+    if let (Some(dir), Some(fp)) = (state_dir, cache_fp) {
+        save_cached_nix_store_report(dir, fp, now.timestamp(), &report);
     }
+
+    report
 }
 
 fn inspect_dead_nix_store(timeout: Duration) -> std::result::Result<(usize, u64), String> {
@@ -1442,5 +1785,229 @@ mod tests {
                 "/nix/store/ffff-temp2".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn parse_nix_keep_flags_defaults_overrides_and_comments() {
+        // Nix 2.x specification default: keep-derivations = true, keep-outputs = false.
+        assert_eq!(parse_nix_keep_flags(&[]), (true, false));
+        assert_eq!(
+            parse_nix_keep_flags(&["# empty config\nexperimental-features = nix-command flakes\n"]),
+            (true, false)
+        );
+
+        // Commented-out settings must be ignored; inline comments stripped.
+        let conf = r#"
+            # keep-derivations = false
+            keep-outputs = true # keep build outputs
+            # keep-outputs = false
+        "#;
+        assert_eq!(parse_nix_keep_flags(&[conf]), (true, true));
+
+        // Later lines in the same file override earlier lines.
+        let override_same = r#"
+            keep-derivations = false
+            keep-outputs = true
+            keep-derivations = true
+            keep-outputs = false
+        "#;
+        assert_eq!(parse_nix_keep_flags(&[override_same]), (true, false));
+
+        // Later files (e.g. nix.custom.conf) override earlier files (nix.conf),
+        // including legacy gc-keep-* aliases.
+        let base = "keep-derivations = true\ngc-keep-outputs = false\n";
+        let custom = "gc-keep-derivations = false\nkeep-outputs = true\n";
+        assert_eq!(parse_nix_keep_flags(&[base, custom]), (false, true));
+    }
+
+    #[test]
+    fn nix_db_graph_closure_mask_with_flags_follows_derivers_and_outputs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("db.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (
+                id integer primary key autoincrement not null,
+                path text unique not null,
+                hash text not null,
+                registrationTime integer not null,
+                deriver text,
+                narSize integer
+            );
+            CREATE TABLE Refs (
+                referrer integer not null,
+                reference integer not null,
+                primary key (referrer, reference)
+            );",
+        )
+        .unwrap();
+
+        // Graph topology:
+        // - out-app (1, 1000) has deriver -> app.drv (2, 200)
+        // - app.drv (2, 200) refs -> src.tar (3, 300) and dep.drv (4, 400)
+        // - out-dep (5, 5000) has deriver -> dep.drv (4, 400) (build-time dep output; not in out-app runtime Refs!)
+        // - out-app-doc (6, 600) has deriver -> app.drv (2, 200) (multi-output sibling of out-app)
+        // - dead.drv (7, 700) and dead-out (8, 8000, deriver -> dead.drv) are completely unreachable
+        let rows: &[(i64, &str, Option<&str>, i64)] = &[
+            (1, "/nix/store/0001-out-app", Some("/nix/store/0002-app.drv"), 1_000),
+            (2, "/nix/store/0002-app.drv", None, 200),
+            (3, "/nix/store/0003-src.tar", None, 300),
+            (4, "/nix/store/0004-dep.drv", None, 400),
+            (5, "/nix/store/0005-out-dep", Some("/nix/store/0004-dep.drv"), 5_000),
+            (6, "/nix/store/0006-out-app-doc", Some("/nix/store/0002-app.drv"), 600),
+            (7, "/nix/store/0007-dead.drv", None, 700),
+            (8, "/nix/store/0008-dead-out", Some("/nix/store/0007-dead.drv"), 8_000),
+        ];
+        for &(id, path, deriver, size) in rows {
+            conn.execute(
+                "INSERT INTO ValidPaths (id, path, hash, registrationTime, deriver, narSize)
+                 VALUES (?1, ?2, 'sha256:0', 1700000000, ?3, ?4)",
+                rusqlite::params![id, path, deriver, size],
+            )
+            .unwrap();
+        }
+        for &(u, v) in &[(2i64, 3i64), (2, 4)] {
+            conn.execute(
+                "INSERT INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                rusqlite::params![u, v],
+            )
+            .unwrap();
+        }
+
+        let graph = NixDbGraph::load(&db_path).unwrap();
+        let roots = vec!["/nix/store/0001-out-app".to_string()];
+
+        // 1. (keep_derivations=false, keep_outputs=false): only out-app is live.
+        let m_none = graph.closure_mask_with_flags(&roots, false, false);
+        assert_eq!(m_none.iter().filter(|&&b| b).count(), 1);
+        assert_eq!(graph.dead_paths_stats_with_flags(&roots, false, false), (7, 15_200));
+
+        // 2. (keep_derivations=true, keep_outputs=false) — Nix 2.x default:
+        //    live: out-app, app.drv, src.tar, dep.drv (4 live).
+        //    dead: out-dep (5000), out-app-doc (600), dead.drv (700), dead-out (8000) -> (4, 14_300).
+        let m_drv = graph.closure_mask_with_flags(&roots, true, false);
+        assert!(m_drv[graph.resolve_idx("/nix/store/0001-out-app").unwrap()]);
+        assert!(m_drv[graph.resolve_idx("/nix/store/0002-app.drv").unwrap()]);
+        assert!(m_drv[graph.resolve_idx("/nix/store/0003-src.tar").unwrap()]);
+        assert!(m_drv[graph.resolve_idx("/nix/store/0004-dep.drv").unwrap()]);
+        assert!(!m_drv[graph.resolve_idx("/nix/store/0005-out-dep").unwrap()]);
+        assert!(!m_drv[graph.resolve_idx("/nix/store/0006-out-app-doc").unwrap()]);
+        assert!(!m_drv[graph.resolve_idx("/nix/store/0007-dead.drv").unwrap()]);
+        assert!(!m_drv[graph.resolve_idx("/nix/store/0008-dead-out").unwrap()]);
+        assert_eq!(graph.dead_paths_stats_with_flags(&roots, true, false), (4, 14_300));
+
+        // 3. (keep_derivations=true, keep_outputs=true):
+        //    also keeps out-app-doc (via app.drv) AND out-dep (via dep.drv)!
+        //    dead: only dead.drv (700) + dead-out (8000) -> (2, 8_700).
+        let m_both = graph.closure_mask_with_flags(&roots, true, true);
+        assert!(m_both[graph.resolve_idx("/nix/store/0005-out-dep").unwrap()]);
+        assert!(m_both[graph.resolve_idx("/nix/store/0006-out-app-doc").unwrap()]);
+        assert!(!m_both[graph.resolve_idx("/nix/store/0007-dead.drv").unwrap()]);
+        assert!(!m_both[graph.resolve_idx("/nix/store/0008-dead-out").unwrap()]);
+        assert_eq!(graph.dead_paths_stats_with_flags(&roots, true, true), (2, 8_700));
+
+        // 4. (keep_derivations=false, keep_outputs=true) rooted directly at app.drv:
+        //    keeps app.drv, src.tar, dep.drv, out-app, out-app-doc, out-dep -> dead = (2, 8_700).
+        let drv_root = vec!["/nix/store/0002-app.drv".to_string()];
+        assert_eq!(graph.dead_paths_stats_with_flags(&drv_root, false, true), (2, 8_700));
+    }
+
+    #[test]
+    fn collect_process_nix_store_roots_extracts_and_dedups_store_paths() {
+        let snap = ProcessSnapshot {
+            healthy: true,
+            detail: "synthetic".into(),
+            tmux_paths: vec![PathBuf::from("/nix/store/cccc-shell/bin")],
+            docker_mounts: Vec::new(),
+            proc_active_paths: vec![
+                PathBuf::from("/nix/store/aaaa-glibc/lib/libc.so.6"),
+                PathBuf::from("/nix/store/aaaa-glibc/bin/ldd"),
+                PathBuf::from("/usr/bin/env"),
+            ],
+            proc_path_comms: vec![
+                (PathBuf::from("/nix/store/bbbb-bash/bin/bash"), "bash".into()),
+                (PathBuf::from("/tmp/scratch"), "bash".into()),
+            ],
+            running_comms: HashSet::new(),
+        };
+
+        assert_eq!(
+            collect_process_nix_store_roots(&snap),
+            vec![
+                "/nix/store/aaaa-glibc".to_string(),
+                "/nix/store/bbbb-bash".to_string(),
+                "/nix/store/cccc-shell".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn nix_store_report_cache_hits_validates_ttl_invalidates_and_renumbers_ids() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        let fp = NixStoreCacheFingerprint {
+            db_mtime: 1_700_000_000,
+            db_size: 42_000,
+            db_wal_mtime: 0,
+            db_wal_size: 0,
+            profiles_mtime: 1_700_000_001,
+            gcroots_auto_mtime: 1_700_000_002,
+            nix_conf_mtime: 1_700_000_003,
+            nix_conf_size: 128,
+            nix_custom_conf_mtime: 0,
+            nix_custom_conf_size: 0,
+            user_nix_cache_mtime: 1_700_000_004,
+            nix_busy: false,
+            proc_store_roots_hash: "abc".into(),
+            cfg_hash: "def".into(),
+        };
+
+        let sample_report = CollectorReport {
+            name: "nix_store".into(),
+            enabled: true,
+            ok: true,
+            detail: "dead_paths=5, src=sqlite".into(),
+            total_bytes: 10_000,
+            reclaimable_bytes: 10_000,
+            items: vec![CollectorItem {
+                id: "col_0001".into(),
+                collector: "nix_store".into(),
+                kind: "nix_dead_store".into(),
+                label: "Nix dead store paths (5 paths)".into(),
+                path: Some(PathBuf::from("/nix/store")),
+                size_bytes: 10_000,
+                reclaimable_bytes: 10_000,
+                idle_hours: None,
+                eligible: true,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::NixStoreGc,
+                block_reasons: Vec::new(),
+            }],
+        };
+
+        let t0 = 1_800_000_000i64;
+        save_cached_nix_store_report(state_dir, fp.clone(), t0, &sample_report);
+
+        // Cache hit within 600s TTL renumbers item IDs with caller's `next_id`.
+        let mut next_id = 7usize;
+        let hit = load_cached_nix_store_report(state_dir, &fp, t0 + 300, &mut next_id)
+            .expect("expected cache hit within TTL");
+        assert_eq!(hit.items.len(), 1);
+        assert_eq!(hit.items[0].id, "col_0007");
+        assert_eq!(next_id, 8);
+        assert!(hit.detail.contains("cache=hit"));
+
+        // Expired TTL (> 600s) must miss.
+        let mut id2 = 1usize;
+        assert!(load_cached_nix_store_report(state_dir, &fp, t0 + 601, &mut id2).is_none());
+
+        // Any fingerprint mismatch (e.g., db_mtime or user_nix_cache_mtime or nix_busy) must miss.
+        let mut changed = fp.clone();
+        changed.user_nix_cache_mtime += 1;
+        assert!(load_cached_nix_store_report(state_dir, &changed, t0 + 10, &mut id2).is_none());
+
+        let mut busy = fp;
+        busy.nix_busy = true;
+        assert!(load_cached_nix_store_report(state_dir, &busy, t0 + 10, &mut id2).is_none());
     }
 }

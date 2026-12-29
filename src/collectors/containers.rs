@@ -3,10 +3,13 @@ use crate::collectors::{
 };
 use crate::config::ContainersCollectorConfig;
 use crate::detectors::process::ProcessSnapshot;
-use crate::fs::measure_directory;
+use crate::fs::{
+    DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached,
+};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
@@ -39,7 +42,20 @@ pub struct DockerDfRow {
 
 pub fn collect(
     cfg: &ContainersCollectorConfig,
+    proc_snap: &ProcessSnapshot,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_cache(cfg, proc_snap, None, Utc::now(), next_id)
+}
+
+/// Same as `collect`, using `dir_cache` (1h stability, 6h TTL) when measuring offline
+/// Docker Desktop directories (`com.docker.docker` / `com.docker.install`) and checking
+/// Docker daemon socket existence before spawning `docker system df`.
+pub fn collect_with_cache(
+    cfg: &ContainersCollectorConfig,
     _proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let mut items = Vec::new();
@@ -48,33 +64,27 @@ pub fn collect(
 
     for engine in &cfg.engines {
         match engine.as_str() {
-            "podman" => {
-                match collect_podman(cfg, false, next_id) {
-                    Ok((mut found, msg)) => {
-                        details.push(msg);
-                        items.append(&mut found);
-                    }
-                    Err(msg) => details.push(msg),
+            "podman" => match collect_podman(cfg, false, now, next_id) {
+                Ok((mut found, msg)) => {
+                    details.push(msg);
+                    items.append(&mut found);
                 }
-            }
-            "podman_root_readonly" => {
-                match collect_podman(cfg, true, next_id) {
-                    Ok((mut found, msg)) => {
-                        details.push(msg);
-                        items.append(&mut found);
-                    }
-                    Err(msg) => details.push(msg),
+                Err(msg) => details.push(msg),
+            },
+            "podman_root_readonly" => match collect_podman(cfg, true, now, next_id) {
+                Ok((mut found, msg)) => {
+                    details.push(msg);
+                    items.append(&mut found);
                 }
-            }
-            "docker" => {
-                match collect_docker(cfg, next_id) {
-                    Ok((mut found, msg)) => {
-                        details.push(msg);
-                        items.append(&mut found);
-                    }
-                    Err(msg) => details.push(msg),
+                Err(msg) => details.push(msg),
+            },
+            "docker" => match collect_docker(cfg, dir_cache, now, next_id) {
+                Ok((mut found, msg)) => {
+                    details.push(msg);
+                    items.append(&mut found);
                 }
-            }
+                Err(msg) => details.push(msg),
+            },
             other => {
                 ok = false;
                 details.push(format!("unknown container engine '{}'", other));
@@ -107,6 +117,7 @@ pub fn collect(
 fn collect_podman(
     cfg: &ContainersCollectorConfig,
     via_sudo_readonly: bool,
+    now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> std::result::Result<(Vec<CollectorItem>, String), String> {
     let raw_json = if via_sudo_readonly {
@@ -116,7 +127,7 @@ fn collect_podman(
             && let Ok(meta) = std::fs::symlink_metadata(p)
             && meta.is_file()
             && !meta.file_type().is_symlink()
-            && (chrono::Utc::now().timestamp() - meta.mtime()).abs() <= 6 * 3600
+            && (now.timestamp() - meta.mtime()).abs() <= 6 * 3600
             && let Ok(text) = std::fs::read_to_string(p)
             && !text.trim().is_empty()
         {
@@ -232,10 +243,128 @@ fn collect_podman(
     Ok((items, format!("{}: ok", scope)))
 }
 
+fn has_docker_socket() -> bool {
+    let docker_host = std::env::var("DOCKER_HOST").ok();
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    has_docker_socket_in(
+        docker_host.as_deref(),
+        home.as_deref(),
+        &[Path::new("/var/run/docker.sock")],
+    )
+}
+
+fn has_docker_socket_in(
+    docker_host: Option<&str>,
+    home: Option<&Path>,
+    system_sockets: &[&Path],
+) -> bool {
+    if let Some(raw) = docker_host {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Some(sock) = trimmed.strip_prefix("unix://") {
+                if Path::new(sock).exists() {
+                    return true;
+                }
+            } else if trimmed.starts_with('/') {
+                if Path::new(trimmed).exists() {
+                    return true;
+                }
+            } else {
+                // Non-Unix scheme (e.g. tcp://, ssh://, https://): defer to `docker system df`.
+                return true;
+            }
+        }
+    }
+
+    // Note: `Path::exists()` follows symlinks, so a dangling `/var/run/docker.sock ->
+    // ~/.docker/run/docker.sock` symlink when Docker Desktop is stopped cleanly returns `false`.
+    if system_sockets.iter().any(|p| p.exists()) {
+        return true;
+    }
+
+    if let Some(h) = home {
+        for rel in [
+            ".docker/run/docker.sock",
+            ".colima/default/docker.sock",
+            ".orbstack/run/docker.sock",
+        ] {
+            if h.join(rel).exists() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn collect_docker_offline(
+    dir_cache: Option<&DirSizeCache>,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+    detail: &str,
+) -> std::result::Result<(Vec<CollectorItem>, String), String> {
+    // On macOS, report offline Docker Desktop VM disk + installer payload purely for visibility.
+    let mut items = Vec::new();
+    for (raw_dir, kind, label) in [
+        (
+            "~/Library/Containers/com.docker.docker",
+            "docker_desktop_offline",
+            "Docker Desktop disk image (daemon stopped)",
+        ),
+        (
+            "~/Library/Application Support/com.docker.install",
+            "docker_installer_cache",
+            "Docker Desktop cached installer payload",
+        ),
+    ] {
+        let desktop_dir = crate::config::expand_tilde(&PathBuf::from(raw_dir));
+        if desktop_dir.is_dir()
+            && let Ok(meta) = std::fs::symlink_metadata(&desktop_dir)
+            && !meta.file_type().is_symlink()
+            && let Ok(stats) = measure_directory_cached(
+                dir_cache,
+                &desktop_dir,
+                meta.dev(),
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+            )
+            && stats.total_bytes >= 256 * 1024 * 1024
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "containers".into(),
+                kind: kind.into(),
+                label: label.into(),
+                path: Some(desktop_dir),
+                size_bytes: stats.total_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: None,
+                eligible: false,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec!["Docker daemon not running; inspect or prune explicitly".into()],
+            });
+        }
+    }
+    Ok((items, detail.into()))
+}
+
 fn collect_docker(
     cfg: &ContainersCollectorConfig,
+    dir_cache: Option<&DirSizeCache>,
+    now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> std::result::Result<(Vec<CollectorItem>, String), String> {
+    if !has_docker_socket() {
+        return collect_docker_offline(
+            dir_cache,
+            now,
+            next_id,
+            "docker: daemon not running (no socket)",
+        );
+    }
+
     let out = run_cmd_with_timeout(
         "docker",
         &["system", "df", "--format", "{{json .}}"],
@@ -321,48 +450,7 @@ fn collect_docker(
             }
             Ok((items, "docker: ok".into()))
         }
-        _ => {
-            // On macOS, report offline Docker Desktop VM disk + installer payload purely for visibility.
-            let mut items = Vec::new();
-            for (raw_dir, kind, label) in [
-                (
-                    "~/Library/Containers/com.docker.docker",
-                    "docker_desktop_offline",
-                    "Docker Desktop disk image (daemon stopped)",
-                ),
-                (
-                    "~/Library/Application Support/com.docker.install",
-                    "docker_installer_cache",
-                    "Docker Desktop cached installer payload",
-                ),
-            ] {
-                let desktop_dir = crate::config::expand_tilde(&PathBuf::from(raw_dir));
-                if desktop_dir.is_dir()
-                    && let Ok(meta) = std::fs::symlink_metadata(&desktop_dir)
-                    && !meta.file_type().is_symlink()
-                    && let Ok(stats) = measure_directory(&desktop_dir, meta.dev())
-                    && stats.total_bytes >= 256 * 1024 * 1024
-                {
-                    items.push(CollectorItem {
-                        id: next_collector_id(next_id),
-                        collector: "containers".into(),
-                        kind: kind.into(),
-                        label: label.into(),
-                        path: Some(desktop_dir),
-                        size_bytes: stats.total_bytes,
-                        reclaimable_bytes: 0,
-                        idle_hours: None,
-                        eligible: false,
-                        action: crate::config::CollectorAction::Report,
-                        prune_op: CollectorPruneOp::None,
-                        block_reasons: vec![
-                            "Docker daemon not running; inspect or prune explicitly".into(),
-                        ],
-                    });
-                }
-            }
-            Ok((items, "docker: daemon not running".into()))
-        }
+        _ => collect_docker_offline(dir_cache, now, next_id, "docker: daemon not running"),
     }
 }
 
@@ -431,5 +519,46 @@ mod tests {
         assert_eq!(parse_human_bytes("4.2GB"), Some(4_200_000_000));
         assert_eq!(parse_human_bytes("850MB"), Some(850_000_000));
         assert_eq!(parse_human_bytes("0B"), Some(0));
+    }
+
+    #[test]
+    fn docker_socket_check_detects_live_sockets_and_ignores_dangling_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let sys_sock = tmp.path().join("docker.sock");
+
+        // No sockets present -> false.
+        assert!(!has_docker_socket_in(None, Some(&fake_home), &[&sys_sock]));
+
+        // Dangling symlink (like macOS `/var/run/docker.sock -> ~/.docker/run/docker.sock`
+        // when Docker Desktop is stopped) -> false!
+        std::os::unix::fs::symlink(
+            fake_home.join(".docker/run/docker.sock"),
+            &sys_sock,
+        )
+        .unwrap();
+        assert!(!has_docker_socket_in(None, Some(&fake_home), &[&sys_sock]));
+
+        // Non-Unix DOCKER_HOST (remote tcp/ssh) -> true.
+        assert!(has_docker_socket_in(
+            Some("tcp://127.0.0.1:2375"),
+            Some(&fake_home),
+            &[&sys_sock]
+        ));
+
+        // Missing unix:// DOCKER_HOST -> false.
+        let missing_host = format!("unix://{}", tmp.path().join("missing.sock").display());
+        assert!(!has_docker_socket_in(
+            Some(&missing_host),
+            Some(&fake_home),
+            &[&sys_sock]
+        ));
+
+        // Creating OrbStack socket under fake_home -> true!
+        let orb_dir = fake_home.join(".orbstack/run");
+        std::fs::create_dir_all(&orb_dir).unwrap();
+        std::fs::write(orb_dir.join("docker.sock"), b"").unwrap();
+        assert!(has_docker_socket_in(None, Some(&fake_home), &[&sys_sock]));
     }
 }

@@ -114,28 +114,61 @@ pub fn collect_all_with_profile(
     proc_snap: &ProcessSnapshot,
     profile: ScanProfile,
 ) -> Vec<CollectorReport> {
+    collect_all_with_profile_and_delta(policy, now, t3_snap, proc_snap, profile, None, None)
+}
+
+/// Same as `collect_all_with_profile`, sharing an already-open `DirSizeCache` and an
+/// optional kernel `FsChangeDelta` (`FSEvents` / `fanotify`) across all delta-aware collectors.
+pub fn collect_all_with_profile_and_delta(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    profile: ScanProfile,
+    dir_cache: Option<&crate::fs::DirSizeCache>,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+) -> Vec<CollectorReport> {
     let run_cold = profile == ScanProfile::Full;
+    let active_delta = delta.filter(|d| d.available);
+    let clean_fn = |p: &Path| active_delta.map(|d| d.is_subtree_clean(p)).unwrap_or(false);
+    let clean_opt: Option<&(dyn Fn(&Path) -> bool + Sync)> =
+        active_delta.map(|_| &clean_fn as &(dyn Fn(&Path) -> bool + Sync));
 
     let mut reports: Vec<CollectorReport> = std::thread::scope(|s| {
         let h_nix = policy.collectors.nix_store.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                nix_store::collect(&policy.collectors.nix_store, now, proc_snap, &mut local_id)
+                nix_store::collect_with_state_dir(
+                    &policy.collectors.nix_store,
+                    Some(&policy.state_dir),
+                    now,
+                    proc_snap,
+                    &mut local_id,
+                )
             })
         });
         let h_containers = policy.collectors.containers.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                containers::collect(&policy.collectors.containers, proc_snap, &mut local_id)
+                containers::collect_with_cache(
+                    &policy.collectors.containers,
+                    proc_snap,
+                    dir_cache,
+                    now,
+                    &mut local_id,
+                )
             })
         });
         let h_xcode = (run_cold && policy.collectors.xcode_simulators.enabled).then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                xcode::collect(
+                xcode::collect_with_delta(
                     &policy.collectors.xcode_simulators,
+                    Some(&policy.state_dir),
                     now,
                     proc_snap,
+                    dir_cache,
+                    active_delta,
                     &mut local_id,
                 )
             })
@@ -143,12 +176,17 @@ pub fn collect_all_with_profile(
         let h_pkg = policy.collectors.package_caches.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                let pkg_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
-                package_caches::collect_with_cache(
+                let fallback_cache = if dir_cache.is_none() {
+                    crate::fs::DirSizeCache::open_optional(&policy.state_dir)
+                } else {
+                    None
+                };
+                package_caches::collect_with_delta(
                     &policy.collectors.package_caches,
                     now,
                     proc_snap,
-                    pkg_cache.as_ref(),
+                    dir_cache.or(fallback_cache.as_ref()),
+                    active_delta,
                     &mut local_id,
                 )
             })
@@ -156,12 +194,13 @@ pub fn collect_all_with_profile(
         let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                tmp_scratch::collect_with_state_dir(
+                tmp_scratch::collect_with_delta(
                     &policy.collectors.tmp_scratch,
                     Some(&policy.state_dir),
                     now,
                     t3_snap,
                     proc_snap,
+                    clean_opt,
                     &mut local_id,
                 )
             })
@@ -175,10 +214,12 @@ pub fn collect_all_with_profile(
         let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                dedup::collect(
+                dedup::collect_with_delta(
                     &policy.collectors.dedup,
                     &policy.state_dir,
                     proc_snap,
+                    &[],
+                    clean_opt,
                     &mut local_id,
                 )
             })

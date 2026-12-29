@@ -25,6 +25,11 @@ const MAX_COMPRESSION_SAMPLE_FILES: usize = 256;
 const MAX_COMPRESSION_SAMPLE_VISITED: usize = 50_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 
+/// Linux ext2/btrfs inode flag for `chattr +m` (do not compress).
+pub const FS_NOCOMP_FL: u64 = 0x0000_0400;
+/// Linux ext2/btrfs inode flag for `chattr +C` (no copy-on-write / NOCOW).
+pub const FS_NOCOW_FL: u64 = 0x0080_0000;
+
 /// File extensions that are already compressed or high-entropy binary formats
 /// where transparent filesystem compression wastes CPU for negligible savings.
 const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
@@ -256,14 +261,20 @@ pub fn plan_cold_compression(
             ));
         }
 
-        let already_compressed_ratio = if is_valid_dir
+        let (already_compressed_ratio, btrfs_sample_veto) = if is_valid_dir
             && !hard_denied
             && let Some(ref m) = meta_opt
         {
+            for reason in check_btrfs_compression_safety(&raw.path) {
+                push_unique(&mut block_reasons, &reason);
+            }
             sample_already_compressed_ratio(&raw.path, m.dev())
         } else {
-            0.0
+            (0.0, None)
         };
+        if let Some(veto) = btrfs_sample_veto {
+            push_unique(&mut block_reasons, &veto);
+        }
         let estimated_uncompressed_bytes = ((raw.size_bytes as f64)
             * (1.0 - already_compressed_ratio).clamp(0.0, 1.0))
         .round() as u64;
@@ -427,6 +438,15 @@ pub fn apply_cold_compression(
             continue;
         }
 
+        let btrfs_vetoes = check_btrfs_compression_safety(&cand.path);
+        if !btrfs_vetoes.is_empty() {
+            cand.eligible = false;
+            for reason in btrfs_vetoes {
+                push_unique(&mut cand.block_reasons, &format!("recheck: {}", reason));
+            }
+            continue;
+        }
+
         let tv = t3_snap.check_path(&cand.path, true);
         if tv.state != ActivityState::Idle {
             cand.eligible = false;
@@ -492,6 +512,13 @@ pub fn apply_cold_compression(
 fn apply_btrfs_zstd(path: &Path, expected_dev: u64) -> std::result::Result<u64, String> {
     if detect_fs_backend(path) != "btrfs_zstd" {
         return Err("recheck: filesystem is no longer btrfs".into());
+    }
+    let btrfs_vetoes = check_btrfs_compression_safety(path);
+    if !btrfs_vetoes.is_empty() {
+        return Err(format!("recheck: {}", btrfs_vetoes.join("; ")));
+    }
+    if let Some(tree_veto) = check_btrfs_tree_inode_safety(path, expected_dev) {
+        return Err(format!("recheck: {}", tree_veto));
     }
     let before = tree_inventory(path, expected_dev)?;
     let out = Command::new("btrfs")
@@ -864,6 +891,300 @@ pub fn compute_compressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f6
     (compressible as f64) / (total as f64)
 }
 
+/// Pure helper: check Linux ext2/btrfs inode flags (`FS_IOC_GETFLAGS`) for attributes that
+/// strictly forbid transparent compression (`+C` NOCOW or `+m` NOCOMP).
+pub fn inode_flags_disallow_compression(flags: u64) -> Option<&'static str> {
+    if (flags & FS_NOCOW_FL) != 0 {
+        Some(
+            "btrfs NOCOW (+C / FS_NOCOW_FL) attribute set; refusing compression to preserve VM/database I/O",
+        )
+    } else if (flags & FS_NOCOMP_FL) != 0 {
+        Some("btrfs NOCOMP (+m / FS_NOCOMP_FL) attribute set; compression explicitly disabled")
+    } else {
+        None
+    }
+}
+
+/// Pure helper: check raw `btrfs.compression` xattr bytes for explicit `"no"` / `"none"`.
+pub fn btrfs_compression_xattr_disallows(raw: &[u8]) -> bool {
+    let trimmed = std::str::from_utf8(raw)
+        .map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0'))
+        .unwrap_or("");
+    matches!(trimmed.to_ascii_lowercase().as_str(), "no" | "none")
+}
+
+/// Pure helper: parse `/proc/self/mountinfo` to find the longest-prefix mountpoint matching
+/// `target` (handling octal `\040` escapes in mount paths) and verify neither its mount options
+/// (field 5, 0-indexed) nor its superblock options (3rd field after `" - "`) disable compression
+/// via `nodatacow`, `compress=no`, or `compress=none`.
+pub fn parse_mountinfo_disallows_compression(mountinfo: &str, target: &Path) -> Option<String> {
+    let mut best_match: Option<(usize, usize, String, String, String)> = None;
+
+    for line in mountinfo.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((before_sep, after_sep)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre: Vec<&str> = before_sep.split_whitespace().collect();
+        if pre.len() < 6 {
+            continue;
+        }
+        let post: Vec<&str> = after_sep.split_whitespace().collect();
+        if post.len() < 3 {
+            continue;
+        }
+
+        let mount_point_str = unescape_mountinfo_path(pre[4]);
+        let mount_point = Path::new(&mount_point_str);
+        if !target.starts_with(mount_point) {
+            continue;
+        }
+
+        let depth = mount_point.components().count();
+        let len = mount_point_str.len();
+        let is_better = match &best_match {
+            None => true,
+            Some((best_depth, best_len, _, _, _)) => (depth, len) >= (*best_depth, *best_len),
+        };
+        if is_better {
+            best_match = Some((
+                depth,
+                len,
+                mount_point_str,
+                pre[5].to_string(),
+                post[2].to_string(),
+            ));
+        }
+    }
+
+    let (_, _, mount_point, mount_opts, super_opts) = best_match?;
+    if let Some(opt) = option_list_disallows_compression(&mount_opts)
+        .or_else(|| option_list_disallows_compression(&super_opts))
+    {
+        return Some(format!(
+            "mount '{}' has '{}' option set; refusing compression to preserve mount policy",
+            mount_point, opt
+        ));
+    }
+
+    None
+}
+
+fn option_list_disallows_compression(opts: &str) -> Option<&'static str> {
+    for raw_opt in opts.split(',') {
+        match raw_opt.trim().to_ascii_lowercase().as_str() {
+            "nodatacow" => return Some("nodatacow"),
+            "compress=no" => return Some("compress=no"),
+            "compress=none" => return Some("compress=none"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let decoded = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(decoded);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn query_inode_flags_from_fd(fd: libc::c_int) -> Option<u64> {
+    #[cfg(target_pointer_width = "64")]
+    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+    #[cfg(target_pointer_width = "32")]
+    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8004_6601;
+
+    let mut flags: libc::c_long = 0;
+    #[allow(clippy::unnecessary_cast)]
+    let rc = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS as _, &mut flags) };
+    if rc == 0 {
+        Some((flags as libc::c_ulong) as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_inode_flags(path: &Path) -> Option<u64> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    query_inode_flags_from_fd(f.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+fn query_btrfs_compression_xattr_disallows(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let n = unsafe {
+        libc::lgetxattr(
+            cpath.as_ptr(),
+            c"btrfs.compression".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let len = (n as usize).min(buf.len());
+    btrfs_compression_xattr_disallows(&buf[..len])
+}
+
+#[cfg(target_os = "linux")]
+fn check_single_path_btrfs_attr_veto(path: &Path) -> Option<String> {
+    if let Some(flags) = query_inode_flags(path)
+        && let Some(reason) = inode_flags_disallow_compression(flags)
+    {
+        return Some(format!("{} (at {})", reason, path.display()));
+    }
+    if query_btrfs_compression_xattr_disallows(path) {
+        return Some(format!(
+            "btrfs.compression xattr set to no/none at {}; compression explicitly disabled",
+            path.display()
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn check_btrfs_compression_safety(path: &Path) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let canon = canonical_or_raw(path);
+
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
+        if let Some(reason) = parse_mountinfo_disallows_compression(&mountinfo, &canon) {
+            push_unique(&mut reasons, &reason);
+        } else if canon != path
+            && let Some(reason) = parse_mountinfo_disallows_compression(&mountinfo, path)
+        {
+            push_unique(&mut reasons, &reason);
+        }
+    }
+
+    let mut checked: HashSet<PathBuf> = HashSet::new();
+    for start in [path, canon.as_path()] {
+        for anc in start.ancestors() {
+            if anc.as_os_str().is_empty() || !checked.insert(anc.to_path_buf()) {
+                continue;
+            }
+            if let Some(reason) = check_single_path_btrfs_attr_veto(anc) {
+                push_unique(&mut reasons, &reason);
+            }
+        }
+    }
+
+    reasons
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_btrfs_compression_safety(_path: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+/// Full recursive pre-mutation check on Linux btrfs: verifies the candidate root itself can be
+/// queried via `FS_IOC_GETFLAGS` (fail-closed) and that NO descendant directory or regular file
+/// carries `+C` (`FS_NOCOW_FL`), `+m` (`FS_NOCOMP_FL`), or `btrfs.compression = no/none`.
+#[cfg(target_os = "linux")]
+fn check_btrfs_tree_inode_safety(root: &Path, expected_dev: u64) -> Option<String> {
+    match query_inode_flags(root) {
+        Some(flags) => {
+            if let Some(reason) = inode_flags_disallow_compression(flags) {
+                return Some(format!("{} (at {})", reason, root.display()));
+            }
+        }
+        None => {
+            return Some(format!(
+                "failed to query FS_IOC_GETFLAGS on {} (fail-closed)",
+                root.display()
+            ));
+        }
+    }
+    if query_btrfs_compression_xattr_disallows(root) {
+        return Some(format!(
+            "btrfs.compression xattr set to no/none at {}; compression explicitly disabled",
+            root.display()
+        ));
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            return Some(format!(
+                "failed to read directory {} during NOCOW/NOCOMP verification (fail-closed)",
+                cur.display()
+            ));
+        };
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                continue;
+            }
+            if meta.is_dir() || meta.is_file() {
+                if let Some(veto) = check_single_path_btrfs_attr_veto(&ep) {
+                    return Some(veto);
+                }
+                if meta.is_dir() {
+                    stack.push(ep);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_btrfs_tree_inode_safety(_root: &Path, _expected_dev: u64) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn sample_entry_btrfs_veto(path: &Path) -> Option<String> {
+    check_single_path_btrfs_attr_veto(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_entry_btrfs_veto(_path: &Path) -> Option<String> {
+    None
+}
+
 /// Compute the fraction of sampled regular-file bytes that are already transparently
 /// compressed on disk (`FIEMAP_EXTENT_ENCODED` on Linux btrfs or `UF_COMPRESSED` on macOS APFS).
 pub fn evaluate_already_compressed_ratio(already_comp_bytes: u64, sampled_bytes: u64) -> f64 {
@@ -874,13 +1195,17 @@ pub fn evaluate_already_compressed_ratio(already_comp_bytes: u64, sampled_bytes:
 }
 
 /// Sample up to 256 regular files `>= 64 KiB` (never following symlinks, staying on `expected_dev`)
-/// to detect whether a candidate directory is already transparently compressed on disk.
-fn sample_already_compressed_ratio(root: &Path, expected_dev: u64) -> f64 {
+/// to detect whether a candidate directory is already transparently compressed on disk, and on
+/// Linux simultaneously check sampled files/subdirs for `+C` (NOCOW), `+m` (NOCOMP), or
+/// `btrfs.compression=no/none` attributes.
+fn sample_already_compressed_ratio(root: &Path, expected_dev: u64) -> (f64, Option<String>) {
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     let mut sampled_files = 0usize;
+    let mut attr_checked = 0usize;
     let mut sampled_bytes = 0u64;
     let mut already_compressed_sampled_bytes = 0u64;
+    let mut veto_reason: Option<String> = None;
 
     while let Some(cur) = stack.pop() {
         if sampled_files >= MAX_COMPRESSION_SAMPLE_FILES
@@ -906,37 +1231,57 @@ fn sample_already_compressed_ratio(root: &Path, expected_dev: u64) -> f64 {
                 continue;
             }
             if meta.is_dir() {
+                if veto_reason.is_none() && attr_checked < MAX_COMPRESSION_SAMPLE_FILES {
+                    attr_checked += 1;
+                    veto_reason = sample_entry_btrfs_veto(&ep);
+                }
                 stack.push(ep);
-            } else if meta.is_file()
-                && meta.len() >= MIN_COMPRESSION_SAMPLE_FILE_BYTES
-                && let Some((comp_bytes, total_bytes)) =
-                    inspect_file_on_disk_compression(&ep, &meta)
-            {
-                sampled_files += 1;
-                sampled_bytes = sampled_bytes.saturating_add(total_bytes);
-                already_compressed_sampled_bytes =
-                    already_compressed_sampled_bytes.saturating_add(comp_bytes);
+            } else if meta.is_file() {
+                if meta.len() >= MIN_COMPRESSION_SAMPLE_FILE_BYTES {
+                    let (comp_opt, file_veto) = inspect_file_on_disk_compression(&ep, &meta);
+                    if veto_reason.is_none() {
+                        veto_reason = file_veto;
+                    }
+                    if let Some((comp_bytes, total_bytes)) = comp_opt {
+                        sampled_files += 1;
+                        sampled_bytes = sampled_bytes.saturating_add(total_bytes);
+                        already_compressed_sampled_bytes =
+                            already_compressed_sampled_bytes.saturating_add(comp_bytes);
+                    }
+                } else if veto_reason.is_none() && attr_checked < MAX_COMPRESSION_SAMPLE_FILES {
+                    attr_checked += 1;
+                    veto_reason = sample_entry_btrfs_veto(&ep);
+                }
             }
         }
     }
 
-    evaluate_already_compressed_ratio(already_compressed_sampled_bytes, sampled_bytes)
+    (
+        evaluate_already_compressed_ratio(already_compressed_sampled_bytes, sampled_bytes),
+        veto_reason,
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_file_on_disk_compression(_path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn inspect_file_on_disk_compression(
+    _path: &Path,
+    meta: &std::fs::Metadata,
+) -> (Option<(u64, u64)>, Option<String>) {
     const UF_COMPRESSED: u32 = 0x0000_0020;
     let len = meta.len();
     if len == 0 {
-        return None;
+        return (None, None);
     }
     let flags = std::os::macos::fs::MetadataExt::st_flags(meta);
     let comp = if (flags & UF_COMPRESSED) != 0 { len } else { 0 };
-    Some((comp, len))
+    (Some((comp, len)), None)
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_file_on_disk_compression(path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn inspect_file_on_disk_compression(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> (Option<(u64, u64)>, Option<String>) {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -976,14 +1321,28 @@ fn inspect_file_on_disk_compression(path: &Path, meta: &std::fs::Metadata) -> Op
 
     let file_len = meta.len();
     if file_len == 0 {
-        return None;
+        return (None, None);
     }
 
-    let f = OpenOptions::new()
+    let Ok(f) = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-        .ok()?;
+    else {
+        return (None, None);
+    };
+
+    let mut veto: Option<String> = None;
+    if let Some(flags) = query_inode_flags_from_fd(f.as_raw_fd())
+        && let Some(reason) = inode_flags_disallow_compression(flags)
+    {
+        veto = Some(format!("{} (at {})", reason, path.display()));
+    } else if query_btrfs_compression_xattr_disallows(path) {
+        veto = Some(format!(
+            "btrfs.compression xattr set to no/none at {}; compression explicitly disabled",
+            path.display()
+        ));
+    }
 
     let mut start = 0u64;
     let mut mapped_bytes = 0u64;
@@ -1002,7 +1361,7 @@ fn inspect_file_on_disk_compression(path: &Path, meta: &std::fs::Metadata) -> Op
         #[allow(clippy::unnecessary_cast)]
         let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP as _, &mut fm) };
         if rc != 0 {
-            return None;
+            return (None, veto);
         }
         let n = (fm.fm_mapped_extents as usize).min(EXTENTS_PER_BATCH);
         if n == 0 {
@@ -1027,18 +1386,21 @@ fn inspect_file_on_disk_compression(path: &Path, meta: &std::fs::Metadata) -> Op
     }
 
     if mapped_bytes == 0 {
-        return None;
+        return (None, veto);
     }
 
     // Weight by file length so large files with >128 extents are weighted accurately against smaller files.
     let frac = (encoded_bytes as f64 / mapped_bytes as f64).clamp(0.0, 1.0);
     let weighted_encoded = ((file_len as f64) * frac).round() as u64;
-    Some((weighted_encoded, file_len))
+    (Some((weighted_encoded, file_len)), veto)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn inspect_file_on_disk_compression(_path: &Path, _meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
+fn inspect_file_on_disk_compression(
+    _path: &Path,
+    _meta: &std::fs::Metadata,
+) -> (Option<(u64, u64)>, Option<String>) {
+    (None, None)
 }
 
 fn normalize_ext(ext: &str) -> String {
