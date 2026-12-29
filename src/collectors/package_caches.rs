@@ -10,7 +10,8 @@ use crate::fs::{
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -1148,29 +1149,57 @@ fn collect_inner(
 
     let mut matched_targets = 0usize;
     let mut items = Vec::new();
-    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut emitted_paths: HashSet<PathBuf> = HashSet::new();
     for (m, target_items, visited) in target_results {
         let mut added = 0usize;
         for item in target_items {
-            if let Some(ref p) = item.path
-                && !emitted_paths.insert(p.clone())
-            {
-                continue;
+            if let Some(ref p) = item.path {
+                if !emitted_paths.insert(p.clone()) {
+                    continue;
+                }
+                insert_seen_path(&mut seen_paths, p);
             }
             items.push(item);
             added += 1;
         }
         matched_targets += added.min(m);
-        visited_paths.extend(visited);
+        for p in visited {
+            insert_seen_path(&mut seen_paths, &p);
+        }
     }
 
     // Automatic discovery passes (enabled by default even when `policy.toml` specifies an
     // explicit legacy `targets = [...]` list; opt out via `"!unlisted_caches"`,
-    // `"!oversized_local_state"`, or `"!old_toolchains"` in `targets`).
+    // `"!oversized_local_state"`, `"!container_caches"`, `"!browser_caches"`, or
+    // `"!old_toolchains"` in `targets`).
     let scan_unlisted = !cfg.targets.iter().any(|t| t == "!unlisted_caches");
     let scan_local_state = !cfg.targets.iter().any(|t| t == "!oversized_local_state");
+    let scan_container_caches = !cfg.targets.iter().any(|t| t == "!container_caches");
+    let scan_browser_caches = !cfg.targets.iter().any(|t| t == "!browser_caches");
     let scan_old_toolchains = !cfg.targets.iter().any(|t| t == "!old_toolchains");
+
+    if scan_container_caches && (cfg!(target_os = "macos") || home_override.is_some()) {
+        matched_targets += inspect_macos_container_caches(
+            home_override,
+            &mut seen_paths,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+    }
+
+    if scan_browser_caches {
+        matched_targets += inspect_browser_profile_caches(
+            home_override,
+            &mut seen_paths,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+    }
 
     if scan_unlisted {
         // Abandoned Docker installer staging (catches multi-GiB stalled updates automatically).
@@ -1184,13 +1213,16 @@ fn collect_inner(
                 &mut items,
             )
         {
+            if let Some(p) = items.last().and_then(|i| i.path.as_ref()) {
+                insert_seen_path(&mut seen_paths, p);
+            }
             matched_targets += 1;
         }
 
         // Generic catch-all scanner for unlisted ~/.cache/* and ~/Library/Caches/* dirs.
         matched_targets += inspect_unlisted_caches(
             home_override,
-            &visited_paths,
+            &mut seen_paths,
             cfg,
             min_bytes,
             now,
@@ -1231,6 +1263,79 @@ fn collect_inner(
                 dir_cache,
                 &mut items,
             );
+        }
+
+        matched_targets += inspect_old_nvm_versions(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_fnm_versions(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_mise_or_asdf_versions(
+            "mise",
+            "~/.local/share/mise/installs",
+            "mise uninstall <tool>@<version>",
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_mise_or_asdf_versions(
+            "asdf",
+            "~/.asdf/installs",
+            "asdf uninstall <tool> <version>",
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_pyenv_versions(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_uv_pythons(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_idle_conda_mamba_envs(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        matched_targets += inspect_old_sdkman_candidates(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        );
+        if inspect_go_mod_download_cache(
+            home_override,
+            &mut seen_paths,
+            min_bytes,
+            now,
+            dir_cache,
+            &mut items,
+        ) {
+            matched_targets += 1;
         }
     }
 
@@ -1936,6 +2041,495 @@ fn inspect_abandoned_docker_installer(
     true
 }
 
+fn insert_seen_path(seen: &mut HashSet<PathBuf>, p: &Path) {
+    seen.insert(p.to_path_buf());
+    let canon = canonical_or_raw(p);
+    if canon != p {
+        seen.insert(canon);
+    }
+}
+
+fn is_path_seen_or_overlapping(seen: &HashSet<PathBuf>, p: &Path) -> bool {
+    if seen.contains(p) {
+        return true;
+    }
+    let canon = canonical_or_raw(p);
+    if seen.contains(&canon) {
+        return true;
+    }
+    seen.iter()
+        .any(|s| paths_overlap(s, p) || paths_overlap(s, &canon))
+}
+
+fn is_skipped_apple_container(bundle_id: &str) -> bool {
+    const SKIPPED_EXACT: &[&str] = &[
+        "com.apple.bird",
+        "com.apple.CloudKit",
+        "com.apple.cloudd",
+        "com.apple.mediaanalysisd",
+        "com.apple.photoanalysisd",
+    ];
+    let stripped = bundle_id.strip_prefix("group.").unwrap_or(bundle_id);
+    if SKIPPED_EXACT.contains(&stripped) {
+        return true;
+    }
+    stripped.to_ascii_lowercase().starts_with("com.apple.siri")
+}
+
+/// macOS sandboxed app container & group container cache scanner:
+/// - `~/Library/Containers/*/Data/Library/Caches`
+/// - `~/Library/Group Containers/*/Library/Caches`
+///
+/// Strictly report-only, skipping Apple system daemon containers, hard-denied paths,
+/// and anything already covered by `seen_paths` (e.g., `com.apple.CoreDevice.CoreDeviceService`
+/// when `coredevice` target ran).
+fn inspect_macos_container_caches(
+    home_override: Option<&Path>,
+    seen_paths: &mut HashSet<PathBuf>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let container_roots: [(&str, &str); 2] = [
+        ("~/Library/Containers", "Data/Library/Caches"),
+        ("~/Library/Group Containers", "Library/Caches"),
+    ];
+
+    let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut local_seen: HashSet<PathBuf> = HashSet::new();
+
+    for (root_raw, rel_caches) in container_roots {
+        let Some(root) = resolve_cache_path(root_raw, home_override) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let bundle_id = entry.file_name().to_string_lossy().into_owned();
+            if bundle_id.starts_with('.') || is_skipped_apple_container(&bundle_id) {
+                continue;
+            }
+            let container_dir = entry.path();
+            if is_hard_denied_path(&container_dir) {
+                continue;
+            }
+            let Ok(cmeta) = std::fs::symlink_metadata(&container_dir) else {
+                continue;
+            };
+            if !cmeta.is_dir() || cmeta.file_type().is_symlink() {
+                continue;
+            }
+
+            let caches_dir = container_dir.join(rel_caches);
+            if is_hard_denied_path(&caches_dir)
+                || is_path_seen_or_overlapping(seen_paths, &caches_dir)
+                || is_path_seen_or_overlapping(&local_seen, &caches_dir)
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&caches_dir) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+
+            insert_seen_path(&mut local_seen, &caches_dir);
+            candidates.push((sanitize_basename(&container_dir), caches_dir, meta.dev()));
+        }
+    }
+
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let eval_one = |(bundle_id, caches_dir, dev): &(String, PathBuf, u64)| -> Option<CollectorItem> {
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            caches_dir,
+            *dev,
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        if stats.total_bytes < min_bytes {
+            return None;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        Some(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "macos_container_cache".into(),
+            label: format!("macOS container cache ({}) (report-only)", bundle_id),
+            path: Some(caches_dir.clone()),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: macOS sandboxed app container cache; clear via the app or when app is closed"
+                    .into(),
+            ],
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+
+    for item in &found {
+        if let Some(ref p) = item.path {
+            insert_seen_path(seen_paths, p);
+        }
+    }
+    let count = found.len();
+    out.extend(found);
+    count
+}
+
+fn try_add_browser_cache_dir(
+    seen_paths: &HashSet<PathBuf>,
+    local_seen: &mut HashSet<PathBuf>,
+    candidates: &mut Vec<(String, PathBuf, u64)>,
+    label: String,
+    p: PathBuf,
+) {
+    if is_hard_denied_path(&p)
+        || is_path_seen_or_overlapping(seen_paths, &p)
+        || is_path_seen_or_overlapping(local_seen, &p)
+    {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&p) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    insert_seen_path(local_seen, &p);
+    candidates.push((label, p, meta.dev()));
+}
+
+/// Scan Chromium multi-profile dirs (`<base>/<profile>/Service Worker/CacheStorage`
+/// and `<base>/(Default|Profile *)/Code Cache`).
+fn collect_chromium_profile_cache_dirs(
+    app_name: &str,
+    base_raw: &str,
+    home_override: Option<&Path>,
+    seen_paths: &HashSet<PathBuf>,
+    local_seen: &mut HashSet<PathBuf>,
+    candidates: &mut Vec<(String, PathBuf, u64)>,
+) {
+    let Some(base) = resolve_cache_path(base_raw, home_override) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return;
+    };
+    let mut profiles: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            profiles.push((name, p));
+        }
+    }
+    profiles.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (profile_name, profile_dir) in profiles {
+        let sw_cache = profile_dir.join("Service Worker").join("CacheStorage");
+        try_add_browser_cache_dir(
+            seen_paths,
+            local_seen,
+            candidates,
+            format!(
+                "{} ({}) Service Worker CacheStorage",
+                app_name,
+                sanitize_basename(&profile_dir)
+            ),
+            sw_cache,
+        );
+        if profile_name == "Default" || profile_name.starts_with("Profile ") {
+            let code_cache = profile_dir.join("Code Cache");
+            try_add_browser_cache_dir(
+                seen_paths,
+                local_seen,
+                candidates,
+                format!(
+                    "{} ({}) Code Cache",
+                    app_name,
+                    sanitize_basename(&profile_dir)
+                ),
+                code_cache,
+            );
+        }
+    }
+}
+
+/// Scan Electron single-profile app dirs (`Service Worker/CacheStorage`,
+/// `Code Cache`, `Cache`, plus any profile-nested `*/Service Worker/CacheStorage`).
+fn collect_electron_app_cache_dirs(
+    app_name: &str,
+    base_raw: &str,
+    home_override: Option<&Path>,
+    seen_paths: &HashSet<PathBuf>,
+    local_seen: &mut HashSet<PathBuf>,
+    candidates: &mut Vec<(String, PathBuf, u64)>,
+) {
+    let Some(base) = resolve_cache_path(base_raw, home_override) else {
+        return;
+    };
+    for (rel, subtype) in [
+        ("Service Worker/CacheStorage", "Service Worker CacheStorage"),
+        ("Code Cache", "Code Cache"),
+        ("Cache", "HTTP cache"),
+    ] {
+        try_add_browser_cache_dir(
+            seen_paths,
+            local_seen,
+            candidates,
+            format!("{} {}", app_name, subtype),
+            base.join(rel),
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                let p = e.path();
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let sw = sub.join("Service Worker").join("CacheStorage");
+            try_add_browser_cache_dir(
+                seen_paths,
+                local_seen,
+                candidates,
+                format!(
+                    "{} ({}) Service Worker CacheStorage",
+                    app_name,
+                    sanitize_basename(&sub)
+                ),
+                sw,
+            );
+            let sub_name = sub
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if sub_name == "Default" || sub_name.starts_with("Profile ") {
+                try_add_browser_cache_dir(
+                    seen_paths,
+                    local_seen,
+                    candidates,
+                    format!("{} ({}) Code Cache", app_name, sanitize_basename(&sub)),
+                    sub.join("Code Cache"),
+                );
+            }
+        }
+    }
+}
+
+/// Cross-platform browser & Electron disposable cache scanner (strictly report-only).
+///
+/// SECURITY INVARIANT: ONLY inspects disposable cache subdirectories (`~/Library/Caches/*`,
+/// `~/.cache/*`, `Service Worker/CacheStorage`, `Code Cache`, Electron `Cache`) — NEVER
+/// cookies, history, logins, bookmarks, local storage, or extensions!
+fn inspect_browser_profile_caches(
+    home_override: Option<&Path>,
+    seen_paths: &mut HashSet<PathBuf>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut local_seen: HashSet<PathBuf> = HashSet::new();
+
+    if cfg!(target_os = "macos") || home_override.is_some() {
+        for (raw, label) in [
+            ("~/Library/Caches/Google/Chrome", "Google Chrome cache"),
+            ("~/Library/Caches/BraveSoftware", "Brave browser cache"),
+            ("~/Library/Caches/Firefox", "Firefox cache"),
+            (
+                "~/Library/Caches/com.microsoft.edgemac",
+                "Microsoft Edge cache",
+            ),
+            (
+                "~/Library/Caches/company.thebrowser.Browser",
+                "Arc browser cache",
+            ),
+        ] {
+            if let Some(p) = resolve_cache_path(raw, home_override) {
+                try_add_browser_cache_dir(
+                    seen_paths,
+                    &mut local_seen,
+                    &mut candidates,
+                    label.to_string(),
+                    p,
+                );
+            }
+        }
+
+        for (app, base) in [
+            ("Google Chrome", "~/Library/Application Support/Google/Chrome"),
+            (
+                "Brave",
+                "~/Library/Application Support/BraveSoftware/Brave-Browser",
+            ),
+            ("Arc", "~/Library/Application Support/Arc/User Data"),
+            (
+                "Microsoft Edge",
+                "~/Library/Application Support/Microsoft Edge",
+            ),
+        ] {
+            collect_chromium_profile_cache_dirs(
+                app,
+                base,
+                home_override,
+                seen_paths,
+                &mut local_seen,
+                &mut candidates,
+            );
+        }
+
+        for (app, base) in [
+            ("Slack", "~/Library/Application Support/Slack"),
+            ("Discord", "~/Library/Application Support/Discord"),
+        ] {
+            collect_electron_app_cache_dirs(
+                app,
+                base,
+                home_override,
+                seen_paths,
+                &mut local_seen,
+                &mut candidates,
+            );
+        }
+    }
+
+    if cfg!(target_os = "linux") || home_override.is_some() {
+        for (raw, label) in [
+            ("~/.cache/google-chrome", "Google Chrome cache"),
+            ("~/.cache/chromium", "Chromium cache"),
+            ("~/.cache/BraveSoftware", "Brave browser cache"),
+            ("~/.cache/mozilla/firefox", "Firefox cache"),
+        ] {
+            if let Some(p) = resolve_cache_path(raw, home_override) {
+                try_add_browser_cache_dir(
+                    seen_paths,
+                    &mut local_seen,
+                    &mut candidates,
+                    label.to_string(),
+                    p,
+                );
+            }
+        }
+
+        for (app, base) in [
+            ("Google Chrome", "~/.config/google-chrome"),
+            ("Chromium", "~/.config/chromium"),
+            ("Brave", "~/.config/BraveSoftware/Brave-Browser"),
+        ] {
+            collect_chromium_profile_cache_dirs(
+                app,
+                base,
+                home_override,
+                seen_paths,
+                &mut local_seen,
+                &mut candidates,
+            );
+        }
+
+        for (app, base) in [
+            ("Slack", "~/.config/Slack"),
+            ("Discord", "~/.config/discord"),
+        ] {
+            collect_electron_app_cache_dirs(
+                app,
+                base,
+                home_override,
+                seen_paths,
+                &mut local_seen,
+                &mut candidates,
+            );
+        }
+    }
+
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let eval_one = |(label, p, dev): &(String, PathBuf, u64)| -> Option<CollectorItem> {
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            p,
+            *dev,
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        if stats.total_bytes < min_bytes {
+            return None;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        Some(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "browser_profile_cache".into(),
+            label: format!("{} (report-only)", label),
+            path: Some(p.clone()),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: disposable browser/Electron cache subdir; clear via app settings or when app is closed"
+                    .into(),
+            ],
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+
+    for item in &found {
+        if let Some(ref p) = item.path {
+            insert_seen_path(seen_paths, p);
+        }
+    }
+    let count = found.len();
+    out.extend(found);
+    count
+}
+
 /// Generic catch-all scanner for immediate subdirectories of `~/.cache/` and (on macOS)
 /// `~/Library/Caches/` not already visited by explicit `cfg.targets`.
 ///
@@ -1946,7 +2540,7 @@ fn inspect_abandoned_docker_installer(
 #[allow(clippy::too_many_arguments)]
 fn inspect_unlisted_caches(
     home_override: Option<&Path>,
-    visited_paths: &HashSet<PathBuf>,
+    seen_paths: &mut HashSet<PathBuf>,
     cfg: &PackageCachesCollectorConfig,
     min_bytes: u64,
     now: DateTime<Utc>,
@@ -1990,7 +2584,7 @@ fn inspect_unlisted_caches(
                 continue;
             }
             let p = entry.path();
-            if is_hard_denied_path(&p) || visited_paths.contains(&p) {
+            if is_hard_denied_path(&p) || is_path_seen_or_overlapping(seen_paths, &p) {
                 continue;
             }
             if let Ok(meta) = std::fs::symlink_metadata(&p)
@@ -2085,6 +2679,11 @@ fn inspect_unlisted_caches(
     } else {
         candidates.iter().filter_map(eval_one).collect()
     };
+    for item in &found {
+        if let Some(ref p) = item.path {
+            insert_seen_path(seen_paths, p);
+        }
+    }
     let count = found.len();
     out.extend(found);
     count
@@ -2596,6 +3195,1028 @@ fn inspect_homebrew_old_versions(
         block_reasons: blocks,
     });
     1
+}
+
+/// Immediate non-hidden, non-symlink version subdirectories `(name, path, mtime_secs, dev)`.
+fn list_non_symlink_version_dirs(base: &Path) -> Vec<(String, PathBuf, i64, u64)> {
+    let Ok(base_meta) = std::fs::symlink_metadata(base) else {
+        return Vec::new();
+    };
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = entry.path();
+        if is_hard_denied_path(&p) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            dirs.push((name, p, meta.mtime(), meta.dev()));
+        }
+    }
+    dirs
+}
+
+fn strip_leading_v(s: &str) -> &str {
+    s.strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(s)
+}
+
+/// Natural numeric-aware version comparison (e.g. `v20.10.0 > v20.2.0`, `3.12.10 > 3.12.2`).
+fn compare_version_names(a: &str, b: &str) -> Ordering {
+    let segs_a: Vec<&str> = strip_leading_v(a).split(['.', '-', '_']).collect();
+    let segs_b: Vec<&str> = strip_leading_v(b).split(['.', '-', '_']).collect();
+    for (sa, sb) in segs_a.iter().zip(segs_b.iter()) {
+        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => sa.cmp(sb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    segs_a.len().cmp(&segs_b.len()).then_with(|| a.cmp(b))
+}
+
+fn format_version_list(names: &[String], max_shown: usize) -> String {
+    if names.len() <= max_shown {
+        names.join(", ")
+    } else {
+        let head = names[..max_shown].join(", ");
+        format!("{}, +{} more", head, names.len() - max_shown)
+    }
+}
+
+fn measure_superseded_dirs(
+    dirs: &[(String, PathBuf, u64)],
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+) -> (u64, f64, Vec<String>) {
+    let measure_one = |(name, path, dev): &(String, PathBuf, u64)| -> Option<(String, u64, i64)> {
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            path,
+            *dev,
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        Some((name.clone(), stats.total_bytes, stats.newest_mtime_secs))
+    };
+
+    let measured: Vec<(String, u64, i64)> = if dirs.len() > 1 {
+        dirs.par_iter().filter_map(measure_one).collect()
+    } else {
+        dirs.iter().filter_map(measure_one).collect()
+    };
+
+    let total_bytes: u64 = measured.iter().map(|(_, b, _)| *b).sum();
+    let newest_mtime = measured
+        .iter()
+        .map(|(_, _, m)| *m)
+        .max()
+        .unwrap_or_else(|| now.timestamp());
+    let idle_hours = ((now.timestamp() - newest_mtime).max(0) as f64) / 3600.0;
+    let names = measured.into_iter().map(|(n, _, _)| n).collect();
+    (total_bytes, idle_hours, names)
+}
+
+/// Resolve an nvm alias chain (starting at `~/.nvm/alias/default`) to a version token.
+fn resolve_nvm_default_alias(home_override: Option<&Path>) -> Option<String> {
+    let alias_root = resolve_cache_path("~/.nvm/alias", home_override)?;
+    let mut current = std::fs::read_to_string(alias_root.join("default"))
+        .ok()?
+        .trim()
+        .to_string();
+    if current.is_empty() {
+        return None;
+    }
+
+    for _ in 0..4 {
+        // Only follow safe relative alias filenames (no `..` or absolute paths).
+        let rel = Path::new(&current);
+        let safe_rel = !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe_rel {
+            break;
+        }
+        let next_path = alias_root.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&next_path) else {
+            break;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4096 {
+            break;
+        }
+        let Ok(next_raw) = std::fs::read_to_string(&next_path) else {
+            break;
+        };
+        let next = next_raw.trim().to_string();
+        if next.is_empty() || next == current {
+            break;
+        }
+        current = next;
+    }
+
+    Some(current)
+}
+
+fn match_version_alias<'a>(alias: &str, versions: &'a [(String, PathBuf, i64, u64)]) -> Option<&'a str> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "node" {
+        return versions
+            .iter()
+            .max_by(|a, b| compare_version_names(&a.0, &b.0).then_with(|| a.2.cmp(&b.2)))
+            .map(|(name, _, _, _)| name.as_str());
+    }
+    let no_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let with_v = format!("v{}", no_v);
+
+    // 1. Exact match (with or without leading `v`).
+    if let Some(exact) = versions
+        .iter()
+        .find(|(name, _, _, _)| name == trimmed || name == no_v || name == &with_v)
+    {
+        return Some(exact.0.as_str());
+    }
+
+    // 2. Prefix match (e.g. `20` or `v20` or `20.11` -> newest matching `v20.11.*`).
+    let prefix_with_v = format!("{}.", with_v);
+    let prefix_no_v = format!("{}.", no_v);
+    versions
+        .iter()
+        .filter(|(name, _, _, _)| {
+            name.starts_with(&prefix_with_v) || name.starts_with(&prefix_no_v)
+        })
+        .max_by(|a, b| compare_version_names(&a.0, &b.0).then_with(|| a.2.cmp(&b.2)))
+        .map(|(name, _, _, _)| name.as_str())
+}
+
+/// Detector #8a: `nvm` (`~/.nvm/versions/node/*`), preserving `~/.nvm/alias/default` AND newest mtime.
+fn inspect_old_nvm_versions(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(base) = resolve_cache_path("~/.nvm/versions/node", home_override) else {
+        return 0;
+    };
+    let versions = list_non_symlink_version_dirs(&base);
+    if versions.len() < 2 {
+        return 0;
+    }
+
+    let mut preserve: HashSet<String> = HashSet::new();
+    if let Some(newest) = versions
+        .iter()
+        .max_by(|a, b| a.2.cmp(&b.2).then_with(|| compare_version_names(&a.0, &b.0)))
+    {
+        preserve.insert(newest.0.clone());
+    }
+    if let Some(default_alias) = resolve_nvm_default_alias(home_override)
+        && let Some(matched) = match_version_alias(&default_alias, &versions)
+    {
+        preserve.insert(matched.to_string());
+    }
+
+    let mut superseded: Vec<(String, PathBuf, u64)> = versions
+        .into_iter()
+        .filter(|(name, _, _, _)| !preserve.contains(name))
+        .map(|(name, p, _, dev)| (name, p, dev))
+        .collect();
+    if superseded.is_empty() {
+        return 0;
+    }
+    superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+    let (total_bytes, idle_hours, old_names) = measure_superseded_dirs(&superseded, now, dir_cache);
+    if total_bytes < min_bytes || old_names.is_empty() {
+        return 0;
+    }
+
+    let mut preserved_list: Vec<String> = preserve.into_iter().collect();
+    preserved_list.sort_by(|a, b| compare_version_names(b, a));
+
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "package_caches".into(),
+        kind: "old_runtime_versions".into(),
+        label: format!(
+            "nvm superseded Node versions [{}] (preserving: {}) (report-only)",
+            format_version_list(&old_names, 5),
+            format_version_list(&preserved_list, 3),
+        ),
+        path: Some(base),
+        size_bytes: total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: superseded nvm Node versions; remove unused versions with `nvm uninstall <version>`"
+                .into(),
+        ],
+    });
+    1
+}
+
+/// Resolve fnm's `<fnm_root>/aliases/default` symlink or file to an installed version dir name.
+fn resolve_fnm_default_version(
+    fnm_root: &Path,
+    versions_dir: &Path,
+    versions: &[(String, PathBuf, i64, u64)],
+) -> Option<String> {
+    let default_alias = fnm_root.join("aliases").join("default");
+    let meta = std::fs::symlink_metadata(&default_alias).ok()?;
+    if meta.file_type().is_symlink() {
+        let raw_target = std::fs::read_link(&default_alias).ok()?;
+        let resolved = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            default_alias
+                .parent()
+                .map(|p| p.join(&raw_target))
+                .unwrap_or(raw_target)
+        };
+        let canon_target = canonical_or_raw(&resolved);
+        let canon_versions = canonical_or_raw(versions_dir);
+        if let Ok(rel) = canon_target.strip_prefix(&canon_versions)
+            && let Some(std::path::Component::Normal(ver)) = rel.components().next()
+        {
+            let name = ver.to_string_lossy().into_owned();
+            if versions.iter().any(|(v, _, _, _)| v == &name) {
+                return Some(name);
+            }
+        }
+        // Fallback: match against raw path suffix after `node-versions/`.
+        let lossy = resolved.to_string_lossy();
+        if let Some(after) = lossy.split("node-versions/").nth(1)
+            && let Some(ver) = after.split('/').next()
+            && versions.iter().any(|(v, _, _, _)| v == ver)
+        {
+            return Some(ver.to_string());
+        }
+        None
+    } else if meta.is_file() && meta.len() <= 4096 {
+        let raw = std::fs::read_to_string(&default_alias).ok()?;
+        match_version_alias(raw.trim(), versions).map(ToString::to_string)
+    } else {
+        None
+    }
+}
+
+/// Detector #8a: `fnm` (`~/.local/share/fnm/node-versions/*` & `~/Library/Application Support/fnm/node-versions/*`).
+fn inspect_old_fnm_versions(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let mut emitted = 0usize;
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+
+    let fnm_roots: &[&str] = if cfg!(target_os = "macos") || home_override.is_some() {
+        &["~/.local/share/fnm", "~/Library/Application Support/fnm"]
+    } else {
+        &["~/.local/share/fnm"]
+    };
+
+    for root_raw in fnm_roots {
+        let Some(fnm_root) = resolve_cache_path(root_raw, home_override) else {
+            continue;
+        };
+        let versions_dir = fnm_root.join("node-versions");
+        let canon = canonical_or_raw(&versions_dir);
+        if !seen_roots.insert(canon) {
+            continue;
+        }
+        let versions = list_non_symlink_version_dirs(&versions_dir);
+        if versions.len() < 2 {
+            continue;
+        }
+
+        let mut preserve: HashSet<String> = HashSet::new();
+        if let Some(newest) = versions
+            .iter()
+            .max_by(|a, b| a.2.cmp(&b.2).then_with(|| compare_version_names(&a.0, &b.0)))
+        {
+            preserve.insert(newest.0.clone());
+        }
+        if let Some(def) = resolve_fnm_default_version(&fnm_root, &versions_dir, &versions) {
+            preserve.insert(def);
+        }
+
+        let mut superseded: Vec<(String, PathBuf, u64)> = versions
+            .into_iter()
+            .filter(|(name, _, _, _)| !preserve.contains(name))
+            .map(|(name, p, _, dev)| (name, p, dev))
+            .collect();
+        if superseded.is_empty() {
+            continue;
+        }
+        superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+        let (total_bytes, idle_hours, old_names) =
+            measure_superseded_dirs(&superseded, now, dir_cache);
+        if total_bytes < min_bytes || old_names.is_empty() {
+            continue;
+        }
+
+        let mut preserved_list: Vec<String> = preserve.into_iter().collect();
+        preserved_list.sort_by(|a, b| compare_version_names(b, a));
+
+        out.push(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "old_runtime_versions".into(),
+            label: format!(
+                "fnm superseded Node versions [{}] (preserving: {}) (report-only)",
+                format_version_list(&old_names, 5),
+                format_version_list(&preserved_list, 3),
+            ),
+            path: Some(versions_dir),
+            size_bytes: total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: superseded fnm Node versions; remove unused versions with `fnm uninstall <version>`"
+                    .into(),
+            ],
+        });
+        emitted += 1;
+    }
+
+    emitted
+}
+
+/// Detector #8a: `mise` (`~/.local/share/mise/installs/<tool>/*`) & `asdf` (`~/.asdf/installs/<tool>/*`).
+#[allow(clippy::too_many_arguments)]
+fn inspect_old_mise_or_asdf_versions(
+    manager: &str,
+    installs_raw: &str,
+    uninstall_hint: &str,
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(installs_dir) = resolve_cache_path(installs_raw, home_override) else {
+        return 0;
+    };
+    let mut tools = list_non_symlink_version_dirs(&installs_dir);
+    if tools.is_empty() {
+        return 0;
+    }
+    tools.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut emitted = 0usize;
+    let mut small_tools_bytes = 0u64;
+    let mut small_tools_newest_mtime = 0i64;
+    let mut small_tools_desc: Vec<String> = Vec::new();
+
+    for (tool_name, tool_dir, _, _) in tools {
+        let versions = list_non_symlink_version_dirs(&tool_dir);
+        if versions.len() < 2 {
+            continue;
+        }
+        let Some(newest) = versions
+            .iter()
+            .max_by(|a, b| a.2.cmp(&b.2).then_with(|| compare_version_names(&a.0, &b.0)))
+            .map(|(n, _, _, _)| n.clone())
+        else {
+            continue;
+        };
+
+        let mut superseded: Vec<(String, PathBuf, u64)> = versions
+            .into_iter()
+            .filter(|(name, _, _, _)| name != &newest)
+            .map(|(name, p, _, dev)| (name, p, dev))
+            .collect();
+        if superseded.is_empty() {
+            continue;
+        }
+        superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+        let (tool_bytes, idle_hours, old_names) =
+            measure_superseded_dirs(&superseded, now, dir_cache);
+        if old_names.is_empty() || tool_bytes == 0 {
+            continue;
+        }
+
+        if tool_bytes >= min_bytes {
+            out.push(CollectorItem {
+                id: String::new(),
+                collector: "package_caches".into(),
+                kind: "old_runtime_versions".into(),
+                label: format!(
+                    "{} superseded {} versions [{}] (preserving: {}) (report-only)",
+                    manager,
+                    tool_name,
+                    format_version_list(&old_names, 5),
+                    newest,
+                ),
+                path: Some(tool_dir),
+                size_bytes: tool_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![format!(
+                    "report-only: superseded {} runtime versions; prune explicitly with `{}`",
+                    manager, uninstall_hint
+                )],
+            });
+            emitted += 1;
+        } else {
+            small_tools_bytes = small_tools_bytes.saturating_add(tool_bytes);
+            let approx_mtime = now.timestamp() - (idle_hours * 3600.0) as i64;
+            small_tools_newest_mtime = small_tools_newest_mtime.max(approx_mtime);
+            small_tools_desc.push(format!(
+                "{}: [{}]",
+                tool_name,
+                format_version_list(&old_names, 3)
+            ));
+        }
+    }
+
+    if small_tools_bytes >= min_bytes && !small_tools_desc.is_empty() {
+        let idle_hours = ((now.timestamp() - small_tools_newest_mtime).max(0) as f64) / 3600.0;
+        out.push(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "old_runtime_versions".into(),
+            label: format!(
+                "{} superseded tool versions ({}) (preserving newest per tool) (report-only)",
+                manager,
+                format_version_list(&small_tools_desc, 5),
+            ),
+            path: Some(installs_dir),
+            size_bytes: small_tools_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: superseded {} runtime versions; prune explicitly with `{}`",
+                manager, uninstall_hint
+            )],
+        });
+        emitted += 1;
+    }
+
+    emitted
+}
+
+/// Detector #8a: `pyenv` (`~/.pyenv/versions/*`), preserving `~/.pyenv/version` + newest mtime (skipping symlinks).
+fn inspect_old_pyenv_versions(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(versions_dir) = resolve_cache_path("~/.pyenv/versions", home_override) else {
+        return 0;
+    };
+    let versions = list_non_symlink_version_dirs(&versions_dir);
+    if versions.len() < 2 {
+        return 0;
+    }
+
+    let mut preserve: HashSet<String> = HashSet::new();
+    if let Some(newest) = versions
+        .iter()
+        .max_by(|a, b| a.2.cmp(&b.2).then_with(|| compare_version_names(&a.0, &b.0)))
+    {
+        preserve.insert(newest.0.clone());
+    }
+
+    if let Some(ver_file) = resolve_cache_path("~/.pyenv/version", home_override)
+        && let Ok(raw) = std::fs::read_to_string(ver_file)
+    {
+        let canon_versions = canonical_or_raw(&versions_dir);
+        for tok in raw.split_whitespace() {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() || trimmed == "system" {
+                continue;
+            }
+            if versions.iter().any(|(v, _, _, _)| v == trimmed) {
+                preserve.insert(trimmed.to_string());
+            } else {
+                // If `~/.pyenv/version` references a pyenv-virtualenv symlink (`~/.pyenv/versions/<venv>`
+                // -> `~/.pyenv/versions/<ver>/envs/<venv>`), preserve the backing `<ver>` directory!
+                let candidate = versions_dir.join(trimmed);
+                if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                    && meta.file_type().is_symlink()
+                {
+                    let canon = canonical_or_raw(&candidate);
+                    if let Ok(rel) = canon.strip_prefix(&canon_versions)
+                        && let Some(std::path::Component::Normal(parent_ver)) =
+                            rel.components().next()
+                    {
+                        let parent_name = parent_ver.to_string_lossy().into_owned();
+                        if versions.iter().any(|(v, _, _, _)| v == &parent_name) {
+                            preserve.insert(parent_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut superseded: Vec<(String, PathBuf, u64)> = versions
+        .into_iter()
+        .filter(|(name, _, _, _)| !preserve.contains(name))
+        .map(|(name, p, _, dev)| (name, p, dev))
+        .collect();
+    if superseded.is_empty() {
+        return 0;
+    }
+    superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+    let (total_bytes, idle_hours, old_names) = measure_superseded_dirs(&superseded, now, dir_cache);
+    if total_bytes < min_bytes || old_names.is_empty() {
+        return 0;
+    }
+
+    let mut preserved_list: Vec<String> = preserve.into_iter().collect();
+    preserved_list.sort_by(|a, b| compare_version_names(b, a));
+
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "package_caches".into(),
+        kind: "old_runtime_versions".into(),
+        label: format!(
+            "pyenv superseded Python versions [{}] (preserving: {}) (report-only)",
+            format_version_list(&old_names, 5),
+            format_version_list(&preserved_list, 3),
+        ),
+        path: Some(versions_dir),
+        size_bytes: total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: superseded pyenv Python versions; remove unused versions with `pyenv uninstall <version>`"
+                .into(),
+        ],
+    });
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUvCpython {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    is_final: bool,
+    pre_suffix: String,
+    flavor: String,
+    short_version: String,
+}
+
+fn parse_uv_cpython_version(dir_name: &str) -> Option<ParsedUvCpython> {
+    let rest = dir_name.strip_prefix("cpython-")?;
+    let ver_raw = rest.split('-').next()?;
+    let (ver_core, flavor) = match ver_raw.split_once('+') {
+        Some((core, flav)) => (core, flav.to_string()),
+        None => (ver_raw, String::new()),
+    };
+    let mut parts = ver_core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let (patch, pre_suffix) = match parts.next() {
+        Some(p_str) => {
+            let digits_end = p_str
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(p_str.len());
+            if digits_end == 0 {
+                return None;
+            }
+            let patch: u64 = p_str[..digits_end].parse().ok()?;
+            (patch, p_str[digits_end..].to_string())
+        }
+        None => (0, String::new()),
+    };
+    let is_final = pre_suffix.is_empty();
+    Some(ParsedUvCpython {
+        major,
+        minor,
+        patch,
+        is_final,
+        pre_suffix,
+        flavor,
+        short_version: ver_raw.to_string(),
+    })
+}
+
+struct UvCpythonEntry {
+    parsed: ParsedUvCpython,
+    name: String,
+    path: PathBuf,
+    mtime: i64,
+    dev: u64,
+}
+
+/// Detector #8a: `uv` managed Pythons (`~/.local/share/uv/python/*`).
+/// Preserves the newest patch release per `(major, minor, flavor)` and reports superseded patches.
+fn inspect_old_uv_pythons(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(base) = resolve_cache_path("~/.local/share/uv/python", home_override) else {
+        return 0;
+    };
+    let dirs = list_non_symlink_version_dirs(&base);
+    let mut groups: BTreeMap<(u64, u64, String), Vec<UvCpythonEntry>> = BTreeMap::new();
+    let mut cpython_total = 0usize;
+
+    for (name, path, mtime, dev) in dirs {
+        if let Some(parsed) = parse_uv_cpython_version(&name) {
+            cpython_total += 1;
+            let key = (parsed.major, parsed.minor, parsed.flavor.clone());
+            groups.entry(key).or_default().push(UvCpythonEntry {
+                parsed,
+                name,
+                path,
+                mtime,
+                dev,
+            });
+        }
+    }
+
+    if cpython_total < 2 {
+        return 0;
+    }
+
+    let mut superseded: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut preserved: Vec<String> = Vec::new();
+
+    for (_key, mut entries) in groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        entries.sort_by(|a, b| {
+            b.parsed
+                .patch
+                .cmp(&a.parsed.patch)
+                .then_with(|| b.parsed.is_final.cmp(&a.parsed.is_final))
+                .then_with(|| b.parsed.pre_suffix.cmp(&a.parsed.pre_suffix))
+                .then_with(|| b.mtime.cmp(&a.mtime))
+                .then_with(|| b.name.cmp(&a.name))
+        });
+        preserved.push(entries[0].parsed.short_version.clone());
+        for entry in entries.into_iter().skip(1) {
+            superseded.push((entry.parsed.short_version, entry.path, entry.dev));
+        }
+    }
+
+    if superseded.is_empty() {
+        return 0;
+    }
+    superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+    let (total_bytes, idle_hours, old_names) = measure_superseded_dirs(&superseded, now, dir_cache);
+    if total_bytes < min_bytes || old_names.is_empty() {
+        return 0;
+    }
+
+    preserved.sort_by(|a, b| compare_version_names(b, a));
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "package_caches".into(),
+        kind: "old_runtime_versions".into(),
+        label: format!(
+            "uv superseded Python versions [{}] (preserving: {}) (report-only)",
+            format_version_list(&old_names, 5),
+            format_version_list(&preserved, 4),
+        ),
+        path: Some(base),
+        size_bytes: total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: superseded uv-managed Python patch versions; remove unused versions with `uv python uninstall <version>`"
+                .into(),
+        ],
+    });
+    1
+}
+
+/// Detector #8a: `conda` / `mamba` idle environments (`>= 30d`, `>= min_bytes`), strictly report-only.
+fn inspect_idle_conda_mamba_envs(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    const CONDA_ENV_IDLE_HOURS: f64 = 30.0 * 24.0;
+
+    let env_roots: [(&str, &str); 4] = [
+        ("miniconda3", "~/miniconda3/envs"),
+        ("miniforge3", "~/miniforge3/envs"),
+        ("conda", "~/.conda/envs"),
+        ("mamba", "~/.local/share/mamba/envs"),
+    ];
+
+    let mut candidates: Vec<(&str, String, PathBuf, u64)> = Vec::new();
+    let mut local_seen: HashSet<PathBuf> = HashSet::new();
+
+    for (manager, raw_root) in env_roots {
+        let Some(root) = resolve_cache_path(raw_root, home_override) else {
+            continue;
+        };
+        for (env_name, env_dir, _, dev) in list_non_symlink_version_dirs(&root) {
+            let canon = canonical_or_raw(&env_dir);
+            if !local_seen.insert(canon) {
+                continue;
+            }
+            candidates.push((manager, env_name, env_dir, dev));
+        }
+    }
+    candidates.sort_by(|a, b| a.2.cmp(&b.2));
+
+    let eval_one = |(manager, env_name, env_dir, dev): &(&str, String, PathBuf, u64)| -> Option<CollectorItem> {
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            env_dir,
+            *dev,
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        if stats.total_bytes < min_bytes {
+            return None;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        if idle_hours < CONDA_ENV_IDLE_HOURS {
+            return None;
+        }
+        let idle_days = (idle_hours / 24.0).floor() as u64;
+        Some(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "old_runtime_versions".into(),
+            label: format!(
+                "Idle {} environment '{}' (idle {}d) (report-only)",
+                manager, env_name, idle_days
+            ),
+            path: Some(env_dir.clone()),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: conda/mamba environment idle >= 30d; review and remove explicitly with `conda env remove -n {}`",
+                env_name
+            )],
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+    let count = found.len();
+    out.extend(found);
+    count
+}
+
+/// Detector #8a: `sdkman` (`~/.sdkman/candidates/<tool>/*`), preserving `current` symlink target + newest mtime.
+fn inspect_old_sdkman_candidates(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(candidates_dir) = resolve_cache_path("~/.sdkman/candidates", home_override) else {
+        return 0;
+    };
+    let mut tools = list_non_symlink_version_dirs(&candidates_dir);
+    if tools.is_empty() {
+        return 0;
+    }
+    tools.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut emitted = 0usize;
+    let mut small_tools_bytes = 0u64;
+    let mut small_tools_newest_mtime = 0i64;
+    let mut small_tools_desc: Vec<String> = Vec::new();
+
+    for (tool_name, tool_dir, _, _) in tools {
+        let versions = list_non_symlink_version_dirs(&tool_dir);
+        if versions.len() < 2 {
+            continue;
+        }
+
+        let mut preserve: HashSet<String> = HashSet::new();
+        if let Some(newest) = versions
+            .iter()
+            .max_by(|a, b| a.2.cmp(&b.2).then_with(|| compare_version_names(&a.0, &b.0)))
+        {
+            preserve.insert(newest.0.clone());
+        }
+
+        // Preserve `current` symlink target (relative or absolute).
+        let current_link = tool_dir.join("current");
+        if let Ok(meta) = std::fs::symlink_metadata(&current_link)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(&current_link)
+        {
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                tool_dir.join(target)
+            };
+            if let Some(ver_name) = resolved.file_name().map(|s| s.to_string_lossy().into_owned())
+                && versions.iter().any(|(v, _, _, _)| v == &ver_name)
+            {
+                preserve.insert(ver_name);
+            }
+        }
+
+        let mut superseded: Vec<(String, PathBuf, u64)> = versions
+            .into_iter()
+            .filter(|(name, _, _, _)| !preserve.contains(name))
+            .map(|(name, p, _, dev)| (name, p, dev))
+            .collect();
+        if superseded.is_empty() {
+            continue;
+        }
+        superseded.sort_by(|a, b| compare_version_names(&a.0, &b.0));
+
+        let (tool_bytes, idle_hours, old_names) =
+            measure_superseded_dirs(&superseded, now, dir_cache);
+        if old_names.is_empty() || tool_bytes == 0 {
+            continue;
+        }
+
+        let mut preserved_list: Vec<String> = preserve.into_iter().collect();
+        preserved_list.sort_by(|a, b| compare_version_names(b, a));
+
+        if tool_bytes >= min_bytes {
+            out.push(CollectorItem {
+                id: String::new(),
+                collector: "package_caches".into(),
+                kind: "old_runtime_versions".into(),
+                label: format!(
+                    "sdkman superseded {} versions [{}] (preserving: {}) (report-only)",
+                    tool_name,
+                    format_version_list(&old_names, 5),
+                    format_version_list(&preserved_list, 3),
+                ),
+                path: Some(tool_dir),
+                size_bytes: tool_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![format!(
+                    "report-only: superseded sdkman {} versions; remove unused versions with `sdk uninstall {} <version>`",
+                    tool_name, tool_name
+                )],
+            });
+            emitted += 1;
+        } else {
+            small_tools_bytes = small_tools_bytes.saturating_add(tool_bytes);
+            let approx_mtime = now.timestamp() - (idle_hours * 3600.0) as i64;
+            small_tools_newest_mtime = small_tools_newest_mtime.max(approx_mtime);
+            small_tools_desc.push(format!(
+                "{}: [{}]",
+                tool_name,
+                format_version_list(&old_names, 3)
+            ));
+        }
+    }
+
+    if small_tools_bytes >= min_bytes && !small_tools_desc.is_empty() {
+        let idle_hours = ((now.timestamp() - small_tools_newest_mtime).max(0) as f64) / 3600.0;
+        out.push(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "old_runtime_versions".into(),
+            label: format!(
+                "sdkman superseded candidate versions ({}) (preserving current + newest) (report-only)",
+                format_version_list(&small_tools_desc, 5),
+            ),
+            path: Some(candidates_dir),
+            size_bytes: small_tools_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: superseded sdkman candidate versions; remove unused versions with `sdk uninstall <candidate> <version>`"
+                    .into(),
+            ],
+        });
+        emitted += 1;
+    }
+
+    emitted
+}
+
+/// Detector #8a: Go module download cache (`~/go/pkg/mod/cache/download`), strictly report-only.
+fn inspect_go_mod_download_cache(
+    home_override: Option<&Path>,
+    seen_paths: &mut HashSet<PathBuf>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> bool {
+    let Some(path) = resolve_cache_path("~/go/pkg/mod/cache/download", home_override) else {
+        return false;
+    };
+    if is_hard_denied_path(&path) || is_path_seen_or_overlapping(seen_paths, &path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(stats) = measure_directory_cached_with_delta(
+        dir_cache.cache,
+        &path,
+        meta.dev(),
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        dir_cache.delta,
+    ) else {
+        return false;
+    };
+    if stats.total_bytes < min_bytes {
+        return false;
+    }
+    insert_seen_path(seen_paths, &path);
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "package_caches".into(),
+        kind: "go_mod_download_cache".into(),
+        label: "Go module download cache (~/go/pkg/mod/cache/download) (report-only)".into(),
+        path: Some(path),
+        size_bytes: stats.total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: Go module zip download cache; prune explicitly with `go clean -modcache`"
+                .into(),
+        ],
+    });
+    true
 }
 
 #[cfg(test)]
@@ -3172,5 +4793,472 @@ mod tests {
         assert!(matches!(brew_old.prune_op, CollectorPruneOp::None));
         assert_eq!(brew_old.size_bytes, 3 * 1024 * 1024);
         assert!(brew_old.block_reasons[0].contains("brew cleanup"));
+    }
+
+    #[test]
+    fn detector_7a_discovers_macos_container_and_browser_caches_with_seen_paths_dedup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let state_dir = tmp.path().join("state");
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::hours(240)).timestamp();
+
+        let make_file = |rel: &str, size_mib: u64| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(size_mib * 1024 * 1024).unwrap();
+            set_mtime_secs(&p, old_ts);
+            set_mtime_secs(p.parent().unwrap(), old_ts);
+        };
+
+        // 1. macOS sandboxed app container + group container caches (report-only!)
+        make_file(
+            "Library/Containers/com.example.DesignApp/Data/Library/Caches/thumbs.bin",
+            4,
+        );
+        make_file(
+            "Library/Group Containers/group.com.example.Suite/Library/Caches/shared.bin",
+            3,
+        );
+        // Apple system daemon containers MUST be skipped!
+        for daemon in [
+            "com.apple.bird",
+            "com.apple.CloudKit",
+            "com.apple.cloudd",
+            "com.apple.mediaanalysisd",
+            "com.apple.photoanalysisd",
+            "com.apple.siriknowledged",
+        ] {
+            make_file(
+                &format!("Library/Containers/{}/Data/Library/Caches/sys.bin", daemon),
+                5,
+            );
+        }
+        // CoreDevice container: already covered when `"coredevice"` is in `cfg.targets` -> must NOT double-count!
+        make_file(
+            "Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/dev.bin",
+            4,
+        );
+
+        // 2. Browser & Electron disposable caches (macOS + Linux layouts)
+        make_file("Library/Caches/Google/Chrome/cache.bin", 6);
+        make_file(
+            "Library/Application Support/Google/Chrome/Default/Service Worker/CacheStorage/sw.bin",
+            5,
+        );
+        make_file(
+            "Library/Application Support/Google/Chrome/Profile 1/Code Cache/js.bin",
+            3,
+        );
+        // Cookies/History MUST NEVER be scanned or reported!
+        make_file("Library/Application Support/Google/Chrome/Default/Cookies", 20);
+        make_file(
+            "Library/Application Support/Slack/Service Worker/CacheStorage/slack.bin",
+            4,
+        );
+        make_file(".cache/google-chrome/linux_cache.bin", 7);
+        make_file(".config/discord/Cache/disc.bin", 3);
+        make_file(
+            ".config/chromium/Default/Service Worker/CacheStorage/cr.bin",
+            2,
+        );
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["coredevice".into()],
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(
+            &cfg,
+            home,
+            now,
+            &idle_proc_snap(),
+            Some(&cache),
+            &mut next_id,
+        );
+        assert!(rep.ok);
+
+        // Container caches: ONLY DesignApp + group.com.example.Suite (no Apple daemons, no double-counted CoreDevice).
+        let containers: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "macos_container_cache")
+            .collect();
+        assert_eq!(containers.len(), 2, "got containers: {:?}", containers);
+        assert!(
+            containers
+                .iter()
+                .any(|i| i.label.contains("com.example.DesignApp"))
+        );
+        assert!(
+            containers
+                .iter()
+                .any(|i| i.label.contains("group.com.example.Suite"))
+        );
+        for c in &containers {
+            assert!(!c.eligible);
+            assert_eq!(c.action, CollectorAction::Report);
+            assert!(matches!(c.prune_op, CollectorPruneOp::None));
+        }
+        assert_eq!(
+            rep.items
+                .iter()
+                .filter(|i| i.kind == "coredevice_cache")
+                .count(),
+            1
+        );
+
+        // Browser/Electron caches: all 7 disposable caches found, strictly report-only, NO Cookies!
+        let browsers: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "browser_profile_cache")
+            .collect();
+        assert_eq!(browsers.len(), 7, "got browsers: {:?}", browsers);
+        for b in &browsers {
+            assert!(!b.eligible);
+            assert_eq!(b.action, CollectorAction::Report);
+            assert!(matches!(b.prune_op, CollectorPruneOp::None));
+            assert!(!b.label.contains("Cookies"));
+        }
+
+        // Deduplication check: neither `~/Library/Caches/Google` nor `~/.cache/google-chrome`
+        // should be double-counted as `unlisted_cache`!
+        assert!(
+            !rep.items.iter().any(|i| i.kind == "unlisted_cache"
+                && (i.label.contains("Google") || i.label.contains("google-chrome"))),
+            "browser cache was double-counted as unlisted_cache: {:?}",
+            rep.items
+        );
+
+        // Also test reverse dedup: when `xdg_cache_untracked` / `macos_library_caches_untracked`
+        // ALREADY measured a >= 512 MiB `~/Library/Caches/Google` or `~/.cache/google-chrome`,
+        // `browser_profile_cache` MUST NOT double-count them!
+        make_file("Library/Caches/Google/Chrome/huge.bin", 550);
+        make_file(".cache/google-chrome/huge.bin", 550);
+        let cfg_untracked = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec![
+                "coredevice".into(),
+                "macos_library_caches_untracked".into(),
+                "xdg_cache_untracked".into(),
+            ],
+        };
+        let mut next_id = 1;
+        let rep_dedup = collect_with_cache_in_home(
+            &cfg_untracked,
+            home,
+            now,
+            &idle_proc_snap(),
+            None,
+            &mut next_id,
+        );
+        let chrome_cache_hits = rep_dedup
+            .items
+            .iter()
+            .filter(|i| {
+                i.path.as_ref().is_some_and(|p| {
+                    p.ends_with("Library/Caches/Google")
+                        || p.ends_with("Library/Caches/Google/Chrome")
+                })
+            })
+            .count();
+        assert_eq!(
+            chrome_cache_hits, 1,
+            "Library/Caches/Google(/Chrome) must appear once, got: {:?}",
+            rep_dedup.items
+        );
+        let linux_chrome_hits = rep_dedup
+            .items
+            .iter()
+            .filter(|i| {
+                i.path
+                    .as_ref()
+                    .is_some_and(|p| p.ends_with(".cache/google-chrome"))
+            })
+            .count();
+        assert_eq!(
+            linux_chrome_hits, 1,
+            ".cache/google-chrome must appear once, got: {:?}",
+            rep_dedup.items
+        );
+
+        // Opt-out flags `!container_caches` and `!browser_caches` MUST suppress both passes.
+        let cfg_optout = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec![
+                "!container_caches".into(),
+                "!browser_caches".into(),
+                "!unlisted_caches".into(),
+            ],
+        };
+        let mut next_id = 1;
+        let rep_optout = collect_with_cache_in_home(
+            &cfg_optout,
+            home,
+            now,
+            &idle_proc_snap(),
+            None,
+            &mut next_id,
+        );
+        assert!(
+            !rep_optout
+                .items
+                .iter()
+                .any(|i| i.kind == "macos_container_cache" || i.kind == "browser_profile_cache")
+        );
+    }
+
+    #[test]
+    fn detector_8a_discovers_superseded_runtime_managers_and_go_mod_cache_preserving_active() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let state_dir = tmp.path().join("state");
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).timestamp();
+        let mid_ts = (now - chrono::Duration::days(15)).timestamp();
+        let new_ts = (now - chrono::Duration::hours(2)).timestamp();
+
+        let make_dir_file = |dir_rel: &str, file: &str, size_mib: u64, mtime: i64| {
+            let dir = home.join(dir_rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(file);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(size_mib * 1024 * 1024).unwrap();
+            set_mtime_secs(&p, mtime);
+            set_mtime_secs(&dir, mtime);
+        };
+
+        // 1. nvm: v18.19.0 (old, 2 MiB), v20.11.1 (default alias, mid, 3 MiB), v22.1.0 (newest, 4 MiB)
+        //    -> MUST preserve v20.11.1 (default) AND v22.1.0 (newest), counting ONLY v18.19.0 (2 MiB)!
+        make_dir_file(".nvm/versions/node/v18.19.0", "node", 2, old_ts);
+        make_dir_file(".nvm/versions/node/v20.11.1", "node", 3, mid_ts);
+        make_dir_file(".nvm/versions/node/v22.1.0", "node", 4, new_ts);
+        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "20\n").unwrap();
+
+        // 2. fnm: v16.20.0 (old, 3 MiB), v20.10.0 (default symlink, mid, 4 MiB), v22.0.0 (newest, 5 MiB)
+        //    -> MUST count ONLY v16.20.0 (3 MiB)!
+        make_dir_file(".local/share/fnm/node-versions/v16.20.0", "bin", 3, old_ts);
+        make_dir_file(".local/share/fnm/node-versions/v20.10.0", "bin", 4, mid_ts);
+        make_dir_file(".local/share/fnm/node-versions/v22.0.0", "bin", 5, new_ts);
+        std::fs::create_dir_all(home.join(".local/share/fnm/aliases")).unwrap();
+        symlink(
+            home.join(".local/share/fnm/node-versions/v20.10.0/installation"),
+            home.join(".local/share/fnm/aliases/default"),
+        )
+        .unwrap();
+
+        // 3. mise: node has 18.0.0 (old, 3 MiB) + 20.0.0 (new, 5 MiB) + symlink `latest` (skipped!)
+        //    Single-version tool `zig/0.13.0` MUST NOT be reported!
+        make_dir_file(".local/share/mise/installs/node/18.0.0", "node", 3, old_ts);
+        make_dir_file(".local/share/mise/installs/node/20.0.0", "node", 5, new_ts);
+        symlink(
+            "20.0.0",
+            home.join(".local/share/mise/installs/node/latest"),
+        )
+        .unwrap();
+        make_dir_file(".local/share/mise/installs/zig/0.13.0", "zig", 10, old_ts);
+
+        // 4. pyenv: 3.10.12 (old, 4 MiB), 3.11.9 (in ~/.pyenv/version, mid, 5 MiB), 3.12.5 (newest, 6 MiB)
+        //    plus virtualenv symlink `myenv` MUST be skipped!
+        make_dir_file(".pyenv/versions/3.10.12", "python", 4, old_ts);
+        make_dir_file(".pyenv/versions/3.11.9", "python", 5, mid_ts);
+        make_dir_file(".pyenv/versions/3.12.5", "python", 6, new_ts);
+        symlink(
+            home.join(".pyenv/versions/3.11.9"),
+            home.join(".pyenv/versions/myenv"),
+        )
+        .unwrap();
+        std::fs::write(home.join(".pyenv/version"), "3.11.9\n").unwrap();
+
+        // 5. uv managed Pythons:
+        //    - cpython-3.11.10 (only 3.11 -> preserved!)
+        //    - cpython-3.12.4 (superseded patch, 3 MiB) + cpython-3.12.9 (newest 3.12 -> preserved!)
+        make_dir_file(
+            ".local/share/uv/python/cpython-3.11.10-macos-aarch64-none",
+            "python3",
+            5,
+            old_ts,
+        );
+        make_dir_file(
+            ".local/share/uv/python/cpython-3.12.4-macos-aarch64-none",
+            "python3",
+            3,
+            old_ts,
+        );
+        make_dir_file(
+            ".local/share/uv/python/cpython-3.12.9-macos-aarch64-none",
+            "python3",
+            6,
+            new_ts,
+        );
+
+        // 6. conda/mamba idle envs: `legacy_ml` (45d idle, 4 MiB -> reported!) vs `active_ml` (15d idle -> NOT reported!)
+        make_dir_file("miniforge3/envs/legacy_ml", "lib.so", 4, old_ts);
+        make_dir_file("miniforge3/envs/active_ml", "lib.so", 4, mid_ts);
+
+        // 7. sdkman: java has 11.0.22-tem (old, 5 MiB), 17.0.9-tem (`current` symlink, mid, 6 MiB), 21.0.2-tem (newest, 7 MiB)
+        make_dir_file(".sdkman/candidates/java/11.0.22-tem", "java", 5, old_ts);
+        make_dir_file(".sdkman/candidates/java/17.0.9-tem", "java", 6, mid_ts);
+        make_dir_file(".sdkman/candidates/java/21.0.2-tem", "java", 7, new_ts);
+        symlink("17.0.9-tem", home.join(".sdkman/candidates/java/current")).unwrap();
+
+        // 8. Go module download cache (`~/go/pkg/mod/cache/download`, 6 MiB) -> `go_mod_download_cache`!
+        make_dir_file("go/pkg/mod/cache/download", "mod.zip", 6, old_ts);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec![],
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(
+            &cfg,
+            home,
+            now,
+            &idle_proc_snap(),
+            Some(&cache),
+            &mut next_id,
+        );
+        assert!(rep.ok);
+
+        let find_runtime = |needle: &str| -> &CollectorItem {
+            rep.items
+                .iter()
+                .find(|i| i.kind == "old_runtime_versions" && i.label.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing old_runtime_versions matching '{}'; items: {:?}",
+                        needle, rep.items
+                    )
+                })
+        };
+
+        let nvm = find_runtime("nvm superseded Node versions");
+        assert_eq!(nvm.size_bytes, 2 * 1024 * 1024);
+        assert!(nvm.label.contains("v18.19.0"));
+        assert!(nvm.label.contains("v20.11.1"));
+        assert!(nvm.label.contains("v22.1.0"));
+
+        let fnm = find_runtime("fnm superseded Node versions");
+        assert_eq!(fnm.size_bytes, 3 * 1024 * 1024);
+        assert!(fnm.label.contains("v16.20.0"));
+        assert!(fnm.label.contains("v20.10.0"));
+
+        let mise = find_runtime("mise superseded node versions");
+        assert_eq!(mise.size_bytes, 3 * 1024 * 1024);
+        assert!(mise.label.contains("18.0.0"));
+        assert!(mise.label.contains("20.0.0"));
+        assert!(!rep.items.iter().any(|i| i.label.contains("zig")));
+
+        let pyenv = find_runtime("pyenv superseded Python versions");
+        assert_eq!(pyenv.size_bytes, 4 * 1024 * 1024);
+        assert!(pyenv.label.contains("3.10.12"));
+        assert!(pyenv.label.contains("3.11.9"));
+        assert!(pyenv.label.contains("3.12.5"));
+
+        let uv_py = find_runtime("uv superseded Python versions");
+        assert_eq!(uv_py.size_bytes, 3 * 1024 * 1024);
+        assert!(uv_py.label.contains("3.12.4"));
+        assert!(uv_py.label.contains("3.12.9"));
+        assert!(!uv_py.label.contains("3.11.10"));
+
+        let conda = find_runtime("Idle miniforge3 environment 'legacy_ml'");
+        assert_eq!(conda.size_bytes, 4 * 1024 * 1024);
+        assert!(!rep.items.iter().any(|i| i.label.contains("active_ml")));
+
+        let sdkman = find_runtime("sdkman superseded java versions");
+        assert_eq!(sdkman.size_bytes, 5 * 1024 * 1024);
+        assert!(sdkman.label.contains("11.0.22-tem"));
+        assert!(sdkman.label.contains("17.0.9-tem"));
+        assert!(sdkman.label.contains("21.0.2-tem"));
+
+        let go_mod = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "go_mod_download_cache")
+            .expect("missing go_mod_download_cache");
+        assert_eq!(go_mod.size_bytes, 6 * 1024 * 1024);
+        assert!(go_mod.block_reasons[0].contains("go clean -modcache"));
+
+        // EVERY SINGLE Detector #8a item MUST be strictly report-only!
+        for item in &rep.items {
+            assert!(!item.eligible, "{} must not be eligible", item.label);
+            assert_eq!(item.action, CollectorAction::Report);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+
+        // Second scan with clean FsChangeDelta MUST hit DirSizeCache (0 new misses)!
+        let (_, misses_before) = cache.stats();
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut next_id = 1;
+        let rep_warm = collect_inner(
+            &cfg,
+            Some(home),
+            now,
+            &idle_proc_snap(),
+            DirCacheView {
+                cache: Some(&cache),
+                delta: Some(&clean_delta),
+            },
+            None,
+            &mut next_id,
+        );
+        assert_eq!(rep_warm.items.len(), rep.items.len());
+        let (hits_after, misses_after) = cache.stats();
+        assert_eq!(misses_after, misses_before);
+        assert!(hits_after >= 8, "expected warm cache hits, got {}", hits_after);
+
+        // `"!old_toolchains"` MUST opt out of ALL #8a runtime detectors!
+        let cfg_optout = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["!old_toolchains".into()],
+        };
+        let mut next_id = 1;
+        let rep_optout = collect_with_cache_in_home(
+            &cfg_optout,
+            home,
+            now,
+            &idle_proc_snap(),
+            None,
+            &mut next_id,
+        );
+        assert!(
+            !rep_optout
+                .items
+                .iter()
+                .any(|i| i.kind == "old_runtime_versions" || i.kind == "go_mod_download_cache")
+        );
     }
 }

@@ -519,6 +519,23 @@ pub fn collect_with_delta_in_home(
         }
     }
 
+    // 12. Optional report-only macOS preinstalled media/office apps & sound libraries (>= 1 GiB combined)
+    //     Strictly skipped when `home_override` is set so hermetic tests never inspect host `/Applications`!
+    if cfg!(target_os = "macos")
+        && home_override.is_none()
+        && let Some(item) = inspect_macos_preinstalled_media_apps(
+            Path::new("/Applications"),
+            Path::new("/Library/Audio"),
+            now,
+            dir_cache,
+            delta,
+            next_id,
+        )
+    {
+        items.push(item);
+        push_detail(&mut details, "preinstalled_media_apps");
+    }
+
     items.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)
@@ -559,6 +576,155 @@ fn push_detail(details: &mut Vec<String>, tag: &str) {
     if !details.iter().any(|d| d == tag) {
         details.push(tag.to_string());
     }
+}
+
+const PREINSTALLED_MEDIA_MIN_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+
+fn matches_preinstalled_apple_app(name: &str) -> bool {
+    name == "iMovie.app"
+        || name == "GarageBand.app"
+        || (name.starts_with("Keynote") && name.ends_with(".app"))
+        || (name.starts_with("Pages") && name.ends_with(".app"))
+        || (name.starts_with("Numbers") && name.ends_with(".app"))
+}
+
+fn format_media_size(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes >= 100 * 1024 * 1024 {
+        format!("{:.1} GiB", (bytes as f64) / GIB)
+    } else {
+        format!("{} MiB", ((bytes as f64) / MIB).round() as u64)
+    }
+}
+
+/// Hermetic inspector for preinstalled macOS media/office bundles & Apple sound libraries:
+/// - `<apps_dir>/{iMovie,GarageBand,Keynote*,Pages*,Numbers*}.app`
+/// - `<audio_dir>/Apple Loops` (or `<audio_dir>` when pointing directly to `Apple Loops`)
+/// - `<lib>/Application Support/{GarageBand,Logic}` when `<audio_dir>` resides under `<lib>`
+///
+/// Strictly read-only (`eligible = false`, `CollectorAction::Report`, `CollectorPruneOp::None`)
+/// and emits a single summary item only when combined size is `>= 1 GiB`.
+pub fn inspect_macos_preinstalled_media_apps(
+    apps_dir: &Path,
+    audio_dir: &Path,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> Option<CollectorItem> {
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let mut push_target = |label: String, p: PathBuf| {
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen_paths.insert(canon) {
+                targets.push((label, p));
+            }
+        }
+    };
+
+    // 1. Preinstalled Apple media/office app bundles in `apps_dir`.
+    if let Ok(entries) = std::fs::read_dir(apps_dir) {
+        let mut app_entries: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if matches_preinstalled_apple_app(&name) {
+                    let display = name.strip_suffix(".app").unwrap_or(&name).to_string();
+                    Some((display, entry.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        app_entries.sort_by(|a, b| a.1.cmp(&b.1));
+        for (display, p) in app_entries {
+            push_target(display, p);
+        }
+    }
+
+    // 2. Apple Loops / GarageBand / Logic sound libraries.
+    let apple_loops = audio_dir.join("Apple Loops");
+    if apple_loops.is_dir() {
+        push_target("Apple Loops".into(), apple_loops);
+    } else if audio_dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy() == "Apple Loops")
+    {
+        push_target("Apple Loops".into(), audio_dir.to_path_buf());
+    }
+    let audio_gb = audio_dir.join("GarageBand");
+    if audio_gb.is_dir() {
+        push_target("GarageBand Audio".into(), audio_gb);
+    }
+
+    if let Some(lib_dir) = audio_dir.parent() {
+        let app_support = lib_dir.join("Application Support");
+        push_target("GarageBand Support".into(), app_support.join("GarageBand"));
+        push_target("Logic Support".into(), app_support.join("Logic"));
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut measured: Vec<(String, u64, f64)> = Vec::new();
+    for (name, p) in targets {
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
+            && bytes > 0
+        {
+            measured.push((name, bytes, idle_h));
+        }
+    }
+
+    let total_bytes: u64 = measured.iter().map(|(_, b, _)| *b).sum();
+    if total_bytes < PREINSTALLED_MEDIA_MIN_BYTES {
+        return None;
+    }
+
+    measured.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let min_idle_hours = measured
+        .iter()
+        .map(|(_, _, h)| *h)
+        .reduce(f64::min);
+
+    const MAX_SHOWN: usize = 5;
+    let shown: Vec<String> = measured
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|(name, bytes, _)| format!("{} {}", name, format_media_size(*bytes)))
+        .collect();
+    let summary = if measured.len() > MAX_SHOWN {
+        format!("{}, ...", shown.join(", "))
+    } else {
+        shown.join(", ")
+    };
+
+    Some(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "system_junk".into(),
+        kind: "macos_preinstalled_media_apps".into(),
+        label: format!(
+            "Preinstalled macOS media/office apps ({}) — optional removal on headless workstation (report-only)",
+            summary
+        ),
+        path: Some(PathBuf::from("/Applications")),
+        size_bytes: total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: min_idle_hours,
+        eligible: false,
+        action: CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: preinstalled Apple media/office apps & sound libraries; remove manually via Finder/App Store if unused on a headless workstation"
+                .into(),
+        ],
+    })
 }
 
 /// Shallow O(entries) scan for large stale log/capture files (`>= min_bytes`, idle `>= min_idle_secs`)
@@ -876,5 +1042,112 @@ mod tests {
             .collect();
         assert_eq!(stale_logs.len(), 1);
         assert!(stale_logs[0].label.contains("old_capture.log"));
+        // Hermetic temp-home scan MUST NEVER pick up host `/Applications`!
+        assert!(
+            !rep.items
+                .iter()
+                .any(|i| i.kind == "macos_preinstalled_media_apps")
+        );
+    }
+
+    #[test]
+    fn preinstalled_media_apps_emits_summary_above_1gib_and_silent_below_1gib() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("Applications");
+        let lib_dir = tmp.path().join("Library");
+        let audio_dir = lib_dir.join("Audio");
+        let state_dir = tmp.path().join("state");
+
+        let make_sparse = |p: PathBuf, mib: u64| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(mib * 1024 * 1024).unwrap();
+        };
+
+        // Unrelated user app MUST NEVER be counted even if huge!
+        make_sparse(apps_dir.join("Xcode.app/Contents/big.bin"), 4_096);
+        // Start below 1 GiB combined (iMovie 400 MiB + Keynote Creator Studio 300 MiB = 700 MiB).
+        make_sparse(apps_dir.join("iMovie.app/Contents/MacOS/iMovie"), 400);
+        make_sparse(
+            apps_dir.join("Keynote Creator Studio.app/Contents/MacOS/Keynote"),
+            300,
+        );
+        // Third-party Audio Plug-Ins MUST NEVER be counted!
+        make_sparse(audio_dir.join("Plug-Ins/VST3/synth.vst3"), 2_048);
+
+        let now = Utc::now();
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let mut next_id = 1usize;
+        assert!(
+            inspect_macos_preinstalled_media_apps(
+                &apps_dir,
+                &audio_dir,
+                now,
+                Some(&cache),
+                None,
+                &mut next_id,
+            )
+            .is_none(),
+            "below 1 GiB combined must remain silent"
+        );
+
+        // Push combined size above 1 GiB via GarageBand + Apple Loops + GarageBand Support + Pages!
+        make_sparse(
+            apps_dir.join("GarageBand.app/Contents/MacOS/GarageBand"),
+            500,
+        );
+        make_sparse(apps_dir.join("Pages.app/Contents/MacOS/Pages"), 200);
+        make_sparse(audio_dir.join("Apple Loops/loop.caf"), 300);
+        make_sparse(
+            lib_dir.join("Application Support/GarageBand/sound.bin"),
+            200,
+        );
+
+        let mut next_id = 1usize;
+        let item = inspect_macos_preinstalled_media_apps(
+            &apps_dir,
+            &audio_dir,
+            now,
+            Some(&cache),
+            None,
+            &mut next_id,
+        )
+        .expect("expected macos_preinstalled_media_apps item >= 1 GiB");
+
+        assert_eq!(item.kind, "macos_preinstalled_media_apps");
+        assert_eq!(item.path, Some(PathBuf::from("/Applications")));
+        assert!(!item.eligible);
+        assert_eq!(item.action, CollectorAction::Report);
+        assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        assert_eq!(item.reclaimable_bytes, 0);
+        // Exact sum: 400 + 300 + 500 + 200 + 300 + 200 = 1900 MiB (Xcode & Plug-Ins excluded!).
+        assert_eq!(item.size_bytes, 1_900 * 1024 * 1024);
+        assert!(item.label.contains("GarageBand"));
+        assert!(item.label.contains("iMovie"));
+        assert!(item.label.contains("Keynote Creator Studio"));
+        assert!(item.label.contains("Apple Loops"));
+        assert!(item.label.contains("report-only"));
+
+        // Warm re-scan with clean FsChangeDelta hits DirSizeCache in O(1) (zero new misses)!
+        let (_, misses_before) = cache.stats();
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut next_id = 1usize;
+        let warm = inspect_macos_preinstalled_media_apps(
+            &apps_dir,
+            &audio_dir,
+            now,
+            Some(&cache),
+            Some(&clean_delta),
+            &mut next_id,
+        )
+        .expect("expected warm cache hit item");
+        assert_eq!(warm.size_bytes, item.size_bytes);
+        let (hits_after, misses_after) = cache.stats();
+        assert_eq!(misses_after, misses_before);
+        assert!(hits_after >= 6, "expected >= 6 cache hits, got {}", hits_after);
     }
 }

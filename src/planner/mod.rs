@@ -132,10 +132,12 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
 const BLOATED_GIT_MIN_BYTES: u64 = 512 * 1024 * 1024;
 /// Minimum `.git/lfs` cache size (256 MiB) before emitting a strictly report-only LFS bloat advisory.
 const BLOATED_GIT_LFS_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum `target/{debug,release}/incremental` size (256 MiB) before emitting a zero-double-counting granular hint.
+const GRANULAR_INCREMENTAL_HINT_MIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Minimum size (256 MiB) for dated/named backup project dirs inside managed roots.
 const DATED_BACKUP_MIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Schema version for `CachedProjectDiscovery` stored in `dir_cache`'s `kv_cache`.
-const PROJ_DISC_SCHEMA_VERSION: u32 = 1;
+const PROJ_DISC_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedProjectDiscovery {
@@ -464,6 +466,7 @@ pub fn build_plan_with_profile_and_timings(
                             min_size_gib: policy.radar.min_size_gib,
                             zones: Vec::new(),
                             entries: Vec::new(),
+                            clusters: Vec::new(),
                         },
                         0.0,
                     ),
@@ -474,6 +477,7 @@ pub fn build_plan_with_profile_and_timings(
                         min_size_gib: policy.radar.min_size_gib,
                         zones: Vec::new(),
                         entries: Vec::new(),
+                        clusters: Vec::new(),
                     },
                     0.0,
                 ),
@@ -1702,6 +1706,26 @@ fn evaluate_candidate(
         && idle_hours >= required_idle_hours as f64
         && (stats.file_count > 0 || stats.total_bytes > 0);
 
+    // Granular compiler-scratch advisory for non-eligible verified Cargo `target/` directories:
+    // inspect `target/{debug,release}/incremental` via `dir_cache` and append a zero-double-counting
+    // hint to `block_reasons` instead of emitting an overlapping second `Candidate`.
+    if !eligible
+        && class.is_regenerable_cache()
+        && is_verified_cargo_target_dir(target_path, parent_project)
+    {
+        append_cargo_incremental_hints(
+            target_path,
+            expected_dev,
+            now,
+            &stats,
+            live_build_active,
+            GRANULAR_INCREMENTAL_HINT_MIN_BYTES,
+            dir_cache,
+            delta,
+            &mut block_reasons,
+        );
+    }
+
     Ok(Candidate {
         id: String::new(),
         root: root_name.to_string(),
@@ -1829,6 +1853,29 @@ fn inspect_bloated_git_lfs(
     }
     let identity = FileIdentity::capture(&dot_git_lfs).ok()?;
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    let reason = match crate::reclaim::worktrees::estimate_prunable_git_lfs(
+        proj_dir,
+        dir_cache,
+        now.timestamp(),
+    ) {
+        Some(est) if est.prunable_objects > 0 => format!(
+            "report-only: bloated .git/lfs ({} total; ~{} across {} unreferenced object(s) prunable via `git lfs prune --dry-run` [{}])",
+            explain::format_bytes(stats.total_bytes),
+            explain::format_bytes(est.prunable_bytes),
+            est.prunable_objects,
+            est.method,
+        ),
+        Some(est) => format!(
+            "report-only: bloated .git/lfs ({} total across {} object(s); 0 prunable right now via `git lfs prune --dry-run` [{}])",
+            explain::format_bytes(stats.total_bytes),
+            est.total_objects,
+            est.method,
+        ),
+        None => {
+            "bloated .git/lfs cache (>=256 MiB, report-only; inspect with `git lfs prune --dry-run`)"
+                .into()
+        }
+    };
     Some(Candidate {
         id: String::new(),
         root: root_name.to_string(),
@@ -1843,11 +1890,80 @@ fn inspect_bloated_git_lfs(
         intended_action: ClassAction::Report,
         eligible: false,
         verdicts: Vec::new(),
-        block_reasons: vec![
-            "bloated .git/lfs cache (>=256 MiB, report-only; inspect with `git lfs prune --dry-run`)"
-                .into(),
-        ],
+        block_reasons: vec![reason],
     })
+}
+
+fn is_verified_cargo_target_dir(target_path: &Path, parent_project: &Path) -> bool {
+    if target_path.join(".rustc_info.json").is_file() {
+        return true;
+    }
+    target_path.file_name().and_then(|s| s.to_str()) == Some("target")
+        && (target_path
+            .parent()
+            .is_some_and(|p| p.join("Cargo.toml").is_file())
+            || parent_project.join("Cargo.toml").is_file())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_cargo_incremental_hints(
+    target_path: &Path,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    target_stats: &DirStats,
+    live_build_active: bool,
+    min_bytes: u64,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    block_reasons: &mut Vec<String>,
+) {
+    let target_label = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("target");
+
+    for profile_dir in ["debug", "release"] {
+        let inc_path = target_path.join(profile_dir).join("incremental");
+        if !is_same_dev_dir(&inc_path, expected_dev) || is_hard_denied_path(&inc_path) {
+            continue;
+        }
+        let inc_stats = if live_build_active && target_stats.file_count >= 5_000 {
+            dir_cache.and_then(|dc| {
+                dc.get_recent_any(&inc_path, expected_dev, now.timestamp(), 900)
+            })
+        } else {
+            measure_directory_cached_with_delta(
+                dir_cache,
+                &inc_path,
+                expected_dev,
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+                delta,
+            )
+            .ok()
+        };
+
+        if let Some(istats) = inc_stats
+            && istats.total_bytes >= min_bytes
+        {
+            let pct = if target_stats.total_bytes > 0 {
+                ((istats.total_bytes as f64 / target_stats.total_bytes as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u64
+            } else {
+                0
+            };
+            block_reasons.push(format!(
+                "granular scratch hint: {}/{}/incremental is {} ({}% of {}/) — safe partial prune with minimal rebuild cost",
+                target_label,
+                profile_dir,
+                explain::format_bytes(istats.total_bytes),
+                pct,
+                target_label,
+            ));
+        }
+    }
 }
 
 fn matches_backup_token(lower: &str, marker: &str) -> bool {
@@ -2320,6 +2436,25 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             }
         }
 
+        // 17. Verified Clang / Swift / Xcode module & index caches (`ModuleCache.noindex`,
+        // `ModuleCache`, `clang-module-cache`, `Index.noindex`) verified by containing
+        // `CACHEDIR.TAG`, `modules.idx`, or at least one `.pcm` regular file within 32 entries.
+        for mod_name in [
+            "ModuleCache.noindex",
+            "ModuleCache",
+            "clang-module-cache",
+            "Index.noindex",
+        ] {
+            if let Some(cnt) = info.subdir_entry_count(mod_name)
+                && cnt != Some(0)
+            {
+                let mod_dir = dir.join(mod_name);
+                if is_verified_clang_module_cache(&mod_dir, expected_dev) {
+                    matched_here.push(mod_dir);
+                }
+            }
+        }
+
         for m in &matched_here {
             found.push(m.clone());
         }
@@ -2466,6 +2601,69 @@ fn is_same_dev_dir(path: &Path, expected_dev: u64) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.is_dir() && !m.file_type().is_symlink() && m.dev() == expected_dev)
         .unwrap_or(false)
+}
+
+/// Bounded (`<= 32` entries across depth 1..=2, `<0.1ms`) verification for Clang / Swift / Xcode
+/// module caches (`ModuleCache.noindex`, `ModuleCache`, `clang-module-cache`, `Index.noindex`).
+/// Requires a valid `CACHEDIR.TAG`, a `modules.idx` regular file, or at least one `.pcm` regular
+/// file without ever following symlinks or crossing devices.
+fn is_verified_clang_module_cache(dir: &Path, expected_dev: u64) -> bool {
+    if !is_same_dev_dir(dir, expected_dev) {
+        return false;
+    }
+    if has_valid_cachedir_tag(dir) {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+
+    let mut budget: usize = 32;
+    for entry in rd.flatten() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ft.is_file() {
+            if name == "modules.idx" || name.to_ascii_lowercase().ends_with(".pcm") {
+                return true;
+            }
+        } else if ft.is_dir() && budget > 0 {
+            let sub_path = entry.path();
+            if !is_same_dev_dir(&sub_path, expected_dev) {
+                continue;
+            }
+            let Ok(sub_rd) = std::fs::read_dir(&sub_path) else {
+                continue;
+            };
+            let mut sub_limit = budget.min(8);
+            for sub_entry in sub_rd.flatten() {
+                if sub_limit == 0 || budget == 0 {
+                    break;
+                }
+                sub_limit -= 1;
+                budget -= 1;
+                let Ok(sft) = sub_entry.file_type() else {
+                    continue;
+                };
+                if !sft.is_file() {
+                    continue;
+                }
+                let sname = sub_entry.file_name().to_string_lossy().into_owned();
+                if sname == "modules.idx"
+                    || sname.to_ascii_lowercase().ends_with(".pcm")
+                    || (sname == "CACHEDIR.TAG" && has_valid_cachedir_tag(&sub_path))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Verify freedesktop.org standard `CACHEDIR.TAG` magic header (first 43 bytes).
@@ -3155,5 +3353,281 @@ mod tests {
             .expect("CachedProjectDiscovery must be flushed to kv_cache");
         let cached: CachedProjectDiscovery = serde_json::from_str(&cached_raw).unwrap();
         assert_eq!(cached.repo_worktrees.len(), 2);
+    }
+
+    #[test]
+    fn detector4_verified_clang_module_caches_and_cargo_incremental_zero_double_count() {
+        use crate::config::{
+            ClassPolicy, Mode, Policy, QuarantineConfig, RootConfig, T3Config, VolumeConfig,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let projects = tmp.path().join("projects");
+        let proj = projects.join("mixed-app");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // 1. Verified Clang/Swift/Xcode module caches (depth 1 & depth 2 `.pcm`, `modules.idx`, `CACHEDIR.TAG`).
+        let mod_pcm = proj.join("ci/ModuleCache.noindex");
+        std::fs::create_dir_all(mod_pcm.join("HASH1234")).unwrap();
+        std::fs::write(mod_pcm.join("HASH1234/Darwin-ABCD.pcm"), vec![1u8; 4096]).unwrap();
+
+        let clang_idx = proj.join("clang-module-cache");
+        std::fs::create_dir_all(&clang_idx).unwrap();
+        std::fs::write(clang_idx.join("modules.idx"), b"idx").unwrap();
+
+        let index_tag = proj.join("swift/Index.noindex");
+        std::fs::create_dir_all(&index_tag).unwrap();
+        std::fs::write(
+            index_tag.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        // Unverified `ModuleCache` (no `.pcm`, no `modules.idx`, no valid `CACHEDIR.TAG`) MUST NOT match!
+        let fake_mod = proj.join("docs/ModuleCache");
+        std::fs::create_dir_all(&fake_mod).unwrap();
+        std::fs::write(fake_mod.join("README.md"), "not a clang module cache").unwrap();
+
+        // Symlinked `ModuleCache.noindex` MUST NOT match!
+        let outside_mod = tmp.path().join("outside_mod");
+        std::fs::create_dir_all(&outside_mod).unwrap();
+        std::fs::write(outside_mod.join("modules.idx"), b"idx").unwrap();
+        symlink(&outside_mod, proj.join("ModuleCache.noindex")).unwrap();
+
+        // 2. Verified Rust Cargo `target/` with heavy `target/debug/incremental` and small `target/release/incremental`.
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"mixed\"\n").unwrap();
+        let target = proj.join("target");
+        let dbg_inc = target.join("debug/incremental");
+        let dbg_deps = target.join("debug/deps");
+        let rel_inc = target.join("release/incremental");
+        std::fs::create_dir_all(&dbg_inc).unwrap();
+        std::fs::create_dir_all(&dbg_deps).unwrap();
+        std::fs::create_dir_all(&rel_inc).unwrap();
+        std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        std::fs::write(dbg_inc.join("crate.bin"), vec![7u8; 300 * 1024]).unwrap();
+        std::fs::write(dbg_deps.join("libfoo.rlib"), vec![8u8; 100 * 1024]).unwrap();
+        std::fs::write(rel_inc.join("rel.bin"), vec![9u8; 40 * 1024]).unwrap();
+
+        let dev = std::fs::symlink_metadata(&proj).unwrap().dev();
+        let found = find_verified_build_caches(&proj, dev);
+        let mut expected = vec![mod_pcm.clone(), clang_idx.clone(), index_tag.clone(), target.clone()];
+        expected.sort();
+        assert_eq!(found, expected);
+
+        // 3. Direct unit check on `append_cargo_incremental_hints` (200 KiB threshold):
+        let now = Utc::now();
+        let dc = DirSizeCache::open(&tmp.path().join("state_hint")).unwrap();
+        let target_stats = measure_directory_cached_with_delta(
+            Some(&dc),
+            &target,
+            dev,
+            now.timestamp(),
+            CACHE_DIR_STABLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            None,
+        )
+        .unwrap();
+        let mut reasons = Vec::new();
+        append_cargo_incremental_hints(
+            &target,
+            dev,
+            now,
+            &target_stats,
+            false,
+            200 * 1024,
+            Some(&dc),
+            None,
+            &mut reasons,
+        );
+        assert_eq!(
+            reasons.len(),
+            1,
+            "only debug/incremental (>=200 KiB) should trigger hint: {:?}",
+            reasons
+        );
+        assert!(reasons[0].contains("granular scratch hint: target/debug/incremental is"));
+        assert!(reasons[0].contains("% of target/)"));
+
+        // 4. Full plan verification: `target/` is emitted ONCE (zero double-counting for incremental subdirs!).
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut classes = BTreeMap::new();
+        classes.insert(
+            ArtifactClass::BuildCache,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 48, // target is fresh (0h idle) -> blocked!
+                action: ClassAction::Quarantine,
+                keep_last: 0,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: Vec::new(),
+                pin_markers: Vec::new(),
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "projects".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: projects.clone(),
+                kind: RootKind::Projects,
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes,
+            },
+        );
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state_plan"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let plan = build_plan_with_profile(&policy, crate::collectors::ScanProfile::Fast).unwrap();
+        let target_cands: Vec<&Candidate> = plan
+            .candidates
+            .iter()
+            .filter(|c| c.path.starts_with(&target))
+            .collect();
+        assert_eq!(
+            target_cands.len(),
+            1,
+            "target/debug/incremental MUST NEVER be emitted as a second overlapping Candidate: {:?}",
+            target_cands.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+        assert_eq!(target_cands[0].path, target);
+        assert!(!target_cands[0].eligible);
+
+        // Verified module caches must all appear as BuildCache candidates, with exact additive root sum.
+        for expected_mod in [&mod_pcm, &clang_idx, &index_tag] {
+            assert!(
+                plan.candidates.iter().any(|c| &c.path == expected_mod),
+                "missing verified module cache candidate {}",
+                expected_mod.display()
+            );
+        }
+        assert!(!plan.candidates.iter().any(|c| c.path == fake_mod));
+        let sum_cands: u64 = plan.candidates.iter().map(|c| c.stats.total_bytes).sum();
+        assert_eq!(plan.roots[0].total_candidate_bytes, sum_cands);
+    }
+
+    #[test]
+    fn inspect_bloated_git_lfs_surfaces_exact_prunable_estimate_in_block_reasons() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Command;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("lfs-proj");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?} failed", args);
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        let oid_kept = "1111111111111111111111111111111111111111111111111111111111111111";
+        let oid_stale = "2222222222222222222222222222222222222222222222222222222222222222";
+        std::fs::write(
+            repo.join("weights.bin"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 32768\n",
+                oid_kept
+            ),
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init lfs"]);
+
+        let now = Utc::now();
+        let ten_days_ago = now.timestamp() - 10 * 86_400;
+        for (oid, sz) in [(oid_kept, 32 * 1024), (oid_stale, 96 * 1024)] {
+            let p = repo
+                .join(".git/lfs/objects")
+                .join(&oid[0..2])
+                .join(&oid[2..4])
+                .join(oid);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![5u8; sz]).unwrap();
+            set_mtime(&p, ten_days_ago);
+        }
+
+        let dev = std::fs::symlink_metadata(&repo).unwrap().dev();
+        let dc = DirSizeCache::open(&tmp.path().join("state")).unwrap();
+        let cand = inspect_bloated_git_lfs(
+            "projects",
+            "v",
+            &repo,
+            dev,
+            now,
+            64 * 1024,
+            Some(&dc),
+            None,
+        )
+        .expect("bloated .git/lfs must emit advisory candidate");
+        assert!(!cand.eligible);
+        assert_eq!(cand.intended_action, ClassAction::Report);
+        assert!(
+            cand.block_reasons.iter().any(|r| {
+                r.contains("report-only: bloated .git/lfs")
+                    && r.contains("96.0 KiB")
+                    && r.contains("across 1 unreferenced object(s)")
+                    && r.contains("git lfs prune --dry-run")
+            }),
+            "unexpected block_reasons: {:?}",
+            cand.block_reasons
+        );
     }
 }

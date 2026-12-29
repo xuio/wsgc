@@ -91,6 +91,18 @@ pub struct CollectorsConfig {
     pub fs_health: FsHealthCollectorConfig,
     #[serde(default)]
     pub ai_sessions: AiSessionsCollectorConfig,
+    #[serde(default = "MlModelsCollectorConfig::default_enabled")]
+    pub ml_models: MlModelsCollectorConfig,
+    #[serde(default = "SqliteBloatCollectorConfig::default_enabled")]
+    pub sqlite_bloat: SqliteBloatCollectorConfig,
+}
+
+fn default_collectors_for_toml() -> CollectorsConfig {
+    CollectorsConfig {
+        ml_models: MlModelsCollectorConfig::default_enabled(),
+        sqlite_bloat: SqliteBloatCollectorConfig::default_enabled(),
+        ..CollectorsConfig::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +545,115 @@ fn default_ai_sessions_min_mib() -> u64 {
     256
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlModelsCollectorConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_ml_models_min_file_mib")]
+    pub min_file_mib: u64,
+    #[serde(default = "default_ml_models_scattered_min_mib")]
+    pub scattered_min_mib: u64,
+    #[serde(default = "default_ml_models_scattered_idle_days")]
+    pub scattered_idle_days: u64,
+    #[serde(default = "default_ml_models_max_depth")]
+    pub max_depth: usize,
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Default for MlModelsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            min_file_mib: default_ml_models_min_file_mib(),
+            scattered_min_mib: default_ml_models_scattered_min_mib(),
+            scattered_idle_days: default_ml_models_scattered_idle_days(),
+            max_depth: default_ml_models_max_depth(),
+            dirs: Vec::new(),
+        }
+    }
+}
+
+impl MlModelsCollectorConfig {
+    /// Default configuration when deserializing TOML policy files (enabled by default, strictly read-only).
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn default_ml_models_min_file_mib() -> u64 {
+    100
+}
+
+fn default_ml_models_scattered_min_mib() -> u64 {
+    1024
+}
+
+fn default_ml_models_scattered_idle_days() -> u64 {
+    30
+}
+
+fn default_ml_models_max_depth() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqliteBloatCollectorConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_sqlite_bloat_min_db_mib")]
+    pub min_db_mib: u64,
+    #[serde(default = "default_sqlite_bloat_min_reclaim_mib")]
+    pub min_reclaim_mib: u64,
+    #[serde(default = "default_sqlite_bloat_max_depth")]
+    pub max_depth: usize,
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Default for SqliteBloatCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            min_db_mib: default_sqlite_bloat_min_db_mib(),
+            min_reclaim_mib: default_sqlite_bloat_min_reclaim_mib(),
+            max_depth: default_sqlite_bloat_max_depth(),
+            dirs: Vec::new(),
+        }
+    }
+}
+
+impl SqliteBloatCollectorConfig {
+    /// Default configuration when deserializing TOML policy files (enabled by default, strictly read-only).
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn default_sqlite_bloat_min_db_mib() -> u64 {
+    256
+}
+
+fn default_sqlite_bloat_min_reclaim_mib() -> u64 {
+    64
+}
+
+fn default_sqlite_bloat_max_depth() -> usize {
+    4
+}
+
 fn default_vm_min_mib() -> u64 {
     512
 }
@@ -744,7 +865,7 @@ pub struct Policy {
     pub roots: BTreeMap<String, RootConfig>,
     #[serde(default)]
     pub external_queues: BTreeMap<String, ExternalQueueConfig>,
-    #[serde(default)]
+    #[serde(default = "default_collectors_for_toml")]
     pub collectors: CollectorsConfig,
     #[serde(default)]
     pub radar: RadarConfig,
@@ -1012,6 +1133,12 @@ impl Policy {
             *d = expand_tilde(d);
         }
         for d in &mut self.collectors.ai_sessions.extra_dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.ml_models.dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.sqlite_bloat.dirs {
             *d = expand_tilde(d);
         }
         for z in &mut self.radar.zones {

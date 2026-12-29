@@ -125,7 +125,11 @@ pub fn render_plan_summary(plan: &Plan) -> String {
         }
     }
 
-    if plan.radar.enabled && !plan.radar.zones.is_empty() {
+    if plan.radar.enabled
+        && (!plan.radar.zones.is_empty()
+            || !plan.radar.entries.is_empty()
+            || !plan.radar.clusters.is_empty())
+    {
         out.push_str(&render_radar_summary(&plan.radar));
     }
 
@@ -267,6 +271,33 @@ pub fn render_radar_summary(radar: &RadarReport) -> String {
             }
         ));
     }
+    if !radar.clusters.is_empty() {
+        out.push_str(&format!(
+            "  Sibling Clone & Experiment-Run Clusters ({}, read-only):\n",
+            radar.clusters.len()
+        ));
+        for c in &radar.clusters {
+            out.push_str(&format!(
+                "    {}  {:>10} total ({:>10} older, keep_latest={})  {:12}  {} dirs  key={}  {}\n",
+                c.id,
+                format_bytes(c.total_bytes),
+                format_bytes(c.older_reclaimable_hint_bytes),
+                c.keep_latest,
+                c.zone,
+                c.member_count,
+                c.cluster_key,
+                c.parent_dir.display()
+            ));
+            out.push_str(&format!(
+                "      newest: {}\n      hint:   {}\n",
+                c.newest_member.display(),
+                c.recommendation
+            ));
+            if let Some(ref cow) = c.cow_dedup_hint {
+                out.push_str(&format!("      dedup:  {}\n", cow));
+            }
+        }
+    }
     out
 }
 
@@ -371,4 +402,76 @@ pub fn render_candidate_explanation(c: &Candidate) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::radar::{RadarCluster, RadarZoneSummary};
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn render_radar_and_plan_summary_include_clusters_and_cow_hint() {
+        let cluster = RadarCluster {
+            id: "clu_0001".into(),
+            zone: "home".into(),
+            parent_dir: PathBuf::from("/Users/test"),
+            cluster_key: "gardenbus".into(),
+            member_count: 4,
+            total_bytes: 8 * 1024 * 1024 * 1024,
+            older_reclaimable_hint_bytes: 6 * 1024 * 1024 * 1024,
+            keep_latest: 1,
+            newest_member: PathBuf::from("/Users/test/gardenbus-live-demo"),
+            older_members: vec![
+                PathBuf::from("/Users/test/gardenbus-live-stability"),
+                PathBuf::from("/Users/test/gardenbus-live-acceptance"),
+                PathBuf::from("/Users/test/gardenbus-nat66"),
+            ],
+            cow_dedup_hint: Some(
+                "contains 4.0 GiB of .img files — add /Users/test to dedup.dirs for zero-loss CoW dedup"
+                    .into(),
+            ),
+            recommendation: "keep latest 1 (gardenbus-live-demo); review/archive 3 older sibling dir(s) (~6.0 GiB) under /Users/test".into(),
+        };
+        let radar = RadarReport {
+            enabled: true,
+            min_size_gib: 1,
+            zones: vec![RadarZoneSummary {
+                name: "home".into(),
+                path: PathBuf::from("/Users/test"),
+                total_unmanaged_bytes: 8 * 1024 * 1024 * 1024,
+                item_count: 4,
+                skipped_reason: None,
+            }],
+            entries: Vec::new(),
+            clusters: vec![cluster],
+        };
+
+        let radar_txt = render_radar_summary(&radar);
+        assert!(radar_txt.contains("Sibling Clone & Experiment-Run Clusters (1, read-only):"));
+        assert!(radar_txt.contains("clu_0001"));
+        assert!(radar_txt.contains("key=gardenbus"));
+        assert!(radar_txt.contains("dedup.dirs"));
+
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-test".into(),
+            created_at: Utc::now(),
+            mode: crate::config::Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar,
+            provenance: Default::default(),
+        };
+        let plan_txt = render_plan_summary(&plan);
+        assert!(plan_txt.contains("clu_0001"));
+        assert!(plan_txt.contains("gardenbus-live-demo"));
+    }
 }

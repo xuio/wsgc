@@ -7,7 +7,7 @@ use crate::fs::measure_directory;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,7 +27,7 @@ const NIX_DB_WAL_PATH: &str = "/nix/var/nix/db/db.sqlite-wal";
 const NIX_CONF_PATH: &str = "/etc/nix/nix.conf";
 const NIX_CUSTOM_CONF_PATH: &str = "/etc/nix/nix.custom.conf";
 const NIX_STORE_CACHE_FILENAME: &str = "nix_store_cache.json";
-const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 3;
+const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 4;
 const NIX_STORE_CACHE_TTL_SECS: i64 = 3600; // 1 hour (validated by db/gcroots/profiles mtime+size + live roots)
 const ACTIVE_NIX_BUILD_TMP_MAX_AGE_SECS: i64 = 12 * 3600; // Ignore stale --keep-failed /tmp/nix-build-* older than 12h
 const MAX_GCROOT_WALK_DEPTH: usize = 8;
@@ -448,18 +448,73 @@ pub fn collect_all_filesystem_gc_roots() -> Vec<String> {
     )
 }
 
+fn collect_all_filesystem_gc_roots_excluding(
+    excluded_link_paths: &HashSet<PathBuf>,
+) -> Vec<String> {
+    let xdg_profiles = crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
+    let user_nix_profile = crate::config::expand_tilde(&PathBuf::from("~/.nix-profile"));
+    let walk_dirs = [
+        Path::new("/nix/var/nix/gcroots"),
+        Path::new("/nix/var/nix/profiles"),
+        xdg_profiles.as_path(),
+    ];
+    let link_paths = [
+        Path::new("/run/current-system"),
+        Path::new("/run/booted-system"),
+        user_nix_profile.as_path(),
+    ];
+    collect_gc_roots_from_paths_excluding(
+        &walk_dirs,
+        &link_paths,
+        Some(Path::new("/nix/var/nix/temproots")),
+        excluded_link_paths,
+    )
+}
+
+fn normalize_link_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn is_excluded_link_path(path: &Path, excluded: &HashSet<PathBuf>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    if excluded.contains(path) {
+        return true;
+    }
+    excluded.contains(&normalize_link_path(path))
+}
+
 fn collect_gc_roots_from_paths(
     walk_dirs: &[&Path],
     link_paths: &[&Path],
     temproots_dir: Option<&Path>,
 ) -> Vec<String> {
+    let empty = HashSet::new();
+    collect_gc_roots_from_paths_excluding(walk_dirs, link_paths, temproots_dir, &empty)
+}
+
+fn collect_gc_roots_from_paths_excluding(
+    walk_dirs: &[&Path],
+    link_paths: &[&Path],
+    temproots_dir: Option<&Path>,
+    excluded_link_paths: &HashSet<PathBuf>,
+) -> Vec<String> {
     let mut roots = Vec::new();
 
     for dir in walk_dirs {
-        collect_roots_in_dir(dir, 0, &mut roots);
+        collect_roots_in_dir_excluding(dir, 0, excluded_link_paths, &mut roots);
     }
 
     for link in link_paths {
+        if is_excluded_link_path(link, excluded_link_paths) {
+            continue;
+        }
         if let Ok(meta) = std::fs::symlink_metadata(link) {
             if meta.file_type().is_symlink() {
                 if let Some(root) = resolve_symlink_to_store_root(link) {
@@ -482,7 +537,12 @@ fn collect_gc_roots_from_paths(
     roots
 }
 
-fn collect_roots_in_dir(dir: &Path, depth: usize, out: &mut Vec<String>) {
+fn collect_roots_in_dir_excluding(
+    dir: &Path,
+    depth: usize,
+    excluded_link_paths: &HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
     if depth >= MAX_GCROOT_WALK_DEPTH {
         return;
     }
@@ -491,16 +551,33 @@ fn collect_roots_in_dir(dir: &Path, depth: usize, out: &mut Vec<String>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_excluded_link_path(&path, excluded_link_paths) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         let ft = meta.file_type();
         if ft.is_symlink() {
+            // Also skip indirect `/nix/var/nix/gcroots/auto/<hash>` symlinks pointing to an
+            // excluded old user/home-manager generation link so it does not self-pin!
+            if !excluded_link_paths.is_empty()
+                && let Ok(target) = std::fs::read_link(&path)
+            {
+                let resolved_target = if target.is_absolute() {
+                    target
+                } else {
+                    path.parent().map(|p| p.join(&target)).unwrap_or(target)
+                };
+                if is_excluded_link_path(&resolved_target, excluded_link_paths) {
+                    continue;
+                }
+            }
             if let Some(root) = resolve_symlink_to_store_root(&path) {
                 out.push(root);
             }
         } else if ft.is_dir() {
-            collect_roots_in_dir(&path, depth + 1, out);
+            collect_roots_in_dir_excluding(&path, depth + 1, excluded_link_paths, out);
         }
     }
 }
@@ -576,6 +653,8 @@ struct NixStoreCacheFingerprint {
     db_wal_mtime: i64,
     db_wal_size: u64,
     profiles_mtime: i64,
+    #[serde(default)]
+    user_profiles_mtimes: Vec<(String, i64)>,
     gcroots_auto_mtime: i64,
     nix_conf_mtime: i64,
     nix_conf_size: u64,
@@ -598,6 +677,7 @@ impl NixStoreCacheFingerprint {
             && self.db_wal_mtime == other.db_wal_mtime
             && self.db_wal_size == other.db_wal_size
             && self.profiles_mtime == other.profiles_mtime
+            && self.user_profiles_mtimes == other.user_profiles_mtimes
             && self.gcroots_auto_mtime == other.gcroots_auto_mtime
             && self.nix_conf_mtime == other.nix_conf_mtime
             && self.nix_conf_size == other.nix_conf_size
@@ -648,6 +728,71 @@ fn collect_live_temproots(dir: &Path) -> Vec<String> {
     roots
 }
 
+fn current_username() -> Option<String> {
+    if let Ok(u) = std::env::var("USER")
+        && !u.trim().is_empty()
+    {
+        return Some(u);
+    }
+    if let Ok(u) = std::env::var("LOGNAME")
+        && !u.trim().is_empty()
+    {
+        return Some(u);
+    }
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+        let cstr = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+        if let Ok(s) = cstr.to_str()
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn current_per_user_profile_dir() -> Option<PathBuf> {
+    current_username().map(|u| PathBuf::from("/nix/var/nix/profiles/per-user").join(u))
+}
+
+fn capture_user_profiles_mtimes_in(
+    xdg_profiles: &Path,
+    per_user_dir: Option<&Path>,
+    user_nix_profile: Option<&Path>,
+) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    let mut push_stat = |tag: &str, p: &Path| {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            out.push((tag.to_string(), m.mtime()));
+        }
+    };
+    push_stat("xdg_profiles", xdg_profiles);
+    push_stat("xdg_hm_link", &xdg_profiles.join("home-manager"));
+    push_stat("xdg_profile_link", &xdg_profiles.join("profile"));
+    if let Some(pu) = per_user_dir {
+        push_stat("per_user_profiles", pu);
+        push_stat("per_user_hm_link", &pu.join("home-manager"));
+        push_stat("per_user_profile_link", &pu.join("profile"));
+    }
+    if let Some(np) = user_nix_profile {
+        push_stat("user_nix_profile", np);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn capture_nix_store_fingerprint(
     cfg: &NixStoreCollectorConfig,
     nix_busy: bool,
@@ -657,6 +802,7 @@ fn capture_nix_store_fingerprint(
     let (db_wal_mtime, db_wal_size) = stat_mtime_size(Path::new(NIX_DB_WAL_PATH));
     let xdg_profiles = crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
     let user_nix_profile = crate::config::expand_tilde(&PathBuf::from("~/.nix-profile"));
+    let per_user_dir = current_per_user_profile_dir();
     let profiles_mtime = max_mtime_across(&[
         Path::new("/nix/var/nix/profiles"),
         Path::new("/nix/var/nix/profiles/per-user"),
@@ -665,6 +811,11 @@ fn capture_nix_store_fingerprint(
         Path::new("/run/current-system"),
         Path::new("/run/booted-system"),
     ]);
+    let user_profiles_mtimes = capture_user_profiles_mtimes_in(
+        &xdg_profiles,
+        per_user_dir.as_deref(),
+        Some(user_nix_profile.as_path()),
+    );
     // Do NOT include `/nix/var/nix/temproots` dir mtime here: transient `nix eval`/`direnv`
     // commands touch and remove temproot files constantly, updating the directory mtime even
     // when zero temproots remain and `db.sqlite` + `gcroots/auto` did not change. Active
@@ -685,6 +836,7 @@ fn capture_nix_store_fingerprint(
         db_wal_mtime,
         db_wal_size,
         profiles_mtime,
+        user_profiles_mtimes,
         gcroots_auto_mtime,
         nix_conf_mtime,
         nix_conf_size,
@@ -955,16 +1107,33 @@ pub fn collect_with_state_dir(
         details.push("src=sqlite".into());
     }
 
-    // 2. Generation-aware exclusive closure accounting: how many bytes are exclusively pinned
-    // by system/user generations older than `keep_generations` and `generation_min_age_days`?
-    let gen_families = collect_profile_generation_families();
-    let total_gens: usize = gen_families.iter().map(|(_, v)| v.len()).sum();
+    // 2. Generation-aware exclusive closure accounting:
+    //    - System generations (`/nix/var/nix/profiles/system-*-link`, plus non-current-user legacy profiles)
+    //    - User & Home-Manager generations (`~/.local/state/nix/profiles/{home-manager,profile}-*-link`,
+    //      `/nix/var/nix/profiles/per-user/<USER>/{home-manager,profile}-*-link`)
+    let current_user = current_username();
+    let system_gen_families = collect_system_profile_generation_families(current_user.as_deref());
+    let xdg_profiles_dir =
+        crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
+    let user_nix_profile = crate::config::expand_tilde(&PathBuf::from("~/.nix-profile"));
+    let per_user_dir = current_user
+        .as_deref()
+        .map(|u| PathBuf::from("/nix/var/nix/profiles/per-user").join(u));
+    let user_gen_families = collect_user_profile_families_in(
+        &xdg_profiles_dir,
+        per_user_dir.as_deref(),
+        Some(user_nix_profile.as_path()),
+    );
+
+    let total_sys_gens: usize = system_gen_families.iter().map(|(_, v)| v.len()).sum();
+    let total_user_gens: usize = user_gen_families.iter().map(|f| f.links.len()).sum();
+    let total_gens = total_sys_gens + total_user_gens;
     if total_gens > 0 {
         details.push(format!("generations={}", total_gens));
     }
-    if cfg.scan_old_generations && total_gens > 0 {
+    if cfg.scan_old_generations && total_sys_gens > 0 {
         match inspect_old_generations_exclusive_bytes(
-            &gen_families,
+            &system_gen_families,
             now,
             cfg.keep_generations,
             cfg.generation_min_age_days,
@@ -1004,6 +1173,54 @@ pub fn collect_with_state_dir(
         }
     }
 
+    // 2b. Detector #8b: User-level Nix & Home-Manager generations (reuses already-loaded NixDbGraph!).
+    if cfg.scan_old_generations && total_user_gens > 0 {
+        let user_partition = partition_user_profile_generations(
+            &user_gen_families,
+            now,
+            cfg.keep_generations,
+            cfg.generation_min_age_days,
+        );
+        if user_partition.old_gen_count > 0 {
+            let mut keep_roots =
+                collect_all_filesystem_gc_roots_excluding(&user_partition.old_link_paths);
+            keep_roots.extend(proc_store_roots.iter().cloned());
+            for (_, links) in &system_gen_families {
+                for link in links {
+                    if let Some(sr) = extract_store_root_path(&link.store_target) {
+                        keep_roots.push(sr);
+                    }
+                }
+            }
+            match inspect_old_user_generations_from_partition(
+                &user_partition,
+                &keep_roots,
+                cfg.keep_generations,
+                cfg.generation_min_age_days,
+                keep_derivations,
+                keep_outputs,
+                timeout,
+                db_graph.as_ref(),
+                next_id,
+            ) {
+                Ok(Some(item)) => {
+                    details.push(format!("old_user_gens={}", user_partition.old_gen_count));
+                    items.push(item);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    details.push(format!("old_user_gen_scan={}", err));
+                }
+            }
+        }
+    }
+
+    // Combine system + user generation families as live roots for stale auto-gcroot attribution.
+    let mut all_gen_families = system_gen_families;
+    for uf in &user_gen_families {
+        all_gen_families.push((uf.kind.label().to_string(), uf.links.clone()));
+    }
+
     // 3. Stale / broken auto GC roots in /nix/var/nix/gcroots/auto + exclusive-closure attribution.
     if cfg.scan_stale_gcroots {
         let auto = inspect_auto_gcroots_in_dir(
@@ -1021,7 +1238,7 @@ pub fn collect_with_state_dir(
         }
         if !auto.stale.is_empty() {
             match attribute_stale_auto_gcroots(
-                &gen_families,
+                &all_gen_families,
                 &auto.fresh_store_paths,
                 &auto.stale,
                 timeout,
@@ -1107,10 +1324,47 @@ fn inspect_dead_nix_store(
 struct GenLink {
     num: u64,
     mtime_secs: i64,
+    link_path: PathBuf,
     store_target: PathBuf,
 }
 
-fn collect_profile_generation_families() -> Vec<(String, Vec<GenLink>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum UserProfileKind {
+    HomeManager,
+    UserProfile,
+}
+
+impl UserProfileKind {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::HomeManager => "home-manager",
+            Self::UserProfile => "user-profile",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UserProfileFamily {
+    kind: UserProfileKind,
+    dir: PathBuf,
+    links: Vec<GenLink>,
+    active_store_roots: Vec<String>,
+    active_gen_nums: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UserGenerationsPartition {
+    old_gen_count: usize,
+    old_counts_by_kind: BTreeMap<UserProfileKind, usize>,
+    kept_targets: Vec<String>,
+    old_targets: Vec<String>,
+    old_link_paths: HashSet<PathBuf>,
+    primary_dir: Option<PathBuf>,
+}
+
+fn collect_system_profile_generation_families(
+    exclude_current_user: Option<&str>,
+) -> Vec<(String, Vec<GenLink>)> {
     let mut families = Vec::new();
 
     // System profile links (/nix/var/nix/profiles/system-N-link)
@@ -1119,27 +1373,310 @@ fn collect_profile_generation_families() -> Vec<(String, Vec<GenLink>)> {
         families.push(("system".into(), sys_links));
     }
 
-    // Per-user legacy profiles (/nix/var/nix/profiles/per-user/*/profile-N-link)
+    // Other users' legacy profiles (/nix/var/nix/profiles/per-user/<other>/profile-N-link);
+    // the current user's profiles are tracked separately as `nix_old_user_generations`.
     if let Ok(users) = std::fs::read_dir("/nix/var/nix/profiles/per-user") {
         for u in users.flatten() {
+            let uname = u.file_name().to_string_lossy().into_owned();
+            if exclude_current_user == Some(uname.as_str()) {
+                continue;
+            }
             let links = collect_links_in_dir(&u.path(), "profile-");
             if !links.is_empty() {
-                families.push((
-                    format!("per-user:{}", u.file_name().to_string_lossy()),
-                    links,
-                ));
+                families.push((format!("per-user:{}", uname), links));
             }
         }
     }
 
-    // XDG user profile (~/.local/state/nix/profiles/profile-N-link)
-    let xdg_dir = crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
-    let xdg_links = collect_links_in_dir(&xdg_dir, "profile-");
-    if !xdg_links.is_empty() {
-        families.push(("user-xdg".into(), xdg_links));
+    families
+}
+
+/// Resolve an active profile symlink (e.g. `home-manager -> home-manager-42-link -> /nix/store/...`,
+/// or `~/.nix-profile -> /nix/var/nix/profiles/per-user/<USER>/profile`) into
+/// `(active_store_roots, active_gen_nums)` for `prefix` in `profile_dir`.
+fn inspect_active_profile_symlink(
+    symlink_path: &Path,
+    profile_dir: &Path,
+    prefix: &str,
+    active_store_roots: &mut Vec<String>,
+    active_gen_nums: &mut Vec<u64>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(symlink_path) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() {
+        return;
+    }
+
+    let norm_profile_dir =
+        std::fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
+    let mut current = symlink_path.to_path_buf();
+
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .map(|p| p.join(&target))
+                .unwrap_or(target)
+        };
+
+        // Record generation number if this hop lands on `<profile_dir>/<prefix><N>-link`.
+        if let (Some(parent), Some(fname)) = (next.parent(), next.file_name()) {
+            let norm_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            if norm_parent == norm_profile_dir
+                && let Some(rest) = fname
+                    .to_string_lossy()
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix("-link"))
+                && let Ok(num) = rest.parse::<u64>()
+                && !active_gen_nums.contains(&num)
+            {
+                active_gen_nums.push(num);
+            }
+        }
+
+        if let Some(store_root) = extract_store_root_path(&next) {
+            if !active_store_roots.contains(&store_root) {
+                active_store_roots.push(store_root);
+            }
+            return;
+        }
+        current = next;
+    }
+
+    if let Some(store_root) = resolve_symlink_to_store_root(symlink_path)
+        && !active_store_roots.contains(&store_root)
+    {
+        active_store_roots.push(store_root);
+    }
+}
+
+/// Discover user-level Nix & Home-Manager profile generation families across
+/// `~/.local/state/nix/profiles` and `/nix/var/nix/profiles/per-user/<USER>`.
+fn collect_user_profile_families_in(
+    xdg_profiles_dir: &Path,
+    per_user_dir: Option<&Path>,
+    user_nix_profile: Option<&Path>,
+) -> Vec<UserProfileFamily> {
+    let mut families = Vec::new();
+    let mut seen_dirs: HashSet<(UserProfileKind, PathBuf)> = HashSet::new();
+
+    let mut dirs_to_scan: Vec<PathBuf> = vec![xdg_profiles_dir.to_path_buf()];
+    if let Some(pu) = per_user_dir {
+        dirs_to_scan.push(pu.to_path_buf());
+    }
+
+    for dir in dirs_to_scan {
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        for (kind, prefix, active_name) in [
+            (
+                UserProfileKind::HomeManager,
+                "home-manager-",
+                "home-manager",
+            ),
+            (UserProfileKind::UserProfile, "profile-", "profile"),
+        ] {
+            if !seen_dirs.insert((kind, canon_dir.clone())) {
+                continue;
+            }
+            let links = collect_links_in_dir(&dir, prefix);
+            if links.is_empty() {
+                continue;
+            }
+            let mut active_store_roots = Vec::new();
+            let mut active_gen_nums = Vec::new();
+            inspect_active_profile_symlink(
+                &dir.join(active_name),
+                &dir,
+                prefix,
+                &mut active_store_roots,
+                &mut active_gen_nums,
+            );
+            if kind == UserProfileKind::UserProfile
+                && let Some(np) = user_nix_profile
+            {
+                inspect_active_profile_symlink(
+                    np,
+                    &dir,
+                    prefix,
+                    &mut active_store_roots,
+                    &mut active_gen_nums,
+                );
+            }
+            families.push(UserProfileFamily {
+                kind,
+                dir: dir.clone(),
+                links,
+                active_store_roots,
+                active_gen_nums,
+            });
+        }
     }
 
     families
+}
+
+fn partition_user_profile_generations(
+    families: &[UserProfileFamily],
+    now: DateTime<Utc>,
+    keep_generations: usize,
+    min_age_days: u64,
+) -> UserGenerationsPartition {
+    let min_age_secs = (min_age_days * 86_400) as i64;
+    let mut part = UserGenerationsPartition::default();
+
+    for family in families {
+        for active in &family.active_store_roots {
+            part.kept_targets.push(active.clone());
+        }
+        for (idx, link) in family.links.iter().enumerate() {
+            let age_secs = now.timestamp().saturating_sub(link.mtime_secs);
+            let store_root = extract_store_root_path(&link.store_target)
+                .unwrap_or_else(|| link.store_target.to_string_lossy().into_owned());
+            let is_active = family.active_gen_nums.contains(&link.num)
+                || family.active_store_roots.contains(&store_root);
+            if is_active || idx < keep_generations || age_secs < min_age_secs {
+                part.kept_targets.push(store_root);
+            } else {
+                part.old_gen_count += 1;
+                *part.old_counts_by_kind.entry(family.kind).or_insert(0) += 1;
+                part.old_targets.push(store_root);
+                part.old_link_paths.insert(link.link_path.clone());
+                part.old_link_paths
+                    .insert(normalize_link_path(&link.link_path));
+                if part.primary_dir.is_none() {
+                    part.primary_dir = Some(family.dir.clone());
+                }
+            }
+        }
+    }
+
+    part.kept_targets.sort();
+    part.kept_targets.dedup();
+    part.old_targets.sort();
+    part.old_targets.dedup();
+    part
+}
+
+/// Compute exact exclusive closure for old user/home-manager generations reusing the already-loaded
+/// `NixDbGraph` (zero extra SQLite reads!) or `compute_exclusive_closure_paths` CLI fallback,
+/// emitting a strictly report-only `nix_old_user_generations` item whenever `>= 1` old generation exists.
+#[allow(clippy::too_many_arguments)]
+fn inspect_old_user_generations_from_partition(
+    part: &UserGenerationsPartition,
+    other_live_roots: &[String],
+    keep_generations: usize,
+    min_age_days: u64,
+    keep_derivations: bool,
+    keep_outputs: bool,
+    timeout: Duration,
+    db_graph: Option<&NixDbGraph>,
+    next_id: &mut usize,
+) -> std::result::Result<Option<CollectorItem>, String> {
+    if part.old_gen_count == 0 {
+        return Ok(None);
+    }
+
+    let mut keep_roots: Vec<String> = other_live_roots.to_vec();
+    keep_roots.extend(part.kept_targets.iter().cloned());
+    keep_roots.sort();
+    keep_roots.dedup();
+
+    let (exclusive_paths, exclusive_bytes) = if let Some(graph) = db_graph {
+        let keep_mask = graph.closure_mask_with_flags(&keep_roots, keep_derivations, keep_outputs);
+        let mut visited = vec![false; graph.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        graph.exclusive_bytes_against_with_scratch(
+            &part.old_targets,
+            &keep_mask,
+            true,
+            &mut visited,
+            &mut touched,
+            &mut stack,
+        )
+    } else {
+        let nix_store_bin = resolve_nix_store_bin();
+        let existing_keep: Vec<String> = keep_roots
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .cloned()
+            .collect();
+        let existing_old: Vec<String> = part
+            .old_targets
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .cloned()
+            .collect();
+        if existing_old.is_empty() {
+            (0, 0)
+        } else {
+            let keep_closure = if existing_keep.is_empty() {
+                HashSet::new()
+            } else {
+                query_requisites(&nix_store_bin, &existing_keep, timeout)?
+            };
+            let old_closure = query_requisites(&nix_store_bin, &existing_old, timeout)?;
+            let exclusive = compute_exclusive_closure_paths(&old_closure, &keep_closure);
+            let bytes = if exclusive.is_empty() {
+                0
+            } else {
+                query_store_paths_size(&nix_store_bin, &exclusive, timeout)
+            };
+            (exclusive.len(), bytes)
+        }
+    };
+
+    let has_hm = part
+        .old_counts_by_kind
+        .contains_key(&UserProfileKind::HomeManager);
+    let has_user = part
+        .old_counts_by_kind
+        .contains_key(&UserProfileKind::UserProfile);
+
+    let profile_parts: Vec<String> = part
+        .old_counts_by_kind
+        .iter()
+        .map(|(k, count)| format!("{} ({})", k.label(), count))
+        .collect();
+    let profile_desc = profile_parts.join(", ");
+
+    let safe_cmd = match (has_hm, has_user) {
+        (true, true) => format!(
+            "home-manager expire-generations \"-{} days\" && nix-env --delete-generations +{}",
+            min_age_days, keep_generations
+        ),
+        (true, false) => format!("home-manager expire-generations \"-{} days\"", min_age_days),
+        (false, true) | (false, false) => {
+            format!("nix-env --delete-generations +{}", keep_generations)
+        }
+    };
+
+    Ok(Some(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "nix_store".into(),
+        kind: "nix_old_user_generations".into(),
+        label: format!(
+            "Old Nix user generations [{}] ({} old gen(s), {} exclusive store paths; run `{}`)",
+            profile_desc, part.old_gen_count, exclusive_paths, safe_cmd
+        ),
+        path: part.primary_dir.clone(),
+        size_bytes: exclusive_bytes,
+        reclaimable_bytes: exclusive_bytes,
+        idle_hours: None,
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![format!(
+            "report-only: prune old user/home-manager generations explicitly (`{}` + `nix-store --gc`)",
+            safe_cmd
+        )],
+    }))
 }
 
 fn collect_links_in_dir(dir: &Path, prefix: &str) -> Vec<GenLink> {
@@ -1159,16 +1696,18 @@ fn collect_links_in_dir(dir: &Path, prefix: &str) -> Vec<GenLink> {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let Ok(target) = std::fs::canonicalize(&p) else {
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(store_root) = resolve_symlink_to_store_root(&p) else {
             continue;
         };
-        if target.starts_with("/nix/store/") {
-            out.push(GenLink {
-                num,
-                mtime_secs: meta.mtime(),
-                store_target: target,
-            });
-        }
+        out.push(GenLink {
+            num,
+            mtime_secs: meta.mtime(),
+            link_path: p,
+            store_target: PathBuf::from(store_root),
+        });
     }
     // Sort newest generation first.
     out.sort_by(|a, b| b.num.cmp(&a.num));
@@ -1495,7 +2034,9 @@ fn inspect_auto_gcroots_in_dir(
             continue;
         }
         let s = target.to_string_lossy();
-        if s.starts_with("/nix/var/nix/profiles/") {
+        if s.starts_with("/nix/var/nix/profiles/")
+            || s.contains("/.local/state/nix/profiles/")
+        {
             continue;
         }
         let resolved_store_path = std::fs::canonicalize(&target)
@@ -2122,6 +2663,7 @@ mod tests {
             db_wal_mtime: 0,
             db_wal_size: 0,
             profiles_mtime: 1_700_000_001,
+            user_profiles_mtimes: vec![("xdg_profiles".into(), 1_700_000_001)],
             gcroots_auto_mtime: 1_700_000_002,
             nix_conf_mtime: 1_700_000_003,
             nix_conf_size: 128,
@@ -2239,6 +2781,14 @@ mod tests {
             load_cached_nix_store_envelope(state_dir, &tr_changed, &[], t0 + 10, true).is_none()
         );
 
+        let mut user_prof_changed = fp.clone();
+        user_prof_changed.user_profiles_mtimes = vec![("xdg_profiles".into(), 1_700_000_999)];
+        assert!(
+            load_cached_nix_store_envelope(state_dir, &user_prof_changed, &[], t0 + 10, true)
+                .is_none(),
+            "user profile dir mtime change must bust nix_store_report_cache"
+        );
+
         let mut busy = fp;
         busy.nix_busy = true;
         assert!(load_cached_nix_store_report(state_dir, &busy, &[], t0 + 10, &mut id2).is_none());
@@ -2272,5 +2822,251 @@ mod tests {
         ];
         assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) }, 0);
         assert!(!has_active_nix_build_tmp_in(tmp.path(), now_ts));
+    }
+
+    #[test]
+    fn detector_8b_discovers_user_home_manager_and_profile_generations_with_exact_exclusive_closure()
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let db_path = root.join("db.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (
+                id integer primary key autoincrement not null,
+                path text unique not null,
+                hash text not null,
+                registrationTime integer not null,
+                deriver text,
+                narSize integer
+            );
+            CREATE TABLE Refs (
+                referrer integer not null,
+                reference integer not null,
+                primary key (referrer, reference)
+            );",
+        )
+        .unwrap();
+
+        // Store graph:
+        //  1: glibc (shared by everything: 1_000)
+        //  2: sys-current (live system root: 500) -> refs glibc
+        //  3: hm-gen-1 (rolled-back ACTIVE home-manager gen: 600) -> refs glibc, hm-active-dep (4: 2_000)
+        //  5: hm-gen-2 (OLD home-manager gen: 700) -> refs glibc, hm-old-dep (6: 8_000)
+        //  7: hm-gen-3 (kept newest home-manager gen: 800) -> refs glibc
+        //  8: prof-gen-1 (OLD user-profile gen: 900) -> refs glibc, prof-old-dep (9: 4_000)
+        // 10: prof-gen-2 (kept newest user-profile gen: 1_000) -> refs glibc
+        // 11: hm-gen-old-pinned (OLD gen ALSO pinned by another auto gcroot: 5_000) -> refs glibc
+        let rows: &[(i64, &str, i64)] = &[
+            (1, "/nix/store/0001-glibc", 1_000),
+            (2, "/nix/store/0002-sys-current", 500),
+            (3, "/nix/store/0003-hm-gen-1-active", 600),
+            (4, "/nix/store/0004-hm-active-dep", 2_000),
+            (5, "/nix/store/0005-hm-gen-2-old", 700),
+            (6, "/nix/store/0006-hm-old-dep", 8_000),
+            (7, "/nix/store/0007-hm-gen-3-new", 800),
+            (8, "/nix/store/0008-prof-gen-1-old", 900),
+            (9, "/nix/store/0009-prof-old-dep", 4_000),
+            (10, "/nix/store/0010-prof-gen-2-new", 1_000),
+            (11, "/nix/store/0011-hm-gen-old-pinned", 5_000),
+        ];
+        for &(id, path, size) in rows {
+            conn.execute(
+                "INSERT INTO ValidPaths (id, path, hash, registrationTime, narSize) VALUES (?1, ?2, 'sha256:0', 1700000000, ?3)",
+                rusqlite::params![id, path, size],
+            )
+            .unwrap();
+        }
+        for &(u, v) in &[
+            (2i64, 1i64),
+            (3, 1),
+            (3, 4),
+            (5, 1),
+            (5, 6),
+            (7, 1),
+            (8, 1),
+            (8, 9),
+            (10, 1),
+            (11, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                rusqlite::params![u, v],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let graph = NixDbGraph::load(&db_path).unwrap();
+
+        let xdg_profiles = root.join("home/.local/state/nix/profiles");
+        let per_user = root.join("nix/var/nix/profiles/per-user/alice");
+        let gcroots_auto = root.join("nix/var/nix/gcroots/auto");
+        let ws = root.join("workspace");
+        for d in [&xdg_profiles, &per_user, &gcroots_auto, &ws] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(30)).timestamp();
+        let fresh_ts = (now - chrono::Duration::days(2)).timestamp();
+
+        let set_symlink_mtime = |p: &Path, ts: i64| {
+            let cpath = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: ts as libc::time_t,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: ts as libc::time_t,
+                    tv_nsec: 0,
+                },
+            ];
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    cpath.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(rc, 0, "utimensat failed for {}", p.display());
+        };
+
+        // Home-Manager generations in XDG profiles:
+        // - home-manager-1-link (old, 30d) -> ACTIVE rollback target! MUST be preserved!
+        // - home-manager-2-link (old, 30d) -> exclusive old generation (700 + 8_000 = 8_700)
+        // - home-manager-3-link (old, 30d) -> ALSO pinned by workspace/result gcroot (0 exclusive bytes!)
+        // - home-manager-4-link (fresh, 2d) -> kept newest!
+        let hm1 = xdg_profiles.join("home-manager-1-link");
+        let hm2 = xdg_profiles.join("home-manager-2-link");
+        let hm3 = xdg_profiles.join("home-manager-3-link");
+        let hm4 = xdg_profiles.join("home-manager-4-link");
+        symlink("/nix/store/0003-hm-gen-1-active", &hm1).unwrap();
+        symlink("/nix/store/0005-hm-gen-2-old", &hm2).unwrap();
+        symlink("/nix/store/0011-hm-gen-old-pinned", &hm3).unwrap();
+        symlink("/nix/store/0007-hm-gen-3-new", &hm4).unwrap();
+        set_symlink_mtime(&hm1, old_ts);
+        set_symlink_mtime(&hm2, old_ts);
+        set_symlink_mtime(&hm3, old_ts);
+        set_symlink_mtime(&hm4, fresh_ts);
+        // Active `home-manager` symlink rolled back to gen 1!
+        symlink("home-manager-1-link", xdg_profiles.join("home-manager")).unwrap();
+
+        // Simulate indirect auto-gcroot pointing to hm2 (MUST NOT self-pin hm2!).
+        symlink(&hm2, gcroots_auto.join("auto-hm2")).unwrap();
+        // Simulate unrelated workspace result pinning hm3 (MUST subtract hm3 from exclusive bytes!).
+        let ws_res = ws.join("result");
+        symlink("/nix/store/0011-hm-gen-old-pinned", &ws_res).unwrap();
+        symlink(&ws_res, gcroots_auto.join("auto-ws-result")).unwrap();
+
+        // Per-user legacy profile generations in `/nix/var/nix/profiles/per-user/alice`:
+        // - profile-1-link (old, 30d) -> exclusive old generation (900 + 4_000 = 4_900)
+        // - profile-2-link (fresh, 2d) -> kept newest + active!
+        let p1 = per_user.join("profile-1-link");
+        let p2 = per_user.join("profile-2-link");
+        symlink("/nix/store/0008-prof-gen-1-old", &p1).unwrap();
+        symlink("/nix/store/0010-prof-gen-2-new", &p2).unwrap();
+        set_symlink_mtime(&p1, old_ts);
+        set_symlink_mtime(&p2, fresh_ts);
+        symlink("profile-2-link", per_user.join("profile")).unwrap();
+
+        let user_families =
+            collect_user_profile_families_in(&xdg_profiles, Some(&per_user), None);
+        assert_eq!(user_families.len(), 2);
+
+        // Keep newest 1 generation + active symlink + min_age_days = 14:
+        // Old gens: hm2, hm3 (2 home-manager), p1 (1 user-profile) -> 3 old gens total!
+        let part = partition_user_profile_generations(&user_families, now, 1, 14);
+        assert_eq!(part.old_gen_count, 3);
+        assert_eq!(
+            part.old_counts_by_kind.get(&UserProfileKind::HomeManager),
+            Some(&2)
+        );
+        assert_eq!(
+            part.old_counts_by_kind.get(&UserProfileKind::UserProfile),
+            Some(&1)
+        );
+        assert!(
+            part.kept_targets
+                .contains(&"/nix/store/0003-hm-gen-1-active".to_string()),
+            "active rollback home-manager gen 1 must be preserved"
+        );
+
+        // Collect all other live roots excluding the selected old user generation symlinks,
+        // plus live system root `/nix/store/0002-sys-current`.
+        let walk_dirs = [
+            gcroots_auto.as_path(),
+            xdg_profiles.as_path(),
+            per_user.as_path(),
+        ];
+        let mut other_live_roots = collect_gc_roots_from_paths_excluding(
+            &walk_dirs,
+            &[],
+            None,
+            &part.old_link_paths,
+        );
+        other_live_roots.push("/nix/store/0002-sys-current".to_string());
+
+        let mut next_id = 1usize;
+        let item = inspect_old_user_generations_from_partition(
+            &part,
+            &other_live_roots,
+            5,
+            14,
+            true,
+            false,
+            Duration::from_secs(5),
+            Some(&graph),
+            &mut next_id,
+        )
+        .expect("exclusive closure computation should succeed")
+        .expect("expected nix_old_user_generations item");
+
+        assert_eq!(item.kind, "nix_old_user_generations");
+        assert!(!item.eligible);
+        assert_eq!(item.action, crate::config::CollectorAction::Report);
+        assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        // Exact exclusive bytes:
+        //   hm2 (700) + hm-old-dep (8_000) + p1 (900) + prof-old-dep (4_000) = 13_600!
+        //   - glibc (1_000) subtracted (shared with sys-current & kept gens)
+        //   - hm1 active rollback (600 + 2_000) preserved!
+        //   - hm3 (5_000) subtracted (pinned by workspace/result gcroot!)
+        assert_eq!(item.size_bytes, 13_600);
+        assert!(item.label.contains("home-manager (2)"));
+        assert!(item.label.contains("user-profile (1)"));
+        assert!(item.label.contains("home-manager expire-generations \"-14 days\""));
+        assert!(item.label.contains("nix-env --delete-generations +5"));
+
+        // Even when exclusive bytes == 0 (all old gens pinned by another root), >= 1 old gen
+        // MUST STILL emit strictly report-only `nix_old_user_generations`!
+        let mut all_pinned_roots = other_live_roots.clone();
+        all_pinned_roots.push("/nix/store/0005-hm-gen-2-old".to_string());
+        all_pinned_roots.push("/nix/store/0008-prof-gen-1-old".to_string());
+        let item_zero = inspect_old_user_generations_from_partition(
+            &part,
+            &all_pinned_roots,
+            5,
+            14,
+            true,
+            false,
+            Duration::from_secs(5),
+            Some(&graph),
+            &mut next_id,
+        )
+        .unwrap()
+        .expect("must still emit nix_old_user_generations when old_gen_count >= 1 even at 0 exclusive bytes");
+        assert_eq!(item_zero.kind, "nix_old_user_generations");
+        assert_eq!(item_zero.size_bytes, 0);
+        assert!(!item_zero.eligible);
+
+        // User profile dir mtime helper captures both xdg_profiles and per_user dir mtimes!
+        let mtimes_before = capture_user_profiles_mtimes_in(&xdg_profiles, Some(&per_user), None);
+        assert!(mtimes_before.iter().any(|(k, _)| k == "xdg_profiles"));
+        assert!(mtimes_before.iter().any(|(k, _)| k == "per_user_profiles"));
     }
 }

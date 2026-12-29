@@ -8,11 +8,94 @@ use crate::fs::{
     DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
     measure_directory_cached_with_delta,
 };
+use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use std::os::unix::fs::MetadataExt;
+use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Minimum size (512 MiB) for emitting a dedicated `vm_suspended_ram` item for suspended VM memory dumps.
+const SUSPENDED_RAM_MIN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum size (1 GiB) for inspecting VM disk files for physical vs logical/virtual bloat.
+const VM_DISK_INSPECT_MIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Minimum allocated size (10 GiB) before annotating a VM item with disk compaction hints.
+const VM_DISK_COMPACT_HINT_MIN_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Maximum directory depth scanned inside each discovered VM bundle/directory.
+/// Depth 3 covers `Windows 11.pvm/*.mem` (1), `Windows 11.pvm/*.hdd/*.hds` (2),
+/// `*.utm/Data/*.qcow2` (2), `Docker/Data/vms/0/data/Docker.raw` (3), and `~/.colima/_lima/<vm>/diffdisk` (3).
+const VM_INSPECT_MAX_DEPTH: usize = 3;
+
+/// Upper bound on entries visited during per-VM-bundle inspection so anomalous directories never stall scans.
+const VM_INSPECT_MAX_ENTRIES: usize = 512;
+
+/// Cold TTL (15 minutes) for per-VM inspection KV cache when validated by `(dev, top_mtime, top_ctime)`.
+const VM_INSPECT_COLD_TTL_SECS: i64 = 900;
+
+/// QCOW2 image magic bytes (`"QFI\xfb"`).
+const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
+
+/// File extensions treated as suspended VM RAM dumps (case-insensitive, without leading dot).
+const SUSPENDED_RAM_EXTENSIONS: &[&str] = &["mem", "vmem", "sav", "vmss"];
+
+/// File extensions treated as VM disk images (case-insensitive, without leading dot).
+const VM_DISK_EXTENSIONS: &[&str] = &["qcow2", "raw", "img", "hds", "vmdk", "vhdx"];
+
+#[derive(Debug, Clone, Copy)]
+struct VmInspectThresholds {
+    ram_min_bytes: u64,
+    disk_min_bytes: u64,
+    compact_hint_min_bytes: u64,
+}
+
+impl Default for VmInspectThresholds {
+    fn default() -> Self {
+        Self {
+            ram_min_bytes: SUSPENDED_RAM_MIN_BYTES,
+            disk_min_bytes: VM_DISK_INSPECT_MIN_BYTES,
+            compact_hint_min_bytes: VM_DISK_COMPACT_HINT_MIN_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Qcow2HeaderInfo {
+    version: u32,
+    virtual_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SuspendedRamFile {
+    path: PathBuf,
+    name: String,
+    size_bytes: u64,
+    mtime: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VmDiskInfo {
+    path: PathBuf,
+    name: String,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    qcow2: Option<Qcow2HeaderInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedVmDirInspection {
+    dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    ram_min_bytes: u64,
+    disk_min_bytes: u64,
+    ram_dumps: Vec<SuspendedRamFile>,
+    disks: Vec<VmDiskInfo>,
+}
 
 #[derive(Debug, Deserialize)]
 struct RootTelemetryEntry {
@@ -64,6 +147,29 @@ pub fn collect_with_delta_in_home(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_delta_in_home_with_thresholds(
+        cfg,
+        home_override,
+        now,
+        proc_snap,
+        dir_cache,
+        delta,
+        VmInspectThresholds::default(),
+        next_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_with_delta_in_home_with_thresholds(
+    cfg: &VmStorageCollectorConfig,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    thresholds: VmInspectThresholds,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details = Vec::new();
@@ -82,6 +188,7 @@ pub fn collect_with_delta_in_home(
             proc_snap,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
             true,
@@ -103,6 +210,7 @@ pub fn collect_with_delta_in_home(
             proc_snap,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
             false,
@@ -127,6 +235,7 @@ pub fn collect_with_delta_in_home(
             proc_snap,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
             false,
@@ -151,6 +260,7 @@ pub fn collect_with_delta_in_home(
             now,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
         ) {
@@ -173,6 +283,7 @@ pub fn collect_with_delta_in_home(
             now,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
         ) {
@@ -192,6 +303,7 @@ pub fn collect_with_delta_in_home(
             now,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
         ) {
@@ -211,6 +323,7 @@ pub fn collect_with_delta_in_home(
             now,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
         ) {
@@ -231,6 +344,7 @@ pub fn collect_with_delta_in_home(
                 now,
                 dir_cache,
                 delta,
+                thresholds,
                 next_id,
                 &mut items,
             );
@@ -250,6 +364,7 @@ pub fn collect_with_delta_in_home(
             now,
             dir_cache,
             delta,
+            thresholds,
             next_id,
             &mut items,
         );
@@ -342,7 +457,20 @@ pub fn collect_with_delta_in_home(
         }
     }
 
-    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    let suspended_ram_count = items
+        .iter()
+        .filter(|i| i.kind == "vm_suspended_ram")
+        .count();
+    if suspended_ram_count > 0 {
+        details.push(format!("suspended_ram={}", suspended_ram_count));
+    }
+
+    items.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
     CollectorReport {
@@ -374,6 +502,359 @@ fn resolve_home_path(raw: &str, home_override: Option<&Path>) -> PathBuf {
     }
 }
 
+fn is_suspended_ram_name(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    SUSPENDED_RAM_EXTENSIONS
+        .iter()
+        .any(|target| ext.eq_ignore_ascii_case(target))
+}
+
+fn is_vm_disk_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("diffdisk") || name.eq_ignore_ascii_case("Docker.raw") {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    VM_DISK_EXTENSIONS
+        .iter()
+        .any(|target| ext.eq_ignore_ascii_case(target))
+}
+
+fn should_peek_qcow2(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("diffdisk") {
+        return true;
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("qcow2"))
+}
+
+/// Strictly read-only (`O_NOFOLLOW | O_CLOEXEC`) 32-byte QCOW2 header inspection.
+fn peek_qcow2_header(path: &Path) -> Option<Qcow2HeaderInfo> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let mut hdr = [0u8; 32];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != QCOW2_MAGIC {
+        return None;
+    }
+    let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let virtual_size = u64::from_be_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
+    Some(Qcow2HeaderInfo {
+        version,
+        virtual_size,
+    })
+}
+
+fn file_dir_accounting_bytes(meta: &std::fs::Metadata) -> u64 {
+    let alloc = meta.blocks().saturating_mul(512);
+    if alloc > 0 && alloc < meta.len() {
+        alloc
+    } else {
+        meta.len()
+    }
+}
+
+fn inspect_vm_disk_file(
+    path: &Path,
+    name: &str,
+    meta: &std::fs::Metadata,
+    thresholds: VmInspectThresholds,
+) -> Option<VmDiskInfo> {
+    let logical_bytes = meta.len();
+    let allocated_bytes = meta.blocks().saturating_mul(512);
+    if logical_bytes < thresholds.disk_min_bytes && allocated_bytes < thresholds.disk_min_bytes {
+        return None;
+    }
+    let qcow2 = if should_peek_qcow2(name) {
+        peek_qcow2_header(path)
+    } else {
+        None
+    };
+    Some(VmDiskInfo {
+        path: path.to_path_buf(),
+        name: name.to_string(),
+        logical_bytes,
+        allocated_bytes,
+        qcow2,
+    })
+}
+
+fn format_disk_size_summary(disk: &VmDiskInfo) -> String {
+    if let Some(q) = disk.qcow2 {
+        format!(
+            "{} (alloc {}, logical {}, qcow2 v{} virtual {})",
+            disk.name,
+            format_bytes(disk.allocated_bytes),
+            format_bytes(disk.logical_bytes),
+            q.version,
+            format_bytes(q.virtual_size)
+        )
+    } else {
+        format!(
+            "{} (alloc {}, logical {})",
+            disk.name,
+            format_bytes(disk.allocated_bytes),
+            format_bytes(disk.logical_bytes)
+        )
+    }
+}
+
+fn disk_compaction_hint(disk: &VmDiskInfo, vm_kind: &str) -> String {
+    let lower_name = disk.name.to_ascii_lowercase();
+    if lower_name.ends_with(".hds") || vm_kind == "parallels_vm" {
+        let hdd_target = disk
+            .path
+            .parent()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".hdd"))
+            })
+            .unwrap_or(disk.path.as_path());
+        return format!(
+            "compaction hint (uncompacted {}): shut down Parallels VM and run `prl_disk_tool compact --hdd '{}'`",
+            format_disk_size_summary(disk),
+            hdd_target.display()
+        );
+    }
+    if lower_name == "docker.raw" || vm_kind == "docker_desktop_vms" {
+        return format!(
+            "compaction hint (uncompacted {}): run `docker system prune` and compact Docker.raw in Docker Desktop Settings -> Resources -> Disk image size",
+            format_disk_size_summary(disk)
+        );
+    }
+    if lower_name == "diffdisk" || vm_kind == "lima_vm" || vm_kind == "colima_vms" {
+        return format!(
+            "compaction hint (uncompacted {}): run guest `fstrim` (`limactl shell <vm> sudo fstrim -av`), stop VM, then compact with `qemu-img convert -O qcow2 '{}' '{}.compact'`",
+            format_disk_size_summary(disk),
+            disk.path.display(),
+            disk.path.display()
+        );
+    }
+    if lower_name.ends_with(".qcow2") || disk.qcow2.is_some() {
+        return format!(
+            "compaction hint (uncompacted {}): run guest `fstrim -av`, stop VM, then compact with `qemu-img convert -O qcow2 '{}' '{}.compact'`",
+            format_disk_size_summary(disk),
+            disk.path.display(),
+            disk.path.display()
+        );
+    }
+    format!(
+        "compaction hint (uncompacted {}): stop VM and run guest `fstrim -av` or host-native disk compaction",
+        format_disk_size_summary(disk)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_vm_dir_cached(
+    dir: &Path,
+    expected_dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    now_ts: i64,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    thresholds: VmInspectThresholds,
+) -> (Vec<SuspendedRamFile>, Vec<VmDiskInfo>) {
+    let cache_key = format!("vm_inspect:{}", dir.to_string_lossy());
+    let subtree_clean =
+        delta.is_some_and(|d| d.is_subtree_clean(dir) && !d.requires_meta_check_for(dir));
+    let delta_known_dirty = delta.is_some_and(|d| {
+        d.available && !d.is_untracked_subtree(dir) && !d.is_subtree_clean(dir)
+    });
+
+    if subtree_clean
+        && let Some(dc) = dir_cache
+        && let Some(raw) = dc.get_kv(&cache_key, RADAR_DIR_CACHE_TTL_SECS, now_ts)
+        && let Ok(cached) = serde_json::from_str::<CachedVmDirInspection>(&raw)
+        && cached.ram_min_bytes == thresholds.ram_min_bytes
+        && cached.disk_min_bytes == thresholds.disk_min_bytes
+    {
+        return (cached.ram_dumps, cached.disks);
+    }
+
+    if !delta_known_dirty
+        && let Some(dc) = dir_cache
+        && let Some(raw) = dc.get_kv(&cache_key, VM_INSPECT_COLD_TTL_SECS, now_ts)
+        && let Ok(cached) = serde_json::from_str::<CachedVmDirInspection>(&raw)
+        && cached.dev == expected_dev
+        && cached.top_mtime == top_mtime
+        && cached.top_ctime == top_ctime
+        && cached.ram_min_bytes == thresholds.ram_min_bytes
+        && cached.disk_min_bytes == thresholds.disk_min_bytes
+    {
+        return (cached.ram_dumps, cached.disks);
+    }
+
+    let mut ram_dumps = Vec::new();
+    let mut disks = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > VM_INSPECT_MAX_ENTRIES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let p = entry.path();
+            if ft.is_file() {
+                let is_ram = is_suspended_ram_name(&name);
+                let is_disk = !is_ram && is_vm_disk_name(&name);
+                if !is_ram && !is_disk {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                    continue;
+                }
+                if is_ram {
+                    let ram_bytes = file_dir_accounting_bytes(&meta);
+                    if ram_bytes >= thresholds.ram_min_bytes {
+                        ram_dumps.push(SuspendedRamFile {
+                            path: p,
+                            name,
+                            size_bytes: ram_bytes,
+                            mtime: meta.mtime(),
+                        });
+                    }
+                } else if is_disk
+                    && let Some(disk_info) = inspect_vm_disk_file(&p, &name, &meta, thresholds)
+                {
+                    disks.push(disk_info);
+                }
+            } else if ft.is_dir() && depth + 1 < VM_INSPECT_MAX_DEPTH {
+                if name == ".git" {
+                    continue;
+                }
+                let Ok(dm) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !dm.is_dir() || dm.file_type().is_symlink() || dm.dev() != expected_dev {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            }
+        }
+        if visited > VM_INSPECT_MAX_ENTRIES {
+            break;
+        }
+    }
+
+    ram_dumps.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    disks.sort_by(|a, b| {
+        b.allocated_bytes
+            .cmp(&a.allocated_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    if let Some(dc) = dir_cache {
+        let payload = CachedVmDirInspection {
+            dev: expected_dev,
+            top_mtime,
+            top_ctime,
+            ram_min_bytes: thresholds.ram_min_bytes,
+            disk_min_bytes: thresholds.disk_min_bytes,
+            ram_dumps: ram_dumps.clone(),
+            disks: disks.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            dc.put_kv(&cache_key, json, now_ts);
+        }
+    }
+
+    (ram_dumps, disks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_suspended_ram_and_annotate_disks(
+    parent_name: &str,
+    vm_kind: &str,
+    ram_dumps: &[SuspendedRamFile],
+    disks: &[VmDiskInfo],
+    thresholds: VmInspectThresholds,
+    now_ts: i64,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+    label: &mut String,
+    block_reasons: &mut Vec<String>,
+) -> u64 {
+    let mut emitted_ram_bytes = 0u64;
+    for ram in ram_dumps {
+        let ram_idle = ((now_ts - ram.mtime).max(0) as f64) / 3600.0;
+        out.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "vm_storage".into(),
+            kind: "vm_suspended_ram".into(),
+            label: format!(
+                "Suspended VM RAM dump ({}): {} ({}) (report-only)",
+                parent_name,
+                ram.name,
+                format_bytes(ram.size_bytes)
+            ),
+            path: Some(ram.path.clone()),
+            size_bytes: ram.size_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(ram_idle),
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: suspended VM RAM dump; shut down VM cleanly instead of suspending to reclaim"
+                    .into(),
+            ],
+        });
+        emitted_ram_bytes = emitted_ram_bytes.saturating_add(ram.size_bytes);
+    }
+
+    if emitted_ram_bytes > 0 {
+        label.push_str(&format!(
+            " (excl. {} suspended RAM)",
+            format_bytes(emitted_ram_bytes)
+        ));
+    }
+
+    let uncompacted: Vec<&VmDiskInfo> = disks
+        .iter()
+        .filter(|d| d.allocated_bytes >= thresholds.compact_hint_min_bytes)
+        .collect();
+    if let Some(largest) = uncompacted.first() {
+        label.push_str(&format!(
+            " [uncompacted disk: {}]",
+            format_disk_size_summary(largest)
+        ));
+    }
+    for disk in uncompacted.iter().take(3) {
+        block_reasons.push(disk_compaction_hint(disk, vm_kind));
+    }
+
+    emitted_ram_bytes
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_single_vm_dir(
     dir: &Path,
@@ -384,6 +865,7 @@ fn scan_single_vm_dir(
     now: DateTime<Utc>,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
+    thresholds: VmInspectThresholds,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
@@ -408,20 +890,51 @@ fn scan_single_vm_dir(
         return false;
     }
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-    out.push(CollectorItem {
-        id: next_collector_id(next_id),
-        collector: "vm_storage".into(),
-        kind: kind.into(),
-        label: label.into(),
-        path: Some(dir.to_path_buf()),
-        size_bytes: stats.total_bytes,
-        reclaimable_bytes: 0,
-        idle_hours: Some(idle_hours),
-        eligible: false,
-        action: CollectorAction::Report,
-        prune_op: CollectorPruneOp::None,
-        block_reasons: vec![block_reason.into()],
-    });
+    let parent_name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| kind.to_string());
+    let (ram_dumps, disks) = inspect_vm_dir_cached(
+        dir,
+        meta.dev(),
+        meta.mtime(),
+        meta.ctime(),
+        now.timestamp(),
+        dir_cache,
+        delta,
+        thresholds,
+    );
+    let mut final_label = label.to_string();
+    let mut block_reasons = vec![block_reason.to_string()];
+    let emitted_ram_bytes = emit_suspended_ram_and_annotate_disks(
+        &parent_name,
+        kind,
+        &ram_dumps,
+        &disks,
+        thresholds,
+        now.timestamp(),
+        next_id,
+        out,
+        &mut final_label,
+        &mut block_reasons,
+    );
+    let adjusted_bytes = stats.total_bytes.saturating_sub(emitted_ram_bytes);
+    if adjusted_bytes > 0 {
+        out.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "vm_storage".into(),
+            kind: kind.into(),
+            label: final_label,
+            path: Some(dir.to_path_buf()),
+            size_bytes: adjusted_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons,
+        });
+    }
     true
 }
 
@@ -435,6 +948,7 @@ fn scan_vm_children(
     proc_snap: &ProcessSnapshot,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
+    thresholds: VmInspectThresholds,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
     check_lima_pid: bool,
@@ -479,32 +993,59 @@ fn scan_vm_children(
         }
         let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
         let running = if check_lima_pid {
-            p.join("ha.pid").is_file() || proc_snap.check_path(&p).state != crate::detectors::ActivityState::Idle
+            p.join("ha.pid").is_file()
+                || proc_snap.check_path(&p).state != crate::detectors::ActivityState::Idle
         } else {
             proc_snap.check_path(&p).state != crate::detectors::ActivityState::Idle
         };
-        out.push(CollectorItem {
-            id: next_collector_id(next_id),
-            collector: "vm_storage".into(),
-            kind: kind.into(),
-            label: format!(
-                "{}: {} ({})",
-                prefix,
-                name,
-                if running { "running" } else { "stopped" }
-            ),
-            path: Some(p),
-            size_bytes: stats.total_bytes,
-            reclaimable_bytes: 0,
-            idle_hours: Some(idle_hours),
-            eligible: false,
-            action: CollectorAction::Report,
-            prune_op: CollectorPruneOp::None,
-            block_reasons: vec![
-                "VM disks are report-only; delete/compact explicitly with limactl/Parallels/UTM"
-                    .into(),
-            ],
-        });
+        let (ram_dumps, disks) = inspect_vm_dir_cached(
+            &p,
+            expected_dev,
+            meta.mtime(),
+            meta.ctime(),
+            now.timestamp(),
+            dir_cache,
+            delta,
+            thresholds,
+        );
+        let mut label = format!(
+            "{}: {} ({})",
+            prefix,
+            name,
+            if running { "running" } else { "stopped" }
+        );
+        let mut block_reasons = vec![
+            "VM disks are report-only; delete/compact explicitly with limactl/Parallels/UTM".into(),
+        ];
+        let emitted_ram_bytes = emit_suspended_ram_and_annotate_disks(
+            &name,
+            kind,
+            &ram_dumps,
+            &disks,
+            thresholds,
+            now.timestamp(),
+            next_id,
+            out,
+            &mut label,
+            &mut block_reasons,
+        );
+        let adjusted_bytes = stats.total_bytes.saturating_sub(emitted_ram_bytes);
+        if adjusted_bytes > 0 {
+            out.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "vm_storage".into(),
+                kind: kind.into(),
+                label,
+                path: Some(p),
+                size_bytes: adjusted_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons,
+            });
+        }
         count += 1;
     }
 
@@ -520,6 +1061,7 @@ fn scan_vm_entries_or_files(
     now: DateTime<Utc>,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
+    thresholds: VmInspectThresholds,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
@@ -547,14 +1089,69 @@ fn scan_vm_entries_or_files(
         if meta.file_type().is_symlink() || meta.dev() != expected_dev {
             continue;
         }
-        let (size_bytes, mtime) = if meta.is_file() {
-            let alloc = meta.blocks().saturating_mul(512);
-            let b = if alloc > 0 && alloc < meta.len() {
-                alloc
-            } else {
-                meta.len()
-            };
-            (b, meta.mtime())
+        if meta.is_file() {
+            let size_bytes = file_dir_accounting_bytes(&meta);
+            let idle_hours = ((now.timestamp() - meta.mtime()).max(0) as f64) / 3600.0;
+            if is_suspended_ram_name(&name) && size_bytes >= thresholds.ram_min_bytes {
+                let parent_name = base
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| prefix.to_string());
+                out.push(CollectorItem {
+                    id: next_collector_id(next_id),
+                    collector: "vm_storage".into(),
+                    kind: "vm_suspended_ram".into(),
+                    label: format!(
+                        "Suspended VM RAM dump ({}): {} ({}) (report-only)",
+                        parent_name,
+                        name,
+                        format_bytes(size_bytes)
+                    ),
+                    path: Some(p),
+                    size_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: suspended VM RAM dump; shut down VM cleanly instead of suspending to reclaim"
+                            .into(),
+                    ],
+                });
+                count += 1;
+                continue;
+            }
+            if size_bytes < min_bytes {
+                continue;
+            }
+            let mut label = format!("{}: {}", prefix, name);
+            let mut block_reasons = vec!["VM disk images are report-only".into()];
+            if is_vm_disk_name(&name)
+                && let Some(disk_info) = inspect_vm_disk_file(&p, &name, &meta, thresholds)
+                && disk_info.allocated_bytes >= thresholds.compact_hint_min_bytes
+            {
+                label.push_str(&format!(
+                    " [uncompacted disk: {}]",
+                    format_disk_size_summary(&disk_info)
+                ));
+                block_reasons.push(disk_compaction_hint(&disk_info, kind));
+            }
+            out.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "vm_storage".into(),
+                kind: kind.into(),
+                label,
+                path: Some(p),
+                size_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons,
+            });
+            count += 1;
         } else if meta.is_dir() {
             let Ok(stats) = measure_directory_cached_with_delta(
                 dir_cache,
@@ -567,29 +1164,53 @@ fn scan_vm_entries_or_files(
             ) else {
                 continue;
             };
-            (stats.total_bytes, stats.newest_mtime_secs)
-        } else {
-            continue;
-        };
-        if size_bytes < min_bytes {
-            continue;
+            if stats.total_bytes < min_bytes {
+                continue;
+            }
+            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+            let (ram_dumps, disks) = inspect_vm_dir_cached(
+                &p,
+                expected_dev,
+                meta.mtime(),
+                meta.ctime(),
+                now.timestamp(),
+                dir_cache,
+                delta,
+                thresholds,
+            );
+            let mut label = format!("{}: {}", prefix, name);
+            let mut block_reasons = vec!["VM disk images are report-only".into()];
+            let emitted_ram_bytes = emit_suspended_ram_and_annotate_disks(
+                &name,
+                kind,
+                &ram_dumps,
+                &disks,
+                thresholds,
+                now.timestamp(),
+                next_id,
+                out,
+                &mut label,
+                &mut block_reasons,
+            );
+            let adjusted_bytes = stats.total_bytes.saturating_sub(emitted_ram_bytes);
+            if adjusted_bytes > 0 {
+                out.push(CollectorItem {
+                    id: next_collector_id(next_id),
+                    collector: "vm_storage".into(),
+                    kind: kind.into(),
+                    label,
+                    path: Some(p),
+                    size_bytes: adjusted_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons,
+                });
+            }
+            count += 1;
         }
-        let idle_hours = ((now.timestamp() - mtime).max(0) as f64) / 3600.0;
-        out.push(CollectorItem {
-            id: next_collector_id(next_id),
-            collector: "vm_storage".into(),
-            kind: kind.into(),
-            label: format!("{}: {}", prefix, name),
-            path: Some(p),
-            size_bytes,
-            reclaimable_bytes: 0,
-            idle_hours: Some(idle_hours),
-            eligible: false,
-            action: CollectorAction::Report,
-            prune_op: CollectorPruneOp::None,
-            block_reasons: vec!["VM disk images are report-only".into()],
-        });
-        count += 1;
     }
     count
 }
@@ -871,5 +1492,169 @@ mod tests {
         assert_eq!(rep2.items.len(), 4);
         assert_eq!(rep2.total_bytes, rep1.total_bytes);
         assert_eq!(cache.stats(), (3, 3));
+    }
+
+    #[test]
+    fn vm_storage_detects_suspended_ram_without_double_counting_and_parses_qcow2_compaction_hints() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+
+        // 1. Parallels bundle with suspended `.mem` RAM dump + `.hdd/*.hds` disk
+        let pvm_dir = home.join("Parallels/Windows 11.pvm");
+        let hdd_dir = pvm_dir.join("Windows 11-0.hdd");
+        std::fs::create_dir_all(&hdd_dir).unwrap();
+        let ram_bytes = 2 * 1024 * 1024usize;
+        let hds_bytes = 3 * 1024 * 1024usize;
+        let mem_file = pvm_dir.join("{abc-123}.mem");
+        let hds_file = hdd_dir.join("Windows 11-0.hdd.0.{def-456}.hds");
+        std::fs::write(&mem_file, vec![0x11u8; ram_bytes]).unwrap();
+        std::fs::write(&hds_file, vec![0x22u8; hds_bytes]).unwrap();
+
+        // 2. Lima VM with valid QCOW2 v3 header claiming 64 GiB virtual size inside `diffdisk`
+        let lima_dir = home.join(".lima/nix-builder");
+        std::fs::create_dir_all(&lima_dir).unwrap();
+        let diffdisk_bytes = 2_500 * 1024usize;
+        let mut qcow2_buf = vec![0x33u8; diffdisk_bytes];
+        qcow2_buf[0..4].copy_from_slice(b"QFI\xfb");
+        qcow2_buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+        let virtual_size_64g: u64 = 64 * 1024 * 1024 * 1024;
+        qcow2_buf[24..32].copy_from_slice(&virtual_size_64g.to_be_bytes());
+        let diffdisk_path = lima_dir.join("diffdisk");
+        std::fs::write(&diffdisk_path, &qcow2_buf).unwrap();
+
+        // Verify direct QCOW2 header parsing first
+        let hdr = peek_qcow2_header(&diffdisk_path).expect("valid QCOW2 header expected");
+        assert_eq!(hdr.version, 3);
+        assert_eq!(hdr.virtual_size, virtual_size_64g);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let cfg = VmStorageCollectorConfig {
+            enabled: true,
+            min_size_mib: 1,
+            scan_lima: true,
+            scan_parallels: true,
+            scan_utm: false,
+            scan_claude_vm: false,
+            scan_docker_vms: Some(false),
+            scan_orbstack: Some(false),
+            scan_colima: Some(false),
+            scan_user_libvirt: Some(false),
+            ..Default::default()
+        };
+        let thresholds = VmInspectThresholds {
+            ram_min_bytes: 1024 * 1024,
+            disk_min_bytes: 1024 * 1024,
+            compact_hint_min_bytes: 2 * 1024 * 1024,
+        };
+
+        let now = Utc::now();
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta_in_home_with_thresholds(
+            &cfg,
+            Some(&home),
+            now,
+            &proc_snap,
+            Some(&cache),
+            None,
+            thresholds,
+            &mut id1,
+        );
+        assert!(rep1.ok);
+        assert_eq!(rep1.reclaimable_bytes, 0);
+
+        let ram_item = rep1
+            .items
+            .iter()
+            .find(|i| i.kind == "vm_suspended_ram")
+            .expect("missing vm_suspended_ram item");
+        let pvm_item = rep1
+            .items
+            .iter()
+            .find(|i| i.kind == "parallels_vm")
+            .expect("missing parallels_vm item");
+        let lima_item = rep1
+            .items
+            .iter()
+            .find(|i| i.kind == "lima_vm")
+            .expect("missing lima_vm item");
+
+        // Strictly report-only invariants
+        for item in [ram_item, pvm_item, lima_item] {
+            assert!(!item.eligible);
+            assert_eq!(item.action, CollectorAction::Report);
+            assert_eq!(item.reclaimable_bytes, 0);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+
+        // ZERO double-counting: ram_item + pvm_item == exact Parallels bundle bytes (ram + hds)!
+        assert_eq!(ram_item.path.as_deref(), Some(mem_file.as_path()));
+        assert_eq!(ram_item.size_bytes, ram_bytes as u64);
+        assert_eq!(pvm_item.size_bytes, hds_bytes as u64);
+        assert_eq!(
+            ram_item.size_bytes + pvm_item.size_bytes,
+            (ram_bytes + hds_bytes) as u64
+        );
+        assert!(
+            ram_item
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("suspended VM RAM dump")),
+            "unexpected RAM block_reasons: {:?}",
+            ram_item.block_reasons
+        );
+
+        // Compaction hints for Parallels `.hds` and Lima `diffdisk` (with QCOW2 virtual size!)
+        assert!(
+            pvm_item
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("prl_disk_tool compact --hdd")),
+            "missing Parallels compaction hint: {:?}",
+            pvm_item.block_reasons
+        );
+        assert!(
+            lima_item.label.contains("qcow2 v3 virtual 64.00 GiB"),
+            "missing QCOW2 virtual size in Lima label: {}",
+            lima_item.label
+        );
+        assert!(
+            lima_item
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("limactl") && r.contains("qemu-img convert -O qcow2")),
+            "missing Lima compaction hint: {:?}",
+            lima_item.block_reasons
+        );
+
+        // Warm scan with clean kernel delta hits both DirSizeCache and KV vm_inspect cache!
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta_in_home_with_thresholds(
+            &cfg,
+            Some(&home),
+            now,
+            &proc_snap,
+            Some(&cache),
+            Some(&clean_delta),
+            thresholds,
+            &mut id2,
+        );
+        assert_eq!(rep2.items.len(), rep1.items.len());
+        assert_eq!(rep2.total_bytes, rep1.total_bytes);
+        assert_eq!(cache.stats(), (2, 2));
     }
 }

@@ -2122,6 +2122,7 @@ mod tests {
                 enabled: true,
                 min_size_gib: 0,
                 zones: Vec::new(),
+                clusters: Vec::new(),
                 entries: vec![RadarEntry {
                     id: "rad_corpus".into(),
                     zone: "share".into(),
@@ -2257,6 +2258,7 @@ mod tests {
                 enabled: true,
                 min_size_gib: 0,
                 zones: Vec::new(),
+                clusters: Vec::new(),
                 entries: vec![
                     mk("r1", &seq_dir, vec![(".gz", 90_000), (".fq", 5_000), (".txt", 5_000)]),
                     mk("r2", &media_dir, vec![(".mp4", 95_000), (".txt", 5_000)]),
@@ -2361,6 +2363,7 @@ mod tests {
                 enabled: true,
                 min_size_gib: 0,
                 zones: Vec::new(),
+                clusters: Vec::new(),
                 entries: vec![RadarEntry {
                     id: "rad_outer".into(),
                     zone: "share".into(),

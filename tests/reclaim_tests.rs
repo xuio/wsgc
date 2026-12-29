@@ -454,6 +454,7 @@ fn plan_and_apply_cold_compression_respects_ratio_idle_age_and_safety_guards() {
             enabled: true,
             min_size_gib: 0,
             zones: Vec::new(),
+            clusters: Vec::new(),
             entries: vec![
                 make_radar(
                     "rad_0001",
@@ -1030,6 +1031,7 @@ fn compress_cold_detects_already_compressed_files_and_blocks_redundant_recompres
             enabled: true,
             min_size_gib: 0,
             zones: Vec::new(),
+            clusters: Vec::new(),
             entries: vec![RadarEntry {
                 id: "rad_comp_1".into(),
                 zone: "scratch".into(),

@@ -125,12 +125,31 @@ pub struct RadarZoneSummary {
     pub skipped_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarCluster {
+    pub id: String,
+    pub zone: String,
+    pub parent_dir: PathBuf,
+    pub cluster_key: String,
+    pub member_count: usize,
+    pub total_bytes: u64,
+    pub older_reclaimable_hint_bytes: u64,
+    pub keep_latest: usize,
+    pub newest_member: PathBuf,
+    pub older_members: Vec<PathBuf>,
+    #[serde(default)]
+    pub cow_dedup_hint: Option<String>,
+    pub recommendation: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RadarReport {
     pub enabled: bool,
     pub min_size_gib: u64,
     pub zones: Vec<RadarZoneSummary>,
     pub entries: Vec<RadarEntry>,
+    #[serde(default)]
+    pub clusters: Vec<RadarCluster>,
 }
 
 /// Top-down read-only unmanaged bloat radar (uses incremental `DirSizeCache` for cold dirs).
@@ -169,6 +188,7 @@ pub fn scan_radar_cached(
             min_size_gib: cfg.min_size_gib,
             zones: Vec::new(),
             entries: Vec::new(),
+            clusters: Vec::new(),
         };
     }
 
@@ -220,6 +240,7 @@ pub fn scan_radar_with_delta(
             min_size_gib: cfg.min_size_gib,
             zones: Vec::new(),
             entries: Vec::new(),
+            clusters: Vec::new(),
         };
     }
 
@@ -478,53 +499,486 @@ pub fn scan_radar_with_delta(
         entry.id = format!("rad_{:04}", idx + 1);
     }
 
+    let clusters = build_radar_clusters(&entries);
+
     RadarReport {
         enabled: true,
         min_size_gib: cfg.min_size_gib,
         zones: zone_summaries,
         entries,
+        clusters,
     }
 }
 
 /// Strip any radar entries overlapping `covered_paths` (e.g. non-dedup collector paths discovered
-/// concurrently with `scan_radar_with_cache`), then recompute per-zone totals/item counts and
-/// assign deterministic `rad_0001..` IDs.
+/// concurrently with `scan_radar_with_cache`), then recompute per-zone totals/item counts,
+/// assign deterministic `rad_0001..` IDs, and recompute sibling `clusters` purely in-memory.
 pub fn filter_radar_covered_paths(report: &mut RadarReport, covered_paths: &[PathBuf]) {
-    if !report.enabled || covered_paths.is_empty() {
+    if !report.enabled {
         return;
     }
 
-    report.entries.retain(|entry| {
-        !covered_paths.iter().any(|k| {
-            k != Path::new("/")
-                && (entry.path == *k || entry.path.starts_with(k) || k.starts_with(&entry.path))
-        })
-    });
+    if !covered_paths.is_empty() {
+        report.entries.retain(|entry| {
+            !covered_paths.iter().any(|k| {
+                k != Path::new("/")
+                    && (entry.path == *k || entry.path.starts_with(k) || k.starts_with(&entry.path))
+            })
+        });
 
-    report.entries.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    for (idx, entry) in report.entries.iter_mut().enumerate() {
-        entry.id = format!("rad_{:04}", idx + 1);
+        report.entries.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for (idx, entry) in report.entries.iter_mut().enumerate() {
+            entry.id = format!("rad_{:04}", idx + 1);
+        }
+
+        for zone in &mut report.zones {
+            if zone.skipped_reason.is_some() {
+                continue;
+            }
+            let mut total_bytes = 0u64;
+            let mut count = 0usize;
+            for entry in &report.entries {
+                if entry.zone == zone.name {
+                    total_bytes = total_bytes.saturating_add(entry.size_bytes);
+                    count += 1;
+                }
+            }
+            zone.total_unmanaged_bytes = total_bytes;
+            zone.item_count = count;
+        }
     }
 
-    for zone in &mut report.zones {
-        if zone.skipped_reason.is_some() {
-            continue;
+    report.clusters = build_radar_clusters(&report.entries);
+}
+
+const CLUSTER_GIB: u64 = 1024 * 1024 * 1024;
+const CLUSTER_TWO_ENTRY_MIN_BYTES: u64 = 2 * CLUSTER_GIB;
+const CLUSTER_THREE_ENTRY_MIN_BYTES: u64 = CLUSTER_GIB;
+const CLUSTER_COW_DEDUP_MIN_BYTES: u64 = 2 * CLUSTER_GIB;
+
+const COW_DEDUP_BINARY_EXTS: &[&str] = &[
+    ".img",
+    ".bin",
+    ".safetensors",
+    ".wav",
+    ".mov",
+    ".raw",
+    ".gguf",
+    ".ckpt",
+    ".hds",
+];
+
+const KNOWN_CLUSTER_VARIANT_KEYWORDS: &[&str] = &[
+    "live", "nat", "run", "runs", "nightly", "eval", "bench", "exp", "trial", "test", "stage",
+    "staging", "prod", "dev", "backup", "bak", "old", "copy", "clone", "ci", "work",
+];
+
+fn is_run_pool_parent(parent_dir: &Path) -> bool {
+    let Some(name) = parent_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "runs" | "work" | "experiments" | "trials" | "benchmarks" | "corpus-work"
+    ) || lower.ends_with("-runs")
+        || lower.ends_with("_runs")
+        || lower.ends_with("-ci")
+        || lower.ends_with("_ci")
+        || lower.ends_with("-work")
+        || lower.ends_with("_work")
+        || lower.starts_with("padlane-")
+        || lower.starts_with("padlane_")
+}
+
+fn is_known_variant_token(tok: &str, is_last: bool) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    // Pure digits (e.g. `01`, `02`, `2026`, `20261225`).
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // `v\d+` or `r\d+` (e.g. `v1`, `v2`, `r01`).
+    if tok.len() >= 2
+        && (tok.starts_with('v') || tok.starts_with('r'))
+        && tok[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Year-prefixed token `20\d\d...` (e.g. `2026q1`, `2026a`).
+    if tok.len() >= 4
+        && tok.starts_with("20")
+        && tok.as_bytes()[2].is_ascii_digit()
+        && tok.as_bytes()[3].is_ascii_digit()
+    {
+        return true;
+    }
+    // Known run/env/variant keyword (exact or keyword + digits, e.g. `live`, `nat66`, `run01`).
+    for kw in KNOWN_CLUSTER_VARIANT_KEYWORDS {
+        if tok == *kw
+            || (tok.starts_with(kw) && tok[kw.len()..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
         }
-        let mut total_bytes = 0u64;
-        let mut count = 0usize;
-        for entry in &report.entries {
-            if entry.zone == zone.name {
-                total_bytes = total_bytes.saturating_add(entry.size_bytes);
-                count += 1;
+    }
+    // Single-letter variant suffix as final token (e.g. `exp_a`, `exp_b`).
+    if is_last && tok.len() == 1 && tok.as_bytes()[0].is_ascii_lowercase() {
+        return true;
+    }
+    false
+}
+
+/// Extract normalized stem prefix candidates from a directory basename.
+/// Returns `(normalized_name, known_variant_stems, single_token_suffix_stems)`.
+fn extract_stem_candidates(name: &str) -> (String, Vec<String>, Vec<String>) {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(['-', '_', '.'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return (String::new(), Vec::new(), Vec::new());
+    }
+
+    let normalized = tokens.join("-");
+    let mut known_stems: Vec<String> = Vec::new();
+    let mut suffix_stems: Vec<String> = Vec::new();
+
+    let push_unique = |out: &mut Vec<String>, s: String| {
+        if s.len() >= 3
+            && s.bytes().any(|b| b.is_ascii_alphanumeric())
+            && !out.iter().any(|x| x == &s)
+        {
+            out.push(s);
+        }
+    };
+
+    // 1. Separator-delimited prefix before the first known run/env/date/variant token.
+    if tokens.len() >= 2 {
+        for i in 1..tokens.len() {
+            let prefix = tokens[..i].join("-");
+            if prefix.len() < 3 {
+                continue;
+            }
+            let is_last = i == tokens.len() - 1;
+            if is_known_variant_token(tokens[i], is_last) {
+                push_unique(&mut known_stems, prefix);
+                break;
             }
         }
-        zone.total_unmanaged_bytes = total_bytes;
-        zone.item_count = count;
+
+        // Single-token suffix fallback (only qualifies when >= 3 siblings share this prefix).
+        let single_prefix = tokens[..tokens.len() - 1].join("-");
+        if !known_stems.iter().any(|k| k == &single_prefix) {
+            push_unique(&mut suffix_stems, single_prefix);
+        }
     }
+
+    // 2. Trailing digits attached directly to the final token (e.g. `pclk1`, `pclk2`, `my-node01`).
+    if let Some(last_tok) = tokens.last() {
+        let non_digit_prefix = last_tok.trim_end_matches(|c: char| c.is_ascii_digit());
+        if non_digit_prefix.len() < last_tok.len() && non_digit_prefix.len() >= 3 {
+            let stem = if tokens.len() == 1 {
+                non_digit_prefix.to_string()
+            } else {
+                let mut head = tokens[..tokens.len() - 1].join("-");
+                head.push('-');
+                head.push_str(non_digit_prefix);
+                head
+            };
+            push_unique(&mut known_stems, stem);
+        }
+    }
+
+    (normalized, known_stems, suffix_stems)
+}
+
+fn finalize_radar_cluster(
+    zone: &str,
+    parent_dir: &Path,
+    cluster_key: String,
+    mut members: Vec<&RadarEntry>,
+) -> RadarCluster {
+    members.sort_by(|a, b| {
+        a.idle_hours
+            .total_cmp(&b.idle_hours)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let member_count = members.len();
+    let keep_latest = if member_count >= 5 { 2 } else { 1 };
+    let newest_member = members[0].path.clone();
+    let older_members: Vec<PathBuf> = members[keep_latest..]
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    let total_bytes: u64 = members
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+    let older_reclaimable_hint_bytes: u64 = members[keep_latest..]
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+
+    let mut dup_ext_totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dup_total_bytes = 0u64;
+    for m in &members {
+        for (ext, bytes) in &m.top_extensions {
+            let ext_lower = ext.to_ascii_lowercase();
+            if COW_DEDUP_BINARY_EXTS.contains(&ext_lower.as_str()) {
+                dup_total_bytes = dup_total_bytes.saturating_add(*bytes);
+                let slot = dup_ext_totals.entry(ext_lower).or_insert(0);
+                *slot = slot.saturating_add(*bytes);
+            }
+        }
+    }
+
+    let cow_dedup_hint = if dup_total_bytes >= CLUSTER_COW_DEDUP_MIN_BYTES {
+        let mut ranked: Vec<(String, u64)> = dup_ext_totals.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let ext_list = ranked
+            .iter()
+            .take(3)
+            .map(|(ext, _)| ext.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let gib = dup_total_bytes as f64 / (CLUSTER_GIB as f64);
+        Some(format!(
+            "contains {:.1} GiB of {} files — add {} to dedup.dirs for zero-loss CoW dedup",
+            gib,
+            ext_list,
+            parent_dir.display()
+        ))
+    } else {
+        None
+    };
+
+    let newest_name = newest_member
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| newest_member.display().to_string());
+    let older_gib = older_reclaimable_hint_bytes as f64 / (CLUSTER_GIB as f64);
+    let recommendation = format!(
+        "keep latest {} ({}); review/archive {} older sibling dir(s) (~{:.1} GiB) under {}",
+        keep_latest,
+        newest_name,
+        older_members.len(),
+        older_gib,
+        parent_dir.display()
+    );
+
+    RadarCluster {
+        id: String::new(),
+        zone: zone.to_string(),
+        parent_dir: parent_dir.to_path_buf(),
+        cluster_key,
+        member_count,
+        total_bytes,
+        older_reclaimable_hint_bytes,
+        keep_latest,
+        newest_member,
+        older_members,
+        cow_dedup_hint,
+        recommendation,
+    }
+}
+
+/// Group read-only `RadarEntry` siblings into clone / experiment-run clusters purely in-memory
+/// (`<0.2ms`, zero extra disk I/O). Each entry belongs to at most one cluster.
+pub fn build_radar_clusters(entries: &[RadarEntry]) -> Vec<RadarCluster> {
+    let mut by_parent: BTreeMap<(&str, &Path), Vec<&RadarEntry>> = BTreeMap::new();
+    for entry in entries {
+        let Some(parent_dir) = entry.path.parent() else {
+            continue;
+        };
+        if entry.path.file_name().is_none() {
+            continue;
+        }
+        by_parent
+            .entry((entry.zone.as_str(), parent_dir))
+            .or_default()
+            .push(entry);
+    }
+
+    let mut clusters: Vec<RadarCluster> = Vec::new();
+
+    for ((zone, parent_dir), siblings) in by_parent {
+        if siblings.len() < 2 {
+            continue;
+        }
+
+        // Mechanism (ii): Run/CI/work pool parent directory -> group ALL siblings when >= 3 exist.
+        if is_run_pool_parent(parent_dir) && siblings.len() >= 3 {
+            let pool_total: u64 = siblings
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+            if pool_total >= CLUSTER_THREE_ENTRY_MIN_BYTES {
+                let cluster_key = parent_dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "pool".into());
+                clusters.push(finalize_radar_cluster(
+                    zone,
+                    parent_dir,
+                    cluster_key,
+                    siblings,
+                ));
+                continue;
+            }
+        }
+
+        // Mechanism (a): Common normalized stem prefix among siblings.
+        // `known_groups`: stem -> (suffixed_indices, exact_base_indices)
+        let mut known_groups: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+        let mut suffix_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut normalized_names: Vec<String> = Vec::with_capacity(siblings.len());
+
+        for (idx, entry) in siblings.iter().enumerate() {
+            let name = entry
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (norm, known_stems, suffix_stems) = extract_stem_candidates(&name);
+            normalized_names.push(norm);
+            for stem in known_stems {
+                known_groups.entry(stem).or_default().0.push(idx);
+            }
+            for stem in suffix_stems {
+                suffix_groups.entry(stem).or_default().push(idx);
+            }
+        }
+
+        // Include exact-base sibling (e.g. `pclk` alongside `pclk1`, `pclk2`) when another sibling
+        // produced that stem via a known variant token.
+        for (idx, norm) in normalized_names.iter().enumerate() {
+            if let Some((suffixed, exact_bases)) = known_groups.get_mut(norm)
+                && !suffixed.contains(&idx)
+                && !exact_bases.contains(&idx)
+            {
+                exact_bases.push(idx);
+            }
+        }
+
+        struct CandidateGroup {
+            stem: String,
+            is_known: bool,
+            suffixed: Vec<usize>,
+            all_members: Vec<usize>,
+        }
+
+        let mut cand_groups: Vec<CandidateGroup> = Vec::new();
+        for (stem, (mut suffixed, exact_bases)) in known_groups {
+            suffixed.sort_unstable();
+            suffixed.dedup();
+            let mut all_members = suffixed.clone();
+            for b in exact_bases {
+                if !all_members.contains(&b) {
+                    all_members.push(b);
+                }
+            }
+            all_members.sort_unstable();
+            cand_groups.push(CandidateGroup {
+                stem,
+                is_known: true,
+                suffixed,
+                all_members,
+            });
+        }
+        for (stem, mut members) in suffix_groups {
+            members.sort_unstable();
+            members.dedup();
+            cand_groups.push(CandidateGroup {
+                stem,
+                is_known: false,
+                suffixed: members.clone(),
+                all_members: members,
+            });
+        }
+
+        let mut used = vec![false; siblings.len()];
+        loop {
+            let mut best: Option<(usize, Vec<usize>, u64)> = None;
+            for (gidx, g) in cand_groups.iter().enumerate() {
+                let rem: Vec<usize> = g
+                    .all_members
+                    .iter()
+                    .copied()
+                    .filter(|&i| !used[i])
+                    .collect();
+                let rem_bytes: u64 = rem
+                    .iter()
+                    .fold(0u64, |acc, &i| acc.saturating_add(siblings[i].size_bytes));
+
+                let qualifies = if g.is_known {
+                    let has_suffixed = g.suffixed.iter().any(|&i| !used[i]);
+                    has_suffixed
+                        && ((rem.len() >= 2 && rem_bytes >= CLUSTER_TWO_ENTRY_MIN_BYTES)
+                            || (rem.len() >= 3 && rem_bytes >= CLUSTER_THREE_ENTRY_MIN_BYTES))
+                } else {
+                    rem.len() >= 3 && rem_bytes >= CLUSTER_THREE_ENTRY_MIN_BYTES
+                };
+                if !qualifies {
+                    continue;
+                }
+
+                let replace = match &best {
+                    None => true,
+                    Some((b_idx, b_rem, b_bytes)) => {
+                        let bg = &cand_groups[*b_idx];
+                        (
+                            rem.len(),
+                            g.is_known,
+                            rem_bytes,
+                            std::cmp::Reverse(g.stem.len()),
+                            std::cmp::Reverse(g.stem.as_str()),
+                        ) > (
+                            b_rem.len(),
+                            bg.is_known,
+                            *b_bytes,
+                            std::cmp::Reverse(bg.stem.len()),
+                            std::cmp::Reverse(bg.stem.as_str()),
+                        )
+                    }
+                };
+                if replace {
+                    best = Some((gidx, rem, rem_bytes));
+                }
+            }
+
+            let Some((best_gidx, chosen_indices, _)) = best else {
+                break;
+            };
+            for &i in &chosen_indices {
+                used[i] = true;
+            }
+            let chosen_members: Vec<&RadarEntry> =
+                chosen_indices.iter().map(|&i| siblings[i]).collect();
+            clusters.push(finalize_radar_cluster(
+                zone,
+                parent_dir,
+                cand_groups[best_gidx].stem.clone(),
+                chosen_members,
+            ));
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        b.older_reclaimable_hint_bytes
+            .cmp(&a.older_reclaimable_hint_bytes)
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.parent_dir.cmp(&b.parent_dir))
+            .then_with(|| a.cluster_key.cmp(&b.cluster_key))
+    });
+    for (idx, cluster) in clusters.iter_mut().enumerate() {
+        cluster.id = format!("clu_{:04}", idx + 1);
+    }
+
+    clusters
 }
 
 fn collect_zone_dirs(
@@ -698,6 +1152,7 @@ mod tests {
                 mk_entry("rad_0003", "share", "/srv/share/papercut", 200),
                 mk_entry("rad_0004", "home", "/Users/test/padlane-ci", 100),
             ],
+            clusters: Vec::new(),
         };
 
         let covered = vec![
@@ -1016,5 +1471,178 @@ mod tests {
         assert!(a2.t3_detail.contains("fpga-debug"));
         let b2 = r2.entries.iter().find(|e| e.path == entry_b).unwrap();
         assert_eq!(b2.t3_state, "idle");
+    }
+
+    #[test]
+    fn radar_clusters_detect_prefix_run_pool_cow_hint_and_filter_recompute() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mk_full = |zone: &str,
+                       path: &str,
+                       size_bytes: u64,
+                       idle_hours: f64,
+                       top_extensions: Vec<(&str, u64)>| {
+            let mut e = mk_entry("", zone, path, size_bytes);
+            e.idle_hours = idle_hours;
+            e.top_extensions = top_extensions
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            e
+        };
+
+        let entries = vec![
+            // Prefix cluster #1: gardenbus-live-* + gardenbus-nat66 (4 members -> keep_latest=1, CoW dedup >= 2 GiB)
+            mk_full(
+                "home",
+                "/Users/test/gardenbus-live-stability",
+                2 * GIB,
+                120.0,
+                vec![(".img", 1500 * 1024 * 1024)],
+            ),
+            mk_full(
+                "home",
+                "/Users/test/gardenbus-live-acceptance",
+                2 * GIB,
+                48.0,
+                vec![(".img", 1500 * 1024 * 1024)],
+            ),
+            mk_full(
+                "home",
+                "/Users/test/gardenbus-live-demo",
+                2 * GIB,
+                6.0, // newest
+                vec![(".bin", 512 * 1024 * 1024)],
+            ),
+            mk_full(
+                "home",
+                "/Users/test/gardenbus-nat66",
+                2 * GIB,
+                96.0,
+                vec![(".bin", 512 * 1024 * 1024)],
+            ),
+            // Prefix cluster #2: trailing digits `pclk1`, `pclk2` (>= 2 GiB combined)
+            mk_full("home", "/Users/test/pclk1", 1500 * 1024 * 1024, 72.0, vec![]),
+            mk_full("home", "/Users/test/pclk2", 1500 * 1024 * 1024, 12.0, vec![]),
+            // Prefix cluster #3: single-letter variant `exp_a`, `exp_b`
+            mk_full("home", "/Users/test/exp_a", 1200 * 1024 * 1024, 30.0, vec![]),
+            mk_full("home", "/Users/test/exp_b", 1200 * 1024 * 1024, 5.0, vec![]),
+            // Prefix cluster #4: dated nightly runs
+            mk_full(
+                "home",
+                "/Users/test/nightly-2026-12-25",
+                1100 * 1024 * 1024,
+                50.0,
+                vec![],
+            ),
+            mk_full(
+                "home",
+                "/Users/test/nightly-2026-12-26",
+                1100 * 1024 * 1024,
+                10.0,
+                vec![],
+            ),
+            // Run-pool cluster under `final2-runs/` with 5 arbitrary members -> keep_latest=2!
+            mk_full("share", "/srv/share/final2-runs/alpha", 3 * GIB, 200.0, vec![]),
+            mk_full("share", "/srv/share/final2-runs/beta", 3 * GIB, 150.0, vec![]),
+            mk_full("share", "/srv/share/final2-runs/gamma", 3 * GIB, 100.0, vec![]),
+            mk_full("share", "/srv/share/final2-runs/delta", 3 * GIB, 24.0, vec![]),
+            mk_full(
+                "share",
+                "/srv/share/final2-runs/epsilon",
+                3 * GIB,
+                2.0,
+                vec![(".safetensors", 3 * GIB)],
+            ),
+            // Non-clusters (MUST NOT group): stem < 3 chars, and 2 unrelated dirs with non-variant suffix
+            mk_full("home", "/Users/test/my-01", 2 * GIB, 40.0, vec![]),
+            mk_full("home", "/Users/test/my-02", 2 * GIB, 20.0, vec![]),
+            mk_full("home", "/Users/test/apple-music", 2 * GIB, 40.0, vec![]),
+            mk_full("home", "/Users/test/apple-photos", 2 * GIB, 20.0, vec![]),
+        ];
+
+        let clusters = build_radar_clusters(&entries);
+        assert_eq!(clusters.len(), 5, "clusters: {:?}", clusters);
+
+        // Deterministic ordering by older_reclaimable_hint_bytes desc:
+        // 1. final2-runs: 5 dirs * 3 GiB = 15 GiB, keep_latest=2 -> 9 GiB older
+        // 2. gardenbus:   4 dirs * 2 GiB = 8 GiB, keep_latest=1 -> 6 GiB older
+        assert_eq!(clusters[0].id, "clu_0001");
+        assert_eq!(clusters[0].cluster_key, "final2-runs");
+        assert_eq!(clusters[0].member_count, 5);
+        assert_eq!(clusters[0].keep_latest, 2);
+        assert_eq!(clusters[0].total_bytes, 15 * GIB);
+        assert_eq!(clusters[0].older_reclaimable_hint_bytes, 9 * GIB);
+        assert_eq!(
+            clusters[0].newest_member,
+            PathBuf::from("/srv/share/final2-runs/epsilon")
+        );
+        assert_eq!(clusters[0].older_members.len(), 3);
+        let pool_cow = clusters[0]
+            .cow_dedup_hint
+            .as_deref()
+            .expect("3 GiB .safetensors must emit cow_dedup_hint");
+        assert!(pool_cow.contains(".safetensors"));
+        assert!(pool_cow.contains("dedup.dirs"));
+
+        assert_eq!(clusters[1].id, "clu_0002");
+        assert_eq!(clusters[1].cluster_key, "gardenbus");
+        assert_eq!(clusters[1].member_count, 4);
+        assert_eq!(clusters[1].keep_latest, 1);
+        assert_eq!(clusters[1].total_bytes, 8 * GIB);
+        assert_eq!(clusters[1].older_reclaimable_hint_bytes, 6 * GIB);
+        assert_eq!(
+            clusters[1].newest_member,
+            PathBuf::from("/Users/test/gardenbus-live-demo")
+        );
+        assert_eq!(clusters[1].older_members.len(), 3);
+        let gb_cow = clusters[1]
+            .cow_dedup_hint
+            .as_deref()
+            .expect("4 GiB of .img/.bin must emit cow_dedup_hint");
+        assert!(gb_cow.contains(".img"));
+        assert!(gb_cow.contains("/Users/test"));
+
+        let keys: Vec<&str> = clusters.iter().map(|c| c.cluster_key.as_str()).collect();
+        assert!(keys.contains(&"pclk"));
+        assert!(keys.contains(&"exp"));
+        assert!(keys.contains(&"nightly"));
+        assert!(!keys.contains(&"my"));
+        assert!(!keys.contains(&"apple"));
+
+        // Verify backwards-compatible serde deserialization when `clusters` is absent in JSON.
+        let legacy_json = r#"{"enabled":true,"min_size_gib":1,"zones":[],"entries":[]}"#;
+        let parsed: RadarReport = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.clusters.is_empty());
+
+        // Verify `filter_radar_covered_paths` recomputes `report.clusters` cleanly!
+        let mut report = RadarReport {
+            enabled: true,
+            min_size_gib: 1,
+            zones: vec![
+                RadarZoneSummary {
+                    name: "home".into(),
+                    path: PathBuf::from("/Users/test"),
+                    total_unmanaged_bytes: 0,
+                    item_count: 0,
+                    skipped_reason: None,
+                },
+                RadarZoneSummary {
+                    name: "share".into(),
+                    path: PathBuf::from("/srv/share"),
+                    total_unmanaged_bytes: 0,
+                    item_count: 0,
+                    skipped_reason: None,
+                },
+            ],
+            entries,
+            clusters: Vec::new(),
+        };
+        filter_radar_covered_paths(
+            &mut report,
+            &[PathBuf::from("/srv/share/final2-runs")],
+        );
+        assert_eq!(report.clusters.len(), 4);
+        assert_eq!(report.clusters[0].id, "clu_0001");
+        assert_eq!(report.clusters[0].cluster_key, "gardenbus");
     }
 }

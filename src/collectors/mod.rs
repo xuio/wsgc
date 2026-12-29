@@ -2,8 +2,10 @@ pub mod ai_sessions;
 pub mod containers;
 pub mod dedup;
 pub mod fs_health;
+pub mod ml_models;
 pub mod nix_store;
 pub mod package_caches;
+pub mod sqlite_bloat;
 pub mod system_junk;
 pub mod tmp_scratch;
 pub mod vm_storage;
@@ -314,12 +316,50 @@ pub fn collect_all_with_profile_delta_and_timings(
                     (rep, started.elapsed().as_secs_f64() * 1000.0)
                 })
             });
+            let h_ml_models = (run_cold && policy.collectors.ml_models.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let fallback_cache = if dir_cache.is_none() {
+                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
+                    } else {
+                        None
+                    };
+                    let rep = ml_models::collect_with_delta(
+                        policy,
+                        now,
+                        dir_cache.or(fallback_cache.as_ref()),
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_sqlite_bloat = (run_cold && policy.collectors.sqlite_bloat.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let fallback_cache = if dir_cache.is_none() {
+                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
+                    } else {
+                        None
+                    };
+                    let rep = sqlite_bloat::collect_with_delta(
+                        policy,
+                        now,
+                        dir_cache.or(fallback_cache.as_ref()),
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
 
             type TimedCollectorHandle<'scope> =
                 std::thread::ScopedJoinHandle<'scope, (CollectorReport, f64)>;
-            let mut out = Vec::with_capacity(10);
+            let mut out = Vec::with_capacity(12);
             let mut timing_map = std::collections::BTreeMap::new();
-            let handles: [(&str, Option<TimedCollectorHandle<'_>>); 10] = [
+            let handles: [(&str, Option<TimedCollectorHandle<'_>>); 12] = [
                 ("nix_store", h_nix),
                 ("containers", h_containers),
                 ("xcode_simulators", h_xcode),
@@ -330,6 +370,8 @@ pub fn collect_all_with_profile_delta_and_timings(
                 ("system_junk", h_junk),
                 ("fs_health", h_fs_health),
                 ("ai_sessions", h_ai),
+                ("ml_models", h_ml_models),
+                ("sqlite_bloat", h_sqlite_bloat),
             ];
 
             for (name, handle) in handles {
@@ -779,6 +821,14 @@ mod tests {
         std::fs::write(dedup_dir.join("b.bin"), &payload).unwrap();
 
         let mut policy = Policy::parse_str("version = 1\nmode = \"report\"\n").unwrap();
+        // Existing policy.toml files enable ml_models & sqlite_bloat by default (strictly report-only).
+        assert!(policy.collectors.ml_models.enabled);
+        assert!(policy.collectors.sqlite_bloat.enabled);
+        // Point them at hermetic temp dirs so this test validates all 4 collectors deterministically.
+        let ml_dir = tmp.path().join("ml_empty");
+        let sql_dir = tmp.path().join("sql_empty");
+        std::fs::create_dir_all(&ml_dir).unwrap();
+        std::fs::create_dir_all(&sql_dir).unwrap();
         policy.state_dir = state_dir;
         policy.collectors.tmp_scratch.enabled = true;
         policy.collectors.tmp_scratch.dirs = vec![scratch];
@@ -788,6 +838,8 @@ mod tests {
         policy.collectors.dedup.enabled = true;
         policy.collectors.dedup.dirs = vec![dedup_dir];
         policy.collectors.dedup.min_file_mib = 1;
+        policy.collectors.ml_models.dirs = vec![ml_dir];
+        policy.collectors.sqlite_bloat.dirs = vec![sql_dir];
 
         let proc_snap = ProcessSnapshot {
             healthy: true,
@@ -810,14 +862,21 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), 4);
         assert_eq!(reports[0].name, "tmp_scratch");
         assert_eq!(reports[1].name, "dedup");
-        assert_eq!(timings.len(), 2);
-        assert!(timings["tmp_scratch"] >= 0.0 && timings["tmp_scratch"].is_finite());
-        assert!(timings["dedup"] >= 0.0 && timings["dedup"].is_finite());
+        assert_eq!(reports[2].name, "ml_models");
+        assert_eq!(reports[3].name, "sqlite_bloat");
+        assert_eq!(timings.len(), 4);
+        for key in ["tmp_scratch", "dedup", "ml_models", "sqlite_bloat"] {
+            assert!(
+                timings[key] >= 0.0 && timings[key].is_finite(),
+                "missing/invalid timing for {}",
+                key
+            );
+        }
 
-        // Fast profile records only fast collectors in timings map.
+        // Fast profile records only fast collectors in timings map (skips dedup, ml_models, sqlite_bloat).
         let (fast_reports, fast_timings) = collect_all_with_profile_delta_and_timings(
             &policy,
             now,
@@ -831,5 +890,41 @@ mod tests {
         assert_eq!(fast_timings.len(), 1);
         assert!(fast_timings.contains_key("tmp_scratch"));
         assert!(!fast_timings.contains_key("dedup"));
+        assert!(!fast_timings.contains_key("ml_models"));
+        assert!(!fast_timings.contains_key("sqlite_bloat"));
+    }
+
+    #[test]
+    fn toml_policy_backwards_compat_enables_ml_models_and_sqlite_bloat_by_default() {
+        // 1. Minimal legacy TOML without [collectors]
+        let p1 = Policy::parse_str("version = 1\nmode = \"report\"\n").unwrap();
+        assert!(p1.collectors.ml_models.enabled);
+        assert_eq!(p1.collectors.ml_models.action, CollectorAction::Report);
+        assert_eq!(p1.collectors.ml_models.min_file_mib, 100);
+        assert_eq!(p1.collectors.ml_models.scattered_min_mib, 1024);
+        assert_eq!(p1.collectors.ml_models.scattered_idle_days, 30);
+        assert_eq!(p1.collectors.ml_models.max_depth, 8);
+        assert!(p1.collectors.sqlite_bloat.enabled);
+        assert_eq!(p1.collectors.sqlite_bloat.action, CollectorAction::Report);
+        assert_eq!(p1.collectors.sqlite_bloat.min_db_mib, 256);
+        assert_eq!(p1.collectors.sqlite_bloat.min_reclaim_mib, 64);
+        assert_eq!(p1.collectors.sqlite_bloat.max_depth, 4);
+
+        // 2. Existing TOML with [collectors.vm_storage] but no ml_models/sqlite_bloat sections
+        let p2 = Policy::parse_str(
+            "version = 1\nmode = \"report\"\n\n[collectors.vm_storage]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(p2.collectors.vm_storage.enabled);
+        assert!(p2.collectors.ml_models.enabled);
+        assert!(p2.collectors.sqlite_bloat.enabled);
+
+        // 3. Explicit opt-out works
+        let p3 = Policy::parse_str(
+            "version = 1\nmode = \"report\"\n\n[collectors.ml_models]\nenabled = false\n\n[collectors.sqlite_bloat]\nenabled = false\n",
+        )
+        .unwrap();
+        assert!(!p3.collectors.ml_models.enabled);
+        assert!(!p3.collectors.sqlite_bloat.enabled);
     }
 }
