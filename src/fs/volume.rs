@@ -327,21 +327,23 @@ mod tests {
         assert_eq!(native_uuid.len(), 36);
         assert_eq!(native_uuid, native_uuid.to_ascii_uppercase());
 
-        let out = Command::new("diskutil")
+        // Cross-check against `diskutil` when available (Darwin Nix sandbox hides /usr/sbin/diskutil).
+        if let Ok(out) = Command::new("/usr/sbin/diskutil")
             .args(["info", "-plist", "/"])
             .output()
-            .expect("diskutil info -plist / should execute");
-        assert!(out.status.success(), "diskutil info -plist / failed");
-        let plist = String::from_utf8_lossy(&out.stdout);
-        let diskutil_uuid = parse_diskutil_plist_volume_uuid(&plist)
-            .expect("diskutil info -plist / should contain VolumeUUID");
+            && out.status.success()
+        {
+            let plist = String::from_utf8_lossy(&out.stdout);
+            let diskutil_uuid = parse_diskutil_plist_volume_uuid(&plist)
+                .expect("diskutil info -plist / should contain VolumeUUID");
 
-        assert!(
-            native_uuid.eq_ignore_ascii_case(&diskutil_uuid),
-            "native getattrlist UUID {} != diskutil VolumeUUID {}",
-            native_uuid,
-            diskutil_uuid
-        );
+            assert!(
+                native_uuid.eq_ignore_ascii_case(&diskutil_uuid),
+                "native getattrlist UUID {} != diskutil VolumeUUID {}",
+                native_uuid,
+                diskutil_uuid
+            );
+        }
 
         let (total, _avail) = statvfs_bytes(Path::new("/")).expect("statvfs / should succeed");
         assert!(total > 0);
