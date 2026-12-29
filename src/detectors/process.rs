@@ -69,9 +69,9 @@ impl ProcessSnapshot {
 
         let canon = canonical_or_raw(candidate);
 
-        // 1. Check tmux pane CWDs (detached shells/agents).
+        // 1. Check tmux pane CWDs (detached shells/agents inside candidate).
         for p in &self.tmux_paths {
-            if paths_overlap(&canon, p) {
+            if p.starts_with(&canon) {
                 return DetectorVerdict {
                     detector: "os_process".into(),
                     state: ActivityState::Active,
@@ -80,9 +80,10 @@ impl ProcessSnapshot {
             }
         }
 
-        // 2. Check Docker/Podman bind mounts (protects root-owned container processes).
+        // 2. Check Docker/Podman bind mounts (protects root-owned container processes;
+        // ignore rootfs `/` mounts).
         for m in &self.docker_mounts {
-            if paths_overlap(&canon, m) {
+            if m != Path::new("/") && paths_overlap(&canon, m) {
                 return DetectorVerdict {
                     detector: "os_process".into(),
                     state: ActivityState::Active,
@@ -103,10 +104,13 @@ impl ProcessSnapshot {
         }
 
         // 4. Platform-specific open-FD / CWD inspection.
+        // Note: check `p.starts_with(&canon)` (open FD or CWD at/inside `candidate`),
+        // NOT `canon.starts_with(p)`, so a daemon whose CWD is `/` or `/tmp` does not
+        // falsely mark every path on the system as active.
         #[cfg(target_os = "linux")]
         {
             for p in &self.proc_active_paths {
-                if paths_overlap(&canon, p) {
+                if p.starts_with(&canon) {
                     return DetectorVerdict {
                         detector: "os_process".into(),
                         state: ActivityState::Active,
@@ -162,7 +166,7 @@ pub fn has_open_files_now(path: &Path) -> Result<bool, String> {
         if !ok {
             return Err("failed to inspect /proc".into());
         }
-        Ok(paths.iter().any(|p| paths_overlap(&canon, p)))
+        Ok(paths.iter().any(|p| p.starts_with(&canon)))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -338,4 +342,31 @@ fn collect_running_process_names() -> HashSet<String> {
         set.insert(base.to_ascii_lowercase());
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_cwd_like_root_or_tmp_does_not_falsely_block_child_paths() {
+        let snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
+            docker_mounts: vec![PathBuf::from("/")],
+            proc_active_paths: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
+            running_comms: HashSet::new(),
+        };
+        let target = Path::new("/tmp/wsgc-nonexistent-test-dir-12345");
+        let v = snap.check_path(target);
+        assert_eq!(v.state, ActivityState::Idle, "got unexpected block: {}", v.reason);
+
+        // An actual tmux pane inside target MUST still block.
+        let mut active_snap = snap;
+        active_snap
+            .tmux_paths
+            .push(target.join("subdir"));
+        assert_eq!(active_snap.check_path(target).state, ActivityState::Active);
+    }
 }

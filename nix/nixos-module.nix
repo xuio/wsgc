@@ -51,7 +51,7 @@ in
         CPUQuota = "25%";
         MemoryMax = "512M";
         NoNewPrivileges = true;
-        PrivateTmp = true;
+        PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
       };
     };
 
