@@ -8,4 +8,5 @@ pub mod fs;
 pub mod planner;
 pub mod provenance;
 pub mod radar;
+pub mod reclaim;
 pub mod telemetry;

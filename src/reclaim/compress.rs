@@ -1,0 +1,959 @@
+use crate::config::{ArtifactClass, Policy};
+use crate::detectors::ActivityState;
+use crate::detectors::canonical_or_raw;
+use crate::detectors::external_queue::ExternalQueuesSnapshot;
+use crate::detectors::lease::LeaseStore;
+use crate::detectors::process::{ProcessSnapshot, has_open_files_now};
+use crate::detectors::t3::T3Snapshot;
+use crate::error::{Result, WsgcError};
+use crate::fs::{
+    FileIdentity, is_hard_denied_path, is_hard_denied_root, measure_directory, sanitize_basename,
+};
+use crate::planner::Plan;
+use crate::planner::explain::format_bytes;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MIN_COMPRESSIBLE_RATIO: f64 = 0.25;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// File extensions that are already compressed or high-entropy binary formats
+/// where transparent filesystem compression wastes CPU for negligible savings.
+const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
+    ".zip", ".gz", ".tgz", ".zst", ".zstd", ".xz", ".bz2", ".7z", ".lz4", ".br", ".rar", ".mp4",
+    ".mkv", ".mov", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic",
+    ".avif", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".pdf", ".dmg", ".iso", ".qcow2",
+    ".raw", ".vmdk", ".vdi", ".img", ".pkg", ".whl", ".jar", ".war", ".apk", ".ipa", ".deb",
+    ".rpm", ".squashfs",
+];
+
+/// Database extensions that must NEVER undergo cold-tier compression/rewrite.
+const DATABASE_EXTENSIONS: &[&str] = &[
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".mdb",
+    ".lmdb",
+    ".duckdb",
+    ".rdb",
+    ".ibd",
+];
+
+/// Database marker filenames that block cold-tier compression.
+const DATABASE_FILENAMES: &[&str] = &["pg_version", "ibdata1", "data.mdb", "lock.mdb"];
+
+/// Credential / key extensions (checked in addition to `is_hard_denied_path`).
+const CREDENTIAL_EXTENSIONS: &[&str] = &[".key", ".pem", ".p12", ".kdbx"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressionCandidate {
+    pub path: PathBuf,
+    pub zone_or_root: String,
+    pub size_bytes: u64,
+    pub idle_days: f64,
+    pub compressible_ratio: f64,
+    pub backend: String,
+    pub eligible: bool,
+    pub block_reasons: Vec<String>,
+    pub suggested_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColdCompressionReport {
+    pub backend: String,
+    pub dry_run: bool,
+    pub candidates: Vec<CompressionCandidate>,
+    pub total_candidate_bytes: u64,
+    pub applied_count: usize,
+    pub reclaimed_bytes: u64,
+}
+
+struct RawCandidate {
+    path: PathBuf,
+    zone_or_root: String,
+    size_bytes: u64,
+    file_count: u64,
+    idle_hours: f64,
+    extension_bytes: BTreeMap<String, u64>,
+    is_git_hint: bool,
+    t3_state_hint: Option<String>,
+}
+
+/// Strictly read-only planner for zero-data-loss transparent cold-tier compression.
+///
+/// Evaluates `plan.radar.entries` and `ArtifactClass::UnknownLarge` `plan.candidates`
+/// that meet `min_idle_days` and `min_size_gib`, computing `compressible_ratio` and
+/// enforcing hard safety blocks (`.git`, credentials, databases, active T3/process/lease,
+/// UPS sentinel, timing-lease veto, and filesystem support).
+pub fn plan_cold_compression(
+    policy: &Policy,
+    plan: &Plan,
+    min_idle_days: u64,
+    min_size_gib: u64,
+) -> ColdCompressionReport {
+    let min_idle_hours = (min_idle_days as f64) * 24.0;
+    let min_bytes = min_size_gib.saturating_mul(GIB);
+
+    let ups_blocked = plan.ups_blocked || policy.ups_sentinels.iter().any(|p| p.exists());
+    let timing_veto = plan.timing_lease_veto.clone();
+
+    let t3_snap = T3Snapshot::load(&policy.t3);
+    let proc_snap = ProcessSnapshot::capture();
+    let lease_store = LeaseStore::load(&policy.state_dir);
+
+    let mut raw_list: Vec<RawCandidate> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for entry in &plan.radar.entries {
+        if entry.idle_hours < min_idle_hours || entry.size_bytes == 0 || entry.size_bytes < min_bytes
+        {
+            continue;
+        }
+        let canon = canonical_or_raw(&entry.path);
+        if !seen.insert(canon) {
+            continue;
+        }
+        let mut ext_map = BTreeMap::new();
+        for (ext, bytes) in &entry.top_extensions {
+            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
+        }
+        let is_git_hint = entry.is_git_repo
+            || entry.has_worktrees
+            || entry.markers.iter().any(|m| m == ".git");
+        raw_list.push(RawCandidate {
+            path: entry.path.clone(),
+            zone_or_root: format!("radar:{}", entry.zone),
+            size_bytes: entry.size_bytes,
+            file_count: entry.file_count,
+            idle_hours: entry.idle_hours,
+            extension_bytes: ext_map,
+            is_git_hint,
+            t3_state_hint: Some(entry.t3_state.clone()),
+        });
+    }
+
+    for cand in &plan.candidates {
+        if cand.class != ArtifactClass::UnknownLarge {
+            continue;
+        }
+        if cand.idle_hours < min_idle_hours
+            || cand.stats.total_bytes == 0
+            || cand.stats.total_bytes < min_bytes
+        {
+            continue;
+        }
+        let canon = canonical_or_raw(&cand.path);
+        if !seen.insert(canon) {
+            continue;
+        }
+        let mut ext_map = BTreeMap::new();
+        for (ext, bytes) in &cand.stats.extension_bytes {
+            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
+        }
+        let is_git_hint = cand.stats.markers.iter().any(|m| m == ".git");
+        raw_list.push(RawCandidate {
+            path: cand.path.clone(),
+            zone_or_root: format!("root:{}", cand.root),
+            size_bytes: cand.stats.total_bytes,
+            file_count: cand.stats.file_count,
+            idle_hours: cand.idle_hours,
+            extension_bytes: ext_map,
+            is_git_hint,
+            t3_state_hint: None,
+        });
+    }
+
+    let mut candidates = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let mut block_reasons = Vec::new();
+        let mut ext_map = raw.extension_bytes;
+
+        let hard_denied = is_hard_denied_path(&raw.path) || is_hard_denied_root(&raw.path);
+        if hard_denied {
+            block_reasons.push("hard-denied system, personal, or credential path".into());
+        }
+
+        let meta_opt = std::fs::symlink_metadata(&raw.path).ok();
+        let is_valid_dir = match &meta_opt {
+            Some(m) if m.file_type().is_symlink() => {
+                block_reasons.push("path is a symlink (refused)".into());
+                false
+            }
+            Some(m) if m.is_dir() => true,
+            Some(_) => {
+                block_reasons.push("path is not a directory".into());
+                false
+            }
+            None => {
+                block_reasons.push("directory no longer exists or is unreadable".into());
+                false
+            }
+        };
+
+        // Ensure accurate extension distribution when radar truncated `top_extensions` or map is empty.
+        let ext_sum: u64 = ext_map.values().copied().sum();
+        if is_valid_dir
+            && !hard_denied
+            && (ext_map.is_empty() || (raw.size_bytes > 0 && ext_sum * 10 < raw.size_bytes * 9))
+            && let Some(ref m) = meta_opt
+            && let Ok(stats) = measure_directory(&raw.path, m.dev())
+        {
+            ext_map.clear();
+            for (ext, bytes) in stats.extension_bytes {
+                *ext_map.entry(normalize_ext(&ext)).or_insert(0) += bytes;
+            }
+        }
+
+        // Check for `.git`, credentials, and databases.
+        if raw.is_git_hint || raw.path.join(".git").exists() {
+            block_reasons.push("contains .git repository (never compress git internals)".into());
+        }
+        for ext in ext_map.keys() {
+            if DATABASE_EXTENSIONS.contains(&ext.as_str()) {
+                block_reasons.push(format!("contains database files ({})", ext));
+                break;
+            }
+        }
+        for ext in ext_map.keys() {
+            if CREDENTIAL_EXTENSIONS.contains(&ext.as_str()) {
+                block_reasons.push(format!("contains credential/key files ({})", ext));
+                break;
+            }
+        }
+        if is_valid_dir
+            && !hard_denied
+            && let Some(ref m) = meta_opt
+        {
+            let full_walk = raw.size_bytes < 512 * 1024 * 1024 && raw.file_count <= 10_000;
+            for reason in inspect_protected_content(&raw.path, m.dev(), full_walk) {
+                if !block_reasons.contains(&reason) {
+                    block_reasons.push(reason);
+                }
+            }
+        }
+
+        let compressible_ratio = compute_compressible_ratio(&ext_map);
+        if compressible_ratio < MIN_COMPRESSIBLE_RATIO {
+            block_reasons.push(format!(
+                "compressible_ratio {:.2} < {:.2} (mostly already-compressed media/archives)",
+                compressible_ratio, MIN_COMPRESSIBLE_RATIO
+            ));
+        }
+
+        // Live safety checks: T3, open FDs/processes, leases, UPS, timing lease.
+        if let Some(ref hint) = raw.t3_state_hint
+            && hint != "idle"
+        {
+            block_reasons.push(format!("t3_code: radar reported state '{}'", hint));
+        }
+        let tv = t3_snap.check_path(&raw.path, true);
+        if tv.state != ActivityState::Idle {
+            block_reasons.push(format!("t3_code: {}", tv.reason));
+        }
+        let pv = proc_snap.check_path(&raw.path);
+        if pv.state != ActivityState::Idle {
+            block_reasons.push(format!("os_process: {}", pv.reason));
+        }
+        let lv = lease_store.check_path(&raw.path, false, false);
+        if lv.state != ActivityState::Idle {
+            block_reasons.push(format!("cooperative_leases: {}", lv.reason));
+        }
+        if ups_blocked {
+            block_reasons.push("UPS workload-block sentinel active".into());
+        }
+        if let Some(ref veto) = timing_veto {
+            block_reasons.push(format!("timing_lease_veto: {}", veto));
+        }
+
+        let backend = if is_valid_dir {
+            detect_fs_backend(&raw.path).to_string()
+        } else {
+            "unsupported".to_string()
+        };
+        if backend == "unsupported" {
+            block_reasons.push(
+                "filesystem does not support transparent cold compression (requires Linux btrfs or macOS APFS)".into(),
+            );
+        }
+
+        let suggested_command = build_suggested_command(&backend, &raw.path);
+        let eligible = block_reasons.is_empty();
+
+        candidates.push(CompressionCandidate {
+            path: raw.path,
+            zone_or_root: raw.zone_or_root,
+            size_bytes: raw.size_bytes,
+            idle_days: raw.idle_hours / 24.0,
+            compressible_ratio,
+            backend,
+            eligible,
+            block_reasons,
+            suggested_command,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.eligible
+            .cmp(&a.eligible)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let total_candidate_bytes: u64 = candidates
+        .iter()
+        .filter(|c| c.eligible)
+        .map(|c| c.size_bytes)
+        .sum();
+
+    let report_backend = candidates
+        .iter()
+        .find(|c| c.backend != "unsupported")
+        .map(|c| c.backend.clone())
+        .unwrap_or_else(|| detect_default_host_backend(policy));
+
+    ColdCompressionReport {
+        backend: report_backend,
+        dry_run: true,
+        candidates,
+        total_candidate_bytes,
+        applied_count: 0,
+        reclaimed_bytes: 0,
+    }
+}
+
+/// Apply transparent cold-tier compression to up to `max_dirs` eligible candidates.
+///
+/// SAFETY INVARIANTS:
+/// - Refuses to run as root (UID 0), during UPS protection, or during a benchmark timing lease.
+/// - Re-verifies hard-denied paths, `.git`/credentials/databases, T3, cooperative leases,
+///   and live open FDs immediately before touching each directory.
+/// - On Linux btrfs: runs in-place, lossless `btrfs filesystem defragment -r -czstd`.
+/// - On macOS APFS: runs `ditto --hfsCompression` to a fresh same-device sibling temp dir,
+///   verifies exit code 0 AND exact file/directory counts AND unchanged source identity & zero
+///   open FDs, swaps via backup sibling, rechecks backup open FDs, and only then removes backup.
+pub fn apply_cold_compression(
+    policy: &Policy,
+    report: &ColdCompressionReport,
+    max_dirs: usize,
+) -> Result<ColdCompressionReport> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(WsgcError::SafetyViolation(
+            "wsgc refuses to run cold compression as root (UID 0)".into(),
+        ));
+    }
+    if policy.ups_sentinels.iter().any(|p| p.exists()) {
+        return Err(WsgcError::SafetyViolation(
+            "UPS workload-block sentinel is active; aborting cold compression".into(),
+        ));
+    }
+    let ext_queues = ExternalQueuesSnapshot::load_all(&policy.external_queues);
+    if let Some(veto) = ext_queues.timing_lease_veto() {
+        return Err(WsgcError::SafetyViolation(veto));
+    }
+
+    let t3_snap = T3Snapshot::load(&policy.t3);
+    let lease_store = LeaseStore::load(&policy.state_dir);
+
+    let mut out = report.clone();
+    out.dry_run = false;
+    out.applied_count = 0;
+    out.reclaimed_bytes = 0;
+
+    for cand in &mut out.candidates {
+        if out.applied_count >= max_dirs {
+            break;
+        }
+        if !cand.eligible {
+            continue;
+        }
+
+        if is_hard_denied_path(&cand.path) || is_hard_denied_root(&cand.path) {
+            cand.eligible = false;
+            cand.block_reasons
+                .push("recheck: hard-denied path refused".into());
+            continue;
+        }
+
+        let before_id = match FileIdentity::capture(&cand.path) {
+            Ok(id) => id,
+            Err(e) => {
+                cand.eligible = false;
+                cand.block_reasons
+                    .push(format!("recheck: identity capture failed: {}", e));
+                continue;
+            }
+        };
+
+        let protected = inspect_protected_content(&cand.path, before_id.dev, true);
+        if !protected.is_empty() {
+            cand.eligible = false;
+            cand.block_reasons.extend(protected);
+            continue;
+        }
+
+        let tv = t3_snap.check_path(&cand.path, true);
+        if tv.state != ActivityState::Idle {
+            cand.eligible = false;
+            cand.block_reasons
+                .push(format!("recheck t3_code: {}", tv.reason));
+            continue;
+        }
+        let lv = lease_store.check_path(&cand.path, false, false);
+        if lv.state != ActivityState::Idle {
+            cand.eligible = false;
+            cand.block_reasons
+                .push(format!("recheck cooperative_leases: {}", lv.reason));
+            continue;
+        }
+        match has_open_files_now(&cand.path) {
+            Ok(false) => {}
+            Ok(true) => {
+                cand.eligible = false;
+                cand.block_reasons
+                    .push("recheck: open file descriptor detected".into());
+                continue;
+            }
+            Err(e) => {
+                cand.eligible = false;
+                cand.block_reasons
+                    .push(format!("recheck: open-FD check failed (fail-closed): {}", e));
+                continue;
+            }
+        }
+
+        match cand.backend.as_str() {
+            "btrfs_zstd" => match apply_btrfs_zstd(&cand.path, before_id.dev) {
+                Ok(saved) => {
+                    out.applied_count += 1;
+                    out.reclaimed_bytes = out.reclaimed_bytes.saturating_add(saved);
+                }
+                Err(msg) => {
+                    cand.eligible = false;
+                    cand.block_reasons.push(msg);
+                }
+            },
+            "apfs_ditto_hfs" => match apply_apfs_ditto_hfs(&cand.path, &before_id) {
+                Ok(saved) => {
+                    out.applied_count += 1;
+                    out.reclaimed_bytes = out.reclaimed_bytes.saturating_add(saved);
+                }
+                Err(msg) => {
+                    cand.eligible = false;
+                    cand.block_reasons.push(msg);
+                }
+            },
+            _ => {
+                cand.eligible = false;
+                cand.block_reasons
+                    .push(format!("unsupported compression backend '{}'", cand.backend));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn apply_btrfs_zstd(path: &Path, expected_dev: u64) -> std::result::Result<u64, String> {
+    if detect_fs_backend(path) != "btrfs_zstd" {
+        return Err("recheck: filesystem is no longer btrfs".into());
+    }
+    let before = tree_inventory(path, expected_dev)?;
+    let out = Command::new("btrfs")
+        .args(["filesystem", "defragment", "-r", "-czstd"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run btrfs defragment: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "btrfs filesystem defragment failed (code {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let after = tree_inventory(path, expected_dev)?;
+    Ok(before.allocated_bytes.saturating_sub(after.allocated_bytes))
+}
+
+fn apply_apfs_ditto_hfs(
+    path: &Path,
+    before_id: &FileIdentity,
+) -> std::result::Result<u64, String> {
+    if detect_fs_backend(path) != "apfs_ditto_hfs" {
+        return Err("recheck: filesystem is not APFS".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "refusing to compress path without parent directory".to_string())?;
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("stat parent {}: {}", parent.display(), e))?;
+    if parent_meta.file_type().is_symlink() || parent_meta.dev() != before_id.dev {
+        return Err("parent directory is a symlink or on a different device".into());
+    }
+
+    let src_inv = tree_inventory(path, before_id.dev)?;
+
+    let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let base = sanitize_basename(path);
+    let dst_tmp = parent.join(format!(".wsgc-hfs-dst-{}-{}-{}", std::process::id(), ts, base));
+    let bak_tmp = parent.join(format!(".wsgc-hfs-bak-{}-{}-{}", std::process::id(), ts, base));
+
+    // Refuse if either staging or backup sibling already exists (including dangling symlinks).
+    if std::fs::symlink_metadata(&dst_tmp).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing staging path {}",
+            dst_tmp.display()
+        ));
+    }
+    if std::fs::symlink_metadata(&bak_tmp).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing backup path {}",
+            bak_tmp.display()
+        ));
+    }
+
+    let ditto_bin = if Path::new("/usr/bin/ditto").is_file() {
+        "/usr/bin/ditto"
+    } else {
+        "ditto"
+    };
+    let out = Command::new(ditto_bin)
+        .arg("--hfsCompression")
+        .arg(path)
+        .arg(&dst_tmp)
+        .output()
+        .map_err(|e| format!("failed to run ditto: {}", e))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err(format!(
+            "ditto --hfsCompression failed (code {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    // Verify destination exists, is a real directory, and is strictly on the same device.
+    let dst_meta = match std::fs::symlink_metadata(&dst_tmp) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => m,
+        _ => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err("ditto output missing or not a directory".into());
+        }
+    };
+    if dst_meta.dev() != before_id.dev {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err("ditto output crossed filesystem device boundary".into());
+    }
+
+    // Verify destination entry counts match source BEFORE touching the original.
+    let dst_inv = match tree_inventory(&dst_tmp, before_id.dev) {
+        Ok(inv) => inv,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err(format!("failed to verify compressed copy: {}", e));
+        }
+    };
+    if dst_inv.file_count != src_inv.file_count || dst_inv.dir_count != src_inv.dir_count {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err(format!(
+            "file/dir count mismatch after ditto (src files={} dirs={}, dst files={} dirs={}); original preserved untouched",
+            src_inv.file_count, src_inv.dir_count, dst_inv.file_count, dst_inv.dir_count
+        ));
+    }
+
+    // Anti-TOCTOU check: verify source was not modified or opened while `ditto` ran.
+    let cur_id = match FileIdentity::capture(path) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err(format!("source changed during ditto: {}", e));
+        }
+    };
+    if cur_id != *before_id {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err("source directory identity changed during ditto; aborted safely".into());
+    }
+    let cur_inv = match tree_inventory(path, before_id.dev) {
+        Ok(inv) => inv,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err(format!("source verification failed during ditto: {}", e));
+        }
+    };
+    if cur_inv.newest_mtime_secs != src_inv.newest_mtime_secs
+        || cur_inv.file_count != src_inv.file_count
+    {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err("source contents modified during ditto; aborted safely".into());
+    }
+    match has_open_files_now(path) {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err("open file detected before swap; aborted safely".into());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err(format!(
+                "pre-swap open-FD check failed ({}); aborted safely",
+                e
+            ));
+        }
+    }
+
+    // Two-step atomic sibling swap: move original aside -> move compressed copy into place.
+    if let Err(e) = std::fs::rename(path, &bak_tmp) {
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err(format!("failed to stage original for swap: {}", e));
+    }
+    if let Err(e) = std::fs::rename(&dst_tmp, path) {
+        let _ = std::fs::rename(&bak_tmp, path);
+        let _ = std::fs::remove_dir_all(&dst_tmp);
+        return Err(format!(
+            "failed to move compressed copy into place (restored original): {}",
+            e
+        ));
+    }
+
+    // Post-swap open-FD race check on the staged original: rollback if anything opened it!
+    match has_open_files_now(&bak_tmp) {
+        Ok(false) => {}
+        Ok(true) | Err(_) => {
+            let _ = std::fs::rename(path, &dst_tmp);
+            let _ = std::fs::rename(&bak_tmp, path);
+            let _ = std::fs::remove_dir_all(&dst_tmp);
+            return Err(
+                "open file race detected on staged original after swap; restored original".into(),
+            );
+        }
+    }
+
+    // Only now remove the staged backup copy.
+    if let Err(e) = std::fs::remove_dir_all(&bak_tmp) {
+        return Err(format!(
+            "compressed copy installed at {}, but cleanup of backup {} failed: {}",
+            path.display(),
+            bak_tmp.display(),
+            e
+        ));
+    }
+
+    Ok(src_inv.allocated_bytes.saturating_sub(dst_inv.allocated_bytes))
+}
+
+pub fn render_cold_compression(rep: &ColdCompressionReport) -> String {
+    let mut out = String::new();
+    let eligible_count = rep.candidates.iter().filter(|c| c.eligible).count();
+    out.push_str(&format!(
+        "Cold-Tier Transparent Compression (backend={}, mode={}):\n",
+        rep.backend,
+        if rep.dry_run { "dry-run" } else { "applied" }
+    ));
+    out.push_str(&format!(
+        "  candidates:      {} total ({} eligible, {} eligible bytes)\n",
+        rep.candidates.len(),
+        eligible_count,
+        format_bytes(rep.total_candidate_bytes)
+    ));
+    if !rep.dry_run {
+        out.push_str(&format!(
+            "  applied:         {} dir(s), reclaimed {}\n",
+            rep.applied_count,
+            format_bytes(rep.reclaimed_bytes)
+        ));
+    }
+
+    if !rep.candidates.is_empty() {
+        out.push_str("\nCandidates:\n");
+        for c in &rep.candidates {
+            out.push_str(&format!(
+                "  {:>10}  {:8}  idle={:>5.1}d  comp={:>5.1}%  {:16}  {}\n",
+                format_bytes(c.size_bytes),
+                if c.eligible { "ELIGIBLE" } else { "BLOCKED" },
+                c.idle_days,
+                c.compressible_ratio * 100.0,
+                c.zone_or_root,
+                c.path.display()
+            ));
+            if c.eligible {
+                out.push_str(&format!("      cmd: {}\n", c.suggested_command));
+            } else {
+                for r in &c.block_reasons {
+                    out.push_str(&format!("      block: {}\n", r));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Default)]
+struct TreeInventory {
+    file_count: u64,
+    dir_count: u64,
+    allocated_bytes: u64,
+    newest_mtime_secs: i64,
+}
+
+fn tree_inventory(root: &Path, expected_dev: u64) -> std::result::Result<TreeInventory, String> {
+    let root_meta =
+        std::fs::symlink_metadata(root).map_err(|e| format!("stat {}: {}", root.display(), e))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!("{} is not a regular directory", root.display()));
+    }
+    if root_meta.dev() != expected_dev {
+        return Err(format!("device mismatch at {}", root.display()));
+    }
+
+    let mut inv = TreeInventory {
+        dir_count: 1,
+        newest_mtime_secs: root_meta.mtime(),
+        ..Default::default()
+    };
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let rd =
+            std::fs::read_dir(&cur).map_err(|e| format!("read_dir {}: {}", cur.display(), e))?;
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.dev() != expected_dev {
+                return Err(format!(
+                    "cross-device entry encountered at {}",
+                    ep.display()
+                ));
+            }
+            if meta.mtime() > inv.newest_mtime_secs {
+                inv.newest_mtime_secs = meta.mtime();
+            }
+            if meta.file_type().is_symlink() {
+                inv.file_count = inv.file_count.saturating_add(1);
+            } else if meta.is_dir() {
+                inv.dir_count = inv.dir_count.saturating_add(1);
+                stack.push(ep);
+            } else if meta.is_file() {
+                inv.file_count = inv.file_count.saturating_add(1);
+                inv.allocated_bytes = inv
+                    .allocated_bytes
+                    .saturating_add(meta.blocks().saturating_mul(512));
+            }
+        }
+    }
+
+    Ok(inv)
+}
+
+/// Inspect a candidate directory for `.git`, credentials, or database files.
+/// When `recursive` is false, inspects immediate children only (used alongside full
+/// `extension_bytes` for very large dirs during read-only planning; `apply_cold_compression`
+/// always passes `recursive = true`).
+fn inspect_protected_content(root: &Path, expected_dev: u64, recursive: bool) -> Vec<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let max_depth = if recursive { usize::MAX } else { 1 };
+
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let lower = fname.to_ascii_lowercase();
+
+            if lower == ".git" {
+                push_unique(
+                    &mut reasons,
+                    "contains .git repository (never compress git internals)",
+                );
+            }
+            if is_hard_denied_path(&ep) {
+                push_unique(
+                    &mut reasons,
+                    "contains hard-denied credential or protected path",
+                );
+            }
+            if DATABASE_FILENAMES.contains(&lower.as_str())
+                || ep
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        let dot_ext = format!(".{}", e.to_ascii_lowercase());
+                        DATABASE_EXTENSIONS.contains(&dot_ext.as_str())
+                    })
+                    .unwrap_or(false)
+            {
+                push_unique(&mut reasons, "contains database files");
+            }
+
+            if depth < max_depth
+                && let Ok(meta) = std::fs::symlink_metadata(&ep)
+                && meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.dev() == expected_dev
+            {
+                stack.push((ep, depth + 1));
+            }
+        }
+    }
+
+    reasons
+}
+
+fn push_unique(vec: &mut Vec<String>, msg: &str) {
+    if !vec.iter().any(|s| s == msg) {
+        vec.push(msg.to_string());
+    }
+}
+
+pub fn compute_compressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f64 {
+    let mut total = 0u64;
+    let mut incompressible = 0u64;
+    for (ext, bytes) in extension_bytes {
+        let norm = normalize_ext(ext);
+        total = total.saturating_add(*bytes);
+        if INCOMPRESSIBLE_EXTENSIONS.contains(&norm.as_str()) {
+            incompressible = incompressible.saturating_add(*bytes);
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let compressible = total.saturating_sub(incompressible);
+    (compressible as f64) / (total as f64)
+}
+
+fn normalize_ext(ext: &str) -> String {
+    let lower = ext.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "(none)" {
+        "(none)".to_string()
+    } else if lower.starts_with('.') {
+        lower
+    } else {
+        format!(".{}", lower)
+    }
+}
+
+fn build_suggested_command(backend: &str, path: &Path) -> String {
+    let q = shell_quote(&path.to_string_lossy());
+    match backend {
+        "btrfs_zstd" => format!("btrfs filesystem defragment -r -czstd {}", q),
+        "apfs_ditto_hfs" => {
+            let tmp_dst = format!("{}.wsgc-hfs", path.display());
+            format!(
+                "ditto --hfsCompression {} {}",
+                q,
+                shell_quote(&tmp_dst)
+            )
+        }
+        _ => "# unsupported filesystem (requires Linux btrfs or macOS APFS)".to_string(),
+    }
+}
+
+fn detect_default_host_backend(policy: &Policy) -> String {
+    for vol in policy.volumes.values() {
+        if vol.mount_point.exists() {
+            let b = detect_fs_backend(&vol.mount_point);
+            if b != "unsupported" {
+                return b.to_string();
+            }
+        }
+    }
+    if policy.state_dir.exists() {
+        return detect_fs_backend(&policy.state_dir).to_string();
+    }
+    detect_fs_backend(Path::new("/")).to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_fs_backend(path: &Path) -> &'static str {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+
+    if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0
+            && ((st.f_type as u64) & 0xFFFF_FFFF) == BTRFS_SUPER_MAGIC
+        {
+            return "btrfs_zstd";
+        }
+    }
+
+    if let Ok(out) = Command::new("findmnt")
+        .args(["-no", "FSTYPE", "-T"])
+        .arg(path)
+        .output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .eq_ignore_ascii_case("btrfs")
+    {
+        return "btrfs_zstd";
+    }
+
+    "unsupported"
+}
+
+#[cfg(target_os = "macos")]
+fn detect_fs_backend(path: &Path) -> &'static str {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0 {
+            let fs_type = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
+            if fs_type.eq_ignore_ascii_case("apfs") {
+                return "apfs_ditto_hfs";
+            }
+            return "unsupported";
+        }
+    }
+
+    if let Ok(out) = Command::new("diskutil").arg("info").arg(path).output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let t = line.trim();
+            if (t.starts_with("File System Personality:") || t.starts_with("Type (Bundle):"))
+                && t.to_ascii_lowercase().contains("apfs")
+            {
+                return "apfs_ditto_hfs";
+            }
+        }
+    }
+
+    "unsupported"
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn detect_fs_backend(_path: &Path) -> &'static str {
+    "unsupported"
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '@' | '+' | '='))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}

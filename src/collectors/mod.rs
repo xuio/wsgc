@@ -78,78 +78,151 @@ pub struct CollectorReport {
     pub items: Vec<CollectorItem>,
 }
 
-/// Run all enabled system-level collectors strictly read-only.
+/// Scan profile controlling whether heavy cold collectors run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanProfile {
+    #[default]
+    Full,
+    Fast,
+}
+
+/// Run all enabled system-level collectors strictly read-only (`ScanProfile::Full`).
 pub fn collect_all(
     policy: &Policy,
     now: DateTime<Utc>,
     t3_snap: &T3Snapshot,
     proc_snap: &ProcessSnapshot,
 ) -> Vec<CollectorReport> {
-    let mut reports = Vec::new();
-    let mut next_id = 1usize;
+    collect_all_with_profile(policy, now, t3_snap, proc_snap, ScanProfile::Full)
+}
 
-    if policy.collectors.nix_store.enabled {
-        reports.push(nix_store::collect(
-            &policy.collectors.nix_store,
-            now,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.containers.enabled {
-        reports.push(containers::collect(
-            &policy.collectors.containers,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.xcode_simulators.enabled {
-        reports.push(xcode::collect(
-            &policy.collectors.xcode_simulators,
-            now,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.package_caches.enabled {
-        reports.push(package_caches::collect(
-            &policy.collectors.package_caches,
-            now,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.tmp_scratch.enabled {
-        reports.push(tmp_scratch::collect(
-            &policy.collectors.tmp_scratch,
-            now,
-            t3_snap,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.vm_storage.enabled {
-        reports.push(vm_storage::collect(
-            &policy.collectors.vm_storage,
-            now,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.dedup.enabled {
-        reports.push(dedup::collect(
-            &policy.collectors.dedup,
-            &policy.state_dir,
-            proc_snap,
-            &mut next_id,
-        ));
-    }
-    if policy.collectors.system_junk.enabled {
-        reports.push(system_junk::collect(
-            &policy.collectors.system_junk,
-            now,
-            &mut next_id,
-        ));
+/// Run enabled system-level collectors strictly read-only, in parallel using `std::thread::scope`.
+///
+/// - `ScanProfile::Fast` runs ONLY fast/hot collectors (`nix_store`, `containers`,
+///   `package_caches`, `tmp_scratch`), skipping heavy cold scans (`dedup`, `vm_storage`,
+///   `xcode_simulators`, `system_junk`).
+/// - `ScanProfile::Full` runs all enabled collectors in parallel.
+///
+/// Reports are joined in deterministic canonical order and `item.id` values are
+/// renumbered deterministically (`col_0001`, `col_0002`, ...) after joining.
+pub fn collect_all_with_profile(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    profile: ScanProfile,
+) -> Vec<CollectorReport> {
+    let run_cold = profile == ScanProfile::Full;
+
+    let mut reports: Vec<CollectorReport> = std::thread::scope(|s| {
+        let h_nix = policy.collectors.nix_store.enabled.then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                nix_store::collect(&policy.collectors.nix_store, now, proc_snap, &mut local_id)
+            })
+        });
+        let h_containers = policy.collectors.containers.enabled.then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                containers::collect(&policy.collectors.containers, proc_snap, &mut local_id)
+            })
+        });
+        let h_xcode = (run_cold && policy.collectors.xcode_simulators.enabled).then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                xcode::collect(
+                    &policy.collectors.xcode_simulators,
+                    now,
+                    proc_snap,
+                    &mut local_id,
+                )
+            })
+        });
+        let h_pkg = policy.collectors.package_caches.enabled.then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                package_caches::collect(
+                    &policy.collectors.package_caches,
+                    now,
+                    proc_snap,
+                    &mut local_id,
+                )
+            })
+        });
+        let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                tmp_scratch::collect(
+                    &policy.collectors.tmp_scratch,
+                    now,
+                    t3_snap,
+                    proc_snap,
+                    &mut local_id,
+                )
+            })
+        });
+        let h_vm = (run_cold && policy.collectors.vm_storage.enabled).then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                vm_storage::collect(&policy.collectors.vm_storage, now, proc_snap, &mut local_id)
+            })
+        });
+        let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                dedup::collect(
+                    &policy.collectors.dedup,
+                    &policy.state_dir,
+                    proc_snap,
+                    &mut local_id,
+                )
+            })
+        });
+        let h_junk = (run_cold && policy.collectors.system_junk.enabled).then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                system_junk::collect(&policy.collectors.system_junk, now, &mut local_id)
+            })
+        });
+
+        let mut out = Vec::with_capacity(8);
+        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 8] = [
+            ("nix_store", h_nix),
+            ("containers", h_containers),
+            ("xcode_simulators", h_xcode),
+            ("package_caches", h_pkg),
+            ("tmp_scratch", h_tmp),
+            ("vm_storage", h_vm),
+            ("dedup", h_dedup),
+            ("system_junk", h_junk),
+        ];
+
+        for (name, handle) in handles {
+            if let Some(h) = handle {
+                match h.join() {
+                    Ok(rep) => out.push(rep),
+                    Err(_) => out.push(CollectorReport {
+                        name: name.into(),
+                        enabled: true,
+                        ok: false,
+                        detail: "collector thread panicked".into(),
+                        total_bytes: 0,
+                        reclaimable_bytes: 0,
+                        items: Vec::new(),
+                    }),
+                }
+            }
+        }
+        out
+    });
+
+    // Deterministically renumber item IDs across all joined collector reports.
+    let mut next_id = 1usize;
+    for report in &mut reports {
+        for item in &mut report.items {
+            item.id = next_collector_id(&mut next_id);
+        }
     }
 
     reports

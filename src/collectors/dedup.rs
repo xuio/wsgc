@@ -5,13 +5,15 @@ use crate::detectors::process::ProcessSnapshot;
 use crate::fs::{is_hard_denied_path, sanitize_basename};
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use jwalk::WalkDir;
-use rusqlite::{Connection, params};
+use jwalk::WalkDirGeneric;
+use jwalk::rayon::prelude::*;
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Built-in excludes for duplicate-file scanning (git internals, virtual envs, caches).
 const BUILTIN_DEDUP_EXCLUDES: &[&str] = &[
@@ -64,34 +66,59 @@ impl HashCache {
         Some(Self { conn })
     }
 
-    fn get_partial(&self, c: &FileCand) -> Option<[u8; 32]> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT partial_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
-                params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        blob.and_then(|v| v.try_into().ok())
+    fn get_partial_batch(&self, cands: &[FileCand]) -> Vec<Option<[u8; 32]>> {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT partial_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
+        ) else {
+            return vec![None; cands.len()];
+        };
+        cands
+            .iter()
+            .map(|c| {
+                let blob: Option<Vec<u8>> = stmt
+                    .query_row(
+                        params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                blob.and_then(|v| v.try_into().ok())
+            })
+            .collect()
     }
 
-    fn get_full(&self, c: &FileCand) -> Option<[u8; 32]> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT full_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
-                params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        blob.and_then(|v| v.try_into().ok())
+    fn get_full_batch(&self, cands: &[FileCand]) -> Vec<Option<[u8; 32]>> {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT full_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
+        ) else {
+            return vec![None; cands.len()];
+        };
+        cands
+            .iter()
+            .map(|c| {
+                let blob: Option<Vec<u8>> = stmt
+                    .query_row(
+                        params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                blob.and_then(|v| v.try_into().ok())
+            })
+            .collect()
     }
 
-    fn put_partial(&self, c: &FileCand, hash: &[u8; 32], now_ts: i64) {
-        let _ = self.conn.execute(
+    fn put_partial_batch(&mut self, rows: &[(FileCand, [u8; 32])], now_ts: i64) {
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(tx) = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        if let Ok(mut stmt) = tx.prepare_cached(
             "INSERT INTO file_hashes (dev, ino, size, mtime_secs, ctime_secs, partial_sha256, full_sha256, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
              ON CONFLICT(dev, ino) DO UPDATE SET
@@ -107,12 +134,33 @@ impl HashCache {
                  ELSE NULL
                END,
                updated_at = excluded.updated_at",
-            params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime, hash.as_slice(), now_ts],
-        );
+        ) {
+            for (c, hash) in rows {
+                let _ = stmt.execute(params![
+                    c.dev as i64,
+                    c.ino as i64,
+                    c.size as i64,
+                    c.mtime,
+                    c.ctime,
+                    hash.as_slice(),
+                    now_ts
+                ]);
+            }
+        }
+        let _ = tx.commit();
     }
 
-    fn put_full(&self, c: &FileCand, hash: &[u8; 32], now_ts: i64) {
-        let _ = self.conn.execute(
+    fn put_full_batch(&mut self, rows: &[(FileCand, [u8; 32])], now_ts: i64) {
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(tx) = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        if let Ok(mut stmt) = tx.prepare_cached(
             "INSERT INTO file_hashes (dev, ino, size, mtime_secs, ctime_secs, partial_sha256, full_sha256, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
              ON CONFLICT(dev, ino) DO UPDATE SET
@@ -121,8 +169,20 @@ impl HashCache {
                ctime_secs = excluded.ctime_secs,
                full_sha256 = excluded.full_sha256,
                updated_at = excluded.updated_at",
-            params![c.dev as i64, c.ino as i64, c.size as i64, c.mtime, c.ctime, hash.as_slice(), now_ts],
-        );
+        ) {
+            for (c, hash) in rows {
+                let _ = stmt.execute(params![
+                    c.dev as i64,
+                    c.ino as i64,
+                    c.size as i64,
+                    c.mtime,
+                    c.ctime,
+                    hash.as_slice(),
+                    now_ts
+                ]);
+            }
+        }
+        let _ = tx.commit();
     }
 
     fn prune_stale(&self, now_ts: i64) {
@@ -137,8 +197,9 @@ impl HashCache {
 ///
 /// Pipeline (zero false positives, bounded I/O):
 /// 1. Group regular files `>= min_file_mib` by `(dev, size)`, deduplicating hardlinks `(dev, ino)`.
-/// 2. Compute 3-window partial SHA-256 (head + mid + tail 64 KiB) only for colliding sizes.
-/// 3. Compute full streaming SHA-256 only for colliding partial hashes.
+/// 2. Compute 3-window partial SHA-256 (head + mid + tail 64 KiB) in parallel for cache misses.
+/// 3. Compute full streaming SHA-256 in parallel for colliding partial hashes, batching SQLite
+///    `hash_cache.sqlite` updates in a single `BEGIN IMMEDIATE ... COMMIT` transaction per stage.
 /// 4. Filter out files that are ALREADY CoW clones on APFS (`F_LOG2PHYS`) or Linux btrfs/xfs (`FIEMAP`).
 ///
 /// Suggests both zero-data-loss CoW deduplication (`cp -c` / `cp --reflink=always`)
@@ -150,13 +211,33 @@ pub fn collect(
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_extra_candidates(cfg, state_dir, proc_snap, &[], next_id)
+}
+
+/// Same as `collect`, plus optional pre-discovered `extra_files` fed directly into Stage 1
+/// (applying identical symlink, hard-deny, size, sparse-file, and hardlink-inode checks).
+pub fn collect_with_extra_candidates(
+    cfg: &DedupCollectorConfig,
+    state_dir: &Path,
+    proc_snap: &ProcessSnapshot,
+    extra_files: &[PathBuf],
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_file_mib * 1024 * 1024;
     let excludes = build_excludes(&cfg.exclude);
     let mut by_dev_size: BTreeMap<(u64, u64), Vec<FileCand>> = BTreeMap::new();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
-    let hash_cache = HashCache::open(state_dir);
+    let mut hash_cache = HashCache::open(state_dir);
     let now_ts = Utc::now().timestamp();
+
+    let walk_parallelism = if jwalk::rayon::current_thread_index().is_some() {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonDefaultPool {
+            busy_timeout: Duration::from_secs(10),
+        }
+    };
 
     for root_dir in &cfg.dirs {
         let Ok(root_meta) = std::fs::symlink_metadata(root_dir) else {
@@ -168,12 +249,16 @@ pub fn collect(
         let expected_dev = root_meta.dev();
         let ex_clone = excludes.clone();
 
-        for entry in WalkDir::new(root_dir)
+        for entry in WalkDirGeneric::<((), Option<FileCand>)>::new(root_dir)
+            .parallelism(walk_parallelism.clone())
             .follow_links(false)
             .skip_hidden(false)
             .max_depth(cfg.max_depth)
             .process_read_dir(move |_depth, _path, _state, children| {
-                children.retain(|res| match res {
+                // Filter symlinks, excludes, hard-denied paths, cross-device boundaries,
+                // and small/sparse files IN PARALLEL on jwalk worker threads so only
+                // large candidate files cross the channel to the main thread!
+                children.retain_mut(|res| match res {
                     Ok(e) => {
                         if e.file_type.is_symlink() {
                             return false;
@@ -182,11 +267,41 @@ pub fn collect(
                         if ex_clone.is_match(name.as_ref()) {
                             return false;
                         }
-                        if e.file_type.is_dir()
-                            && let Ok(m) = std::fs::symlink_metadata(e.path())
-                        {
-                            return m.dev() == expected_dev;
+                        let p = e.path();
+                        if is_hard_denied_path(&p) {
+                            return false;
                         }
+                        if e.file_type.is_dir() {
+                            return std::fs::symlink_metadata(&p)
+                                .map(|m| !m.file_type().is_symlink() && m.dev() == expected_dev)
+                                .unwrap_or(false);
+                        }
+                        if !e.file_type.is_file() {
+                            return false;
+                        }
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                            return false;
+                        };
+                        if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                            return false;
+                        }
+                        let size = meta.len();
+                        if size < min_bytes {
+                            return false;
+                        }
+                        let alloc = meta.blocks().saturating_mul(512);
+                        if alloc < min_bytes / 2 {
+                            return false;
+                        }
+                        e.client_state = Some(FileCand {
+                            path: p,
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                            size,
+                            mtime: meta.mtime(),
+                            ctime: meta.ctime(),
+                            phys_offset: None,
+                        });
                         true
                     }
                     Err(_) => false,
@@ -196,111 +311,182 @@ pub fn collect(
             let Ok(entry) = entry else {
                 continue;
             };
-            if !entry.file_type.is_file() || entry.file_type.is_symlink() {
-                continue;
-            }
-            let p = entry.path();
-            if is_hard_denied_path(&p) {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            let Some(cand) = entry.client_state else {
                 continue;
             };
-            if meta.dev() != expected_dev {
-                continue;
-            }
-            let size = meta.len();
-            if size < min_bytes {
-                continue;
-            }
-            // Skip sparse files whose allocated blocks are tiny compared to logical size.
-            let alloc = meta.blocks().saturating_mul(512);
-            if alloc < min_bytes / 2 {
-                continue;
-            }
             // Deduplicate existing hardlinks so they aren't counted as separate copies.
-            if !seen_inodes.insert((meta.dev(), meta.ino())) {
+            if !seen_inodes.insert((cand.dev, cand.ino)) {
                 continue;
             }
             scanned_files += 1;
             by_dev_size
-                .entry((meta.dev(), size))
+                .entry((cand.dev, cand.size))
                 .or_default()
-                .push(FileCand {
-                    path: p,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    size,
-                    mtime: meta.mtime(),
-                    ctime: meta.ctime(),
-                    phys_offset: None,
-                });
+                .push(cand);
         }
     }
 
-    // Keep only size buckets with >= 2 distinct files.
-    let size_buckets: Vec<Vec<FileCand>> = by_dev_size
-        .into_values()
-        .filter(|v| v.len() >= 2)
-        .collect();
+    // Ingest any caller-supplied extra candidate files with identical safety/size filters.
+    for extra in extra_files {
+        if is_hard_denied_path(extra) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(extra) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let size = meta.len();
+        if size < min_bytes {
+            continue;
+        }
+        let alloc = meta.blocks().saturating_mul(512);
+        if alloc < min_bytes / 2 {
+            continue;
+        }
+        if !seen_inodes.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        scanned_files += 1;
+        by_dev_size
+            .entry((meta.dev(), size))
+            .or_default()
+            .push(FileCand {
+                path: extra.clone(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size,
+                mtime: meta.mtime(),
+                ctime: meta.ctime(),
+                phys_offset: None,
+            });
+    }
 
-    // Stage 2: 3-window partial hash (using persistent SQLite cache keyed on dev/ino/size/mtime/ctime).
+    // Keep only size buckets with >= 2 distinct files, sorted deterministically before capping.
+    let mut stage2_cands: Vec<FileCand> = Vec::new();
+    for mut bucket in by_dev_size.into_values() {
+        if bucket.len() < 2 {
+            continue;
+        }
+        bucket.sort_by(|a, b| a.path.cmp(&b.path));
+        for cand in bucket {
+            if stage2_cands.len() >= cfg.max_files_hashed {
+                break;
+            }
+            stage2_cands.push(cand);
+        }
+        if stage2_cands.len() >= cfg.max_files_hashed {
+            break;
+        }
+    }
+
+    // Stage 2: 3-window partial hash (batched SQLite lookup -> parallel miss hashing -> single tx write).
     let mut partial_buckets: BTreeMap<(u64, [u8; 32]), Vec<FileCand>> = BTreeMap::new();
-    let mut hashed_count = 0usize;
     let mut cache_hits = 0usize;
     let mut full_hashed = 0usize;
-    'outer: for bucket in size_buckets {
-        for cand in bucket {
-            if hashed_count >= cfg.max_files_hashed {
-                break 'outer;
-            }
-            hashed_count += 1;
-            let ph = if let Some(cached) = hash_cache.as_ref().and_then(|c| c.get_partial(&cand)) {
-                cache_hits += 1;
-                Some(cached)
-            } else if let Ok(computed) = partial_sha256(&cand.path, cand.size) {
-                if let Some(ref cache) = hash_cache {
-                    cache.put_partial(&cand, &computed, now_ts);
-                }
-                Some(computed)
-            } else {
-                None
-            };
-            if let Some(ph) = ph {
-                partial_buckets.entry((cand.dev, ph)).or_default().push(cand);
-            }
+
+    let cached_partials = hash_cache
+        .as_ref()
+        .map(|c| c.get_partial_batch(&stage2_cands))
+        .unwrap_or_else(|| vec![None; stage2_cands.len()]);
+
+    let mut partial_misses: Vec<FileCand> = Vec::new();
+    for (cand, cached) in stage2_cands.into_iter().zip(cached_partials.into_iter()) {
+        if let Some(ph) = cached {
+            cache_hits += 1;
+            partial_buckets.entry((cand.dev, ph)).or_default().push(cand);
+        } else {
+            partial_misses.push(cand);
         }
+    }
+
+    let newly_partial: Vec<(FileCand, [u8; 32])> = if partial_misses.len() > 1 {
+        partial_misses
+            .into_par_iter()
+            .filter_map(|cand| partial_sha256(&cand.path, cand.size).ok().map(|h| (cand, h)))
+            .collect()
+    } else {
+        partial_misses
+            .into_iter()
+            .filter_map(|cand| partial_sha256(&cand.path, cand.size).ok().map(|h| (cand, h)))
+            .collect()
+    };
+
+    if let Some(ref mut cache) = hash_cache {
+        cache.put_partial_batch(&newly_partial, now_ts);
+    }
+    for (cand, ph) in newly_partial {
+        partial_buckets.entry((cand.dev, ph)).or_default().push(cand);
     }
 
     // Stage 3: Full streaming SHA-256 on partial-hash collisions + LIVE physical extent check!
     // SAFETY INVARIANT: physical extent offset is NEVER cached so external CoW clones/reflinks
     // are always detected immediately, and `cow_deduplicate_group` always re-hashes live.
-    let mut full_buckets: BTreeMap<(u64, [u8; 32]), Vec<FileCand>> = BTreeMap::new();
+    let mut stage3_cands: Vec<FileCand> = Vec::new();
     for (_key, bucket) in partial_buckets {
-        if bucket.len() < 2 {
-            continue;
-        }
-        for mut cand in bucket {
-            let fh = if let Some(cached) = hash_cache.as_ref().and_then(|c| c.get_full(&cand)) {
-                cache_hits += 1;
-                Some(cached)
-            } else if let Ok(computed) = full_sha256(&cand.path) {
-                full_hashed += 1;
-                if let Some(ref cache) = hash_cache {
-                    cache.put_full(&cand, &computed, now_ts);
-                }
-                Some(computed)
-            } else {
-                None
-            };
-            if let Some(fh) = fh {
-                cand.phys_offset = first_physical_offset(&cand.path);
-                full_buckets.entry((cand.dev, fh)).or_default().push(cand);
-            }
+        if bucket.len() >= 2 {
+            stage3_cands.extend(bucket);
         }
     }
-    if let Some(ref cache) = hash_cache {
+
+    let cached_fulls = hash_cache
+        .as_ref()
+        .map(|c| c.get_full_batch(&stage3_cands))
+        .unwrap_or_else(|| vec![None; stage3_cands.len()]);
+
+    let mut full_ready: Vec<(FileCand, [u8; 32])> = Vec::new();
+    let mut full_misses: Vec<FileCand> = Vec::new();
+    for (cand, cached) in stage3_cands.into_iter().zip(cached_fulls.into_iter()) {
+        if let Some(fh) = cached {
+            cache_hits += 1;
+            full_ready.push((cand, fh));
+        } else {
+            full_misses.push(cand);
+        }
+    }
+
+    let newly_full: Vec<(FileCand, [u8; 32])> = if full_misses.len() > 1 {
+        full_misses
+            .into_par_iter()
+            .filter_map(|cand| full_sha256(&cand.path).ok().map(|h| (cand, h)))
+            .collect()
+    } else {
+        full_misses
+            .into_iter()
+            .filter_map(|cand| full_sha256(&cand.path).ok().map(|h| (cand, h)))
+            .collect()
+    };
+    full_hashed += newly_full.len();
+
+    if let Some(ref mut cache) = hash_cache {
+        cache.put_full_batch(&newly_full, now_ts);
         cache.prune_stale(now_ts);
+    }
+    full_ready.extend(newly_full);
+
+    // LIVE physical extent check (never cached) to skip files that are already CoW clones.
+    let with_phys: Vec<(FileCand, [u8; 32])> = if full_ready.len() > 1 {
+        full_ready
+            .into_par_iter()
+            .map(|(mut cand, fh)| {
+                cand.phys_offset = first_physical_offset(&cand.path);
+                (cand, fh)
+            })
+            .collect()
+    } else {
+        full_ready
+            .into_iter()
+            .map(|(mut cand, fh)| {
+                cand.phys_offset = first_physical_offset(&cand.path);
+                (cand, fh)
+            })
+            .collect()
+    };
+
+    let mut full_buckets: BTreeMap<(u64, [u8; 32]), Vec<FileCand>> = BTreeMap::new();
+    for (cand, fh) in with_phys {
+        full_buckets.entry((cand.dev, fh)).or_default().push(cand);
     }
 
     let mut items = Vec::new();
@@ -366,7 +552,7 @@ pub fn collect(
         );
 
         items.push(CollectorItem {
-            id: next_collector_id(next_id),
+            id: String::new(),
             collector: "dedup".into(),
             kind: "duplicate_files".into(),
             label,
@@ -385,7 +571,14 @@ pub fn collect(
         });
     }
 
-    items.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+    items.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    for item in &mut items {
+        item.id = next_collector_id(next_id);
+    }
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
     let reclaimable_bytes = items
         .iter()

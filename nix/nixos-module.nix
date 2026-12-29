@@ -7,7 +7,30 @@
 }:
 let
   cfg = config.services.wsgc;
+  hasFastSchedule = cfg.fastIntervalSeconds != null;
   upsSentinels = cfg.settings.ups_sentinels or [ "/run/xuio-ups-protection/workloads-blocked.json" ];
+  runArgs = lib.concatStringsSep " " (
+    [
+      "--config"
+      (lib.escapeShellArg (toString cfg.policyFile))
+      "run"
+    ]
+    ++ lib.optionals hasFastSchedule [
+      "--profile"
+      "full"
+    ]
+    ++ lib.optionals (cfg.prometheusOutputFile != null) [
+      "--prometheus-out"
+      (lib.escapeShellArg cfg.prometheusOutputFile)
+    ]
+  );
+  fastRunArgs = lib.concatStringsSep " " [
+    "--config"
+    (lib.escapeShellArg (toString cfg.policyFile))
+    "run"
+    "--profile"
+    "fast"
+  ];
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
     runtimeInputs = [
@@ -19,9 +42,34 @@ let
     ];
     text = ''
       export PATH="$PATH:/run/wrappers/bin:/run/current-system/sw/bin"
-      exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
-        run \
-        ${lib.optionalString (cfg.prometheusOutputFile != null) "--prometheus-out ${lib.escapeShellArg cfg.prometheusOutputFile}"}
+      exec wsgc ${runArgs}
+    '';
+  };
+  fastRunScript = pkgs.writeShellApplication {
+    name = "wsgc-scheduled-run-fast";
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+      pkgs.util-linux
+    ];
+    text = ''
+      export PATH="$PATH:/run/wrappers/bin:/run/current-system/sw/bin"
+      exec wsgc ${fastRunArgs}
+    '';
+  };
+  watchWritersScript = pkgs.writeShellApplication {
+    name = "wsgc-watch-writers";
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.openssh
+      pkgs.procps
+    ];
+    text = ''
+      export PATH="$PATH:/run/wrappers/bin:/run/current-system/sw/bin"
+      exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} watch-writers
     '';
   };
 in
@@ -54,30 +102,92 @@ in
       '';
     };
 
-    systemd.services.wsgc = {
-      description = "wsgc deterministic AI-aware workspace garbage collector";
-      unitConfig.ConditionPathExists = map (p: "!${p}") upsSentinels;
-      serviceConfig = {
-        Type = "oneshot";
-        User = cfg.user;
-        ExecStart = lib.getExe runScript;
-        Nice = 10;
-        IOSchedulingClass = "idle";
-        CPUQuota = "25%";
-        MemoryMax = "512M";
-        NoNewPrivileges = true;
-        PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
+    systemd.services = {
+      wsgc = {
+        description = "wsgc deterministic AI-aware workspace garbage collector";
+        unitConfig.ConditionPathExists = map (p: "!${p}") upsSentinels;
+        serviceConfig = {
+          Type = "oneshot";
+          User = cfg.user;
+          ExecStart = lib.getExe runScript;
+          Nice = 10;
+          IOSchedulingClass = "idle";
+          CPUQuota = "25%";
+          MemoryMax = "768M";
+          NoNewPrivileges = true;
+          PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
+        };
+      };
+    }
+    // lib.optionalAttrs hasFastSchedule {
+      wsgc-fast = {
+        description = "wsgc fast-profile workspace scan and policy enforcement";
+        unitConfig.ConditionPathExists = map (p: "!${p}") upsSentinels;
+        serviceConfig = {
+          Type = "oneshot";
+          User = cfg.user;
+          ExecStart = lib.getExe fastRunScript;
+          Nice = 10;
+          IOSchedulingClass = "idle";
+          CPUQuota = "25%";
+          MemoryMax = "768M";
+          NoNewPrivileges = true;
+          PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
+        };
+      };
+    }
+    // lib.optionalAttrs cfg.watchWriters.enable {
+      wsgc-watch-writers = {
+        description = "wsgc lightweight live runaway-disk-writer watchdog";
+        unitConfig.ConditionPathExists = map (p: "!${p}") upsSentinels;
+        serviceConfig = {
+          Type = "oneshot";
+          User = cfg.user;
+          ExecStart = lib.getExe watchWritersScript;
+          Nice = 15;
+          IOSchedulingClass = "idle";
+          CPUQuota = "10%";
+          MemoryMax = "128M";
+          NoNewPrivileges = true;
+          PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
+        };
       };
     };
 
-    systemd.timers.wsgc = {
-      description = "Periodic wsgc workspace scan and policy enforcement";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "5m";
-        OnUnitInactiveSec = "${toString cfg.intervalSeconds}s";
-        RandomizedDelaySec = "60s";
-        Unit = "wsgc.service";
+    systemd.timers = {
+      wsgc = {
+        description = "Periodic wsgc workspace scan and policy enforcement";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "5m";
+          OnUnitInactiveSec = "${toString cfg.intervalSeconds}s";
+          RandomizedDelaySec = "60s";
+          Unit = "wsgc.service";
+        };
+      };
+    }
+    // lib.optionalAttrs hasFastSchedule {
+      wsgc-fast = {
+        description = "Frequent fast-profile wsgc workspace scan";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "2m";
+          OnUnitInactiveSec = "${toString cfg.fastIntervalSeconds}s";
+          RandomizedDelaySec = "30s";
+          Unit = "wsgc-fast.service";
+        };
+      };
+    }
+    // lib.optionalAttrs cfg.watchWriters.enable {
+      wsgc-watch-writers = {
+        description = "Periodic lightweight wsgc runaway-writer watchdog";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "2m";
+          OnUnitInactiveSec = "${toString cfg.watchWriters.intervalSeconds}s";
+          RandomizedDelaySec = "15s";
+          Unit = "wsgc-watch-writers.service";
+        };
       };
     };
   };

@@ -2,12 +2,15 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use wsgc::advise;
+use wsgc::collectors::ScanProfile;
 use wsgc::config::Policy;
 use wsgc::detectors::lease;
+use wsgc::detectors::process::ProcessSnapshot;
 use wsgc::executor;
 use wsgc::planner;
 use wsgc::planner::explain;
 use wsgc::provenance;
+use wsgc::reclaim;
 use wsgc::telemetry;
 
 #[derive(Debug, Parser)]
@@ -29,11 +32,17 @@ struct Cli {
 enum Commands {
     /// Scan declared roots and print a read-only human or JSON summary
     Scan {
+        /// Scan profile: `full` (all collectors + radar) or `fast` (active roots, tmp, caches, containers, nix)
+        #[arg(long, default_value = "full")]
+        profile: String,
         #[arg(long)]
         json: bool,
     },
     /// Build a deterministic cleanup plan (read-only)
     Plan {
+        /// Scan profile: `full` or `fast`
+        #[arg(long, default_value = "full")]
+        profile: String,
         #[arg(long)]
         json: bool,
     },
@@ -77,6 +86,42 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Audit Git worktrees (T3 & repo-local AI pools) and bloated .git directories (strictly read-only)
+    Worktrees {
+        #[command(subcommand)]
+        action: WorktreesCmd,
+    },
+    /// Plan or apply lossless filesystem-native transparent compression (btrfs zstd / APFS ditto) on cold directories
+    CompressCold {
+        #[arg(long, default_value_t = 30)]
+        min_idle_days: u64,
+        #[arg(long, default_value_t = 5)]
+        min_size_gib: u64,
+        #[arg(long, default_value_t = 5)]
+        max_dirs: usize,
+        /// Actually execute compression (default is read-only dry-run plan)
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely plan or prune stale small entries in temp inode-bomb directories (e.g. macOS $TMPDIR)
+    PruneTmpInodes {
+        /// Target temp directory (defaults to macOS $TMPDIR if set, else /tmp)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 72)]
+        idle_hours: u64,
+        #[arg(long, default_value_t = 1024)]
+        max_entry_kib: u64,
+        #[arg(long, default_value_t = 50000)]
+        max_delete: usize,
+        /// Actually remove eligible aged small entries (default is dry-run)
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Explain every safety verdict and block reason for a candidate, collector, or radar ID
     Explain {
         candidate_id: String,
@@ -85,6 +130,9 @@ enum Commands {
     },
     /// Execute a scheduled scan + policy action (strictly read-only in mode="report")
     Run {
+        /// Scan profile: `full` or `fast`
+        #[arg(long, default_value = "full")]
+        profile: String,
         #[arg(long)]
         prometheus_out: Option<PathBuf>,
         #[arg(long)]
@@ -188,6 +236,15 @@ enum HooksCmd {
     Print,
 }
 
+#[derive(Debug, Subcommand)]
+enum WorktreesCmd {
+    /// Classify every linked worktree (clean+pushed, clean local-only, active, dirty) and bloated .git dirs
+    Audit {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -217,8 +274,9 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
         other => {
             let policy = Policy::load(&cli.config)?;
             match other {
-                Commands::Scan { json } | Commands::Plan { json } => {
-                    let plan = planner::build_plan(&policy)?;
+                Commands::Scan { profile, json } | Commands::Plan { profile, json } => {
+                    let sp = parse_profile(&profile);
+                    let plan = planner::build_plan_with_profile(&policy, sp)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&plan)?);
                     } else {
@@ -353,6 +411,74 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
+                Commands::Worktrees { action } => match action {
+                    WorktreesCmd::Audit { json } => {
+                        let rep = reclaim::worktrees::audit_worktrees(&policy)?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&rep)?);
+                        } else {
+                            print!("{}", reclaim::worktrees::render_worktrees_audit(&rep));
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
+                Commands::CompressCold {
+                    min_idle_days,
+                    min_size_gib,
+                    max_dirs,
+                    apply,
+                    json,
+                } => {
+                    let plan = planner::build_plan(&policy)?;
+                    let planned = reclaim::compress::plan_cold_compression(
+                        &policy,
+                        &plan,
+                        min_idle_days,
+                        min_size_gib,
+                    );
+                    let final_rep = if apply {
+                        reclaim::compress::apply_cold_compression(&policy, &planned, max_dirs)?
+                    } else {
+                        planned
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&final_rep)?);
+                    } else {
+                        print!("{}", reclaim::compress::render_cold_compression(&final_rep));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::PruneTmpInodes {
+                    dir,
+                    idle_hours,
+                    max_entry_kib,
+                    max_delete,
+                    apply,
+                    json,
+                } => {
+                    let target = dir.unwrap_or_else(|| {
+                        std::env::var("TMPDIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    });
+                    let proc_snap = ProcessSnapshot::capture();
+                    let rep = reclaim::inode_prune::prune_stale_tmp_entries(
+                        &target,
+                        idle_hours,
+                        max_entry_kib.saturating_mul(1024),
+                        max_delete,
+                        !apply,
+                        &proc_snap,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        print!("{}", reclaim::inode_prune::render_inode_prune(&rep));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
                 Commands::SelfTag {
                     path,
                     reason,
@@ -407,10 +533,12 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     Ok(ExitCode::from(1))
                 }
                 Commands::Run {
+                    profile,
                     prometheus_out,
                     json,
                 } => {
-                    let plan = planner::build_plan(&policy)?;
+                    let sp = parse_profile(&profile);
+                    let plan = planner::build_plan_with_profile(&policy, sp)?;
                     let report = executor::apply_plan(&policy, &plan)?;
                     if let Some(ref prom_path) = prometheus_out {
                         telemetry::write_prometheus_atomic(&policy, &plan, prom_path)?;
@@ -504,6 +632,13 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                 Commands::Lease { .. } | Commands::HookCheck { .. } => unreachable!(),
             }
         }
+    }
+}
+
+fn parse_profile(raw: &str) -> ScanProfile {
+    match raw.to_ascii_lowercase().as_str() {
+        "fast" => ScanProfile::Fast,
+        _ => ScanProfile::Full,
     }
 }
 

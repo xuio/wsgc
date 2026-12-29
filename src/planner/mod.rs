@@ -71,6 +71,13 @@ pub struct Plan {
 }
 
 pub fn build_plan(policy: &Policy) -> Result<Plan> {
+    build_plan_with_profile(policy, crate::collectors::ScanProfile::Full)
+}
+
+pub fn build_plan_with_profile(
+    policy: &Policy,
+    profile: crate::collectors::ScanProfile,
+) -> Result<Plan> {
     let now = Utc::now();
     let plan_id = format!("plan-{}", now.format("%Y%m%dT%H%M%SZ"));
 
@@ -81,6 +88,7 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
     let proc_snap = ProcessSnapshot::capture();
     let lease_store = LeaseStore::load(&policy.state_dir);
     let ext_queues = ExternalQueuesSnapshot::load_all(&policy.external_queues);
+    let dir_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
 
     let timing_lease_veto = ext_queues.timing_lease_veto();
 
@@ -161,6 +169,7 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
             &proc_snap,
             &lease_store,
             &ext_queues,
+            dir_cache.as_ref(),
             &mut next_id,
         )?;
 
@@ -203,8 +212,9 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    // Run opt-in tool-native system collectors (100% read-only during planning).
-    let collectors = crate::collectors::collect_all(policy, now, &t3_snap, &proc_snap);
+    // Run opt-in tool-native system collectors in parallel (100% read-only during planning).
+    let collectors =
+        crate::collectors::collect_all_with_profile(policy, now, &t3_snap, &proc_snap, profile);
 
     // Collect paths already covered by collectors so `radar` never double-counts them.
     let mut covered_paths: Vec<PathBuf> = Vec::new();
@@ -218,7 +228,20 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
             }
         }
     }
-    let radar = crate::radar::scan_radar(policy, now, &t3_snap, &covered_paths);
+    let radar = match profile {
+        crate::collectors::ScanProfile::Full => {
+            crate::radar::scan_radar_cached(policy, now, &t3_snap, &covered_paths, true)
+        }
+        crate::collectors::ScanProfile::Fast => crate::radar::RadarReport {
+            enabled: false,
+            min_size_gib: policy.radar.min_size_gib,
+            zones: Vec::new(),
+            entries: Vec::new(),
+        },
+    };
+    if let Some(ref dc) = dir_cache {
+        dc.prune_stale(now.timestamp());
+    }
 
     let mut plan = Plan {
         schema: 1,
@@ -261,6 +284,7 @@ fn scan_root(
     proc_snap: &ProcessSnapshot,
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
+    dir_cache: Option<&crate::fs::DirSizeCache>,
     next_id: &mut usize,
 ) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
@@ -455,7 +479,14 @@ fn scan_root(
                         // Always inspect each individual worktree directory in the pool:
                         // even if an inner cache matched, a stale 14-15 GiB `.codex-worktrees/<wt>`
                         // checkout must never hide behind a tiny `.pytest_cache`!
-                        if let Ok(wt_stats) = measure_directory(&wt_dir, expected_dev) {
+                        if let Ok(wt_stats) = crate::fs::measure_directory_cached(
+                            dir_cache,
+                            &wt_dir,
+                            expected_dev,
+                            now.timestamp(),
+                            crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                            crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
+                        ) {
                             let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
                             if residual >= unknown_threshold_bytes {
                                 discovered_any = true;
@@ -642,7 +673,14 @@ fn scan_root(
 
         // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
         if !discovered_any {
-            if let Ok(stats) = measure_directory(&proj_dir, expected_dev)
+            if let Ok(stats) = crate::fs::measure_directory_cached(
+                dir_cache,
+                &proj_dir,
+                expected_dev,
+                now.timestamp(),
+                crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
+            )
                 && stats.total_bytes >= unknown_threshold_bytes
                 && let Ok(identity) = FileIdentity::capture(&proj_dir)
             {
@@ -702,7 +740,14 @@ fn scan_root(
                 {
                     continue;
                 }
-                if let Ok(stats) = measure_directory(&child, expected_dev)
+                if let Ok(stats) = crate::fs::measure_directory_cached(
+                    dir_cache,
+                    &child,
+                    expected_dev,
+                    now.timestamp(),
+                    crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                    crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
+                )
                     && stats.total_bytes >= unknown_threshold_bytes
                     && let Ok(identity) = FileIdentity::capture(&child)
                 {

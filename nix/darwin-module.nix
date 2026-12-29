@@ -7,6 +7,29 @@
 }:
 let
   cfg = config.services.wsgc;
+  hasFastSchedule = cfg.fastIntervalSeconds != null;
+  runArgs = lib.concatStringsSep " " (
+    [
+      "--config"
+      (lib.escapeShellArg (toString cfg.policyFile))
+      "run"
+    ]
+    ++ lib.optionals hasFastSchedule [
+      "--profile"
+      "full"
+    ]
+    ++ lib.optionals (cfg.prometheusOutputFile != null) [
+      "--prometheus-out"
+      (lib.escapeShellArg cfg.prometheusOutputFile)
+    ]
+  );
+  fastRunArgs = lib.concatStringsSep " " [
+    "--config"
+    (lib.escapeShellArg (toString cfg.policyFile))
+    "run"
+    "--profile"
+    "fast"
+  ];
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
     runtimeInputs = [
@@ -17,9 +40,32 @@ let
     ];
     text = ''
       export PATH="$PATH:/run/current-system/sw/bin:/opt/homebrew/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-      exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
-        run \
-        ${lib.optionalString (cfg.prometheusOutputFile != null) "--prometheus-out ${lib.escapeShellArg cfg.prometheusOutputFile}"}
+      exec wsgc ${runArgs}
+    '';
+  };
+  fastRunScript = pkgs.writeShellApplication {
+    name = "wsgc-scheduled-run-fast";
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+    ];
+    text = ''
+      export PATH="$PATH:/run/current-system/sw/bin:/opt/homebrew/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      exec wsgc ${fastRunArgs}
+    '';
+  };
+  watchWritersScript = pkgs.writeShellApplication {
+    name = "wsgc-watch-writers";
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.openssh
+    ];
+    text = ''
+      export PATH="$PATH:/run/current-system/sw/bin:/opt/homebrew/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} watch-writers
     '';
   };
 in
@@ -48,17 +94,49 @@ in
       ''}
     '';
 
-    launchd.user.agents.wsgc = {
-      serviceConfig = {
-        Label = "io.github.xuio.wsgc";
-        ProgramArguments = [ "${runScript}/bin/wsgc-scheduled-run" ];
-        ProcessType = "Background";
-        LowPriorityBackgroundIO = true;
-        Nice = 15;
-        StartInterval = cfg.intervalSeconds;
-        RunAtLoad = false;
-        StandardOutPath = "/tmp/wsgc.out.log";
-        StandardErrorPath = "/tmp/wsgc.err.log";
+    launchd.user.agents = {
+      wsgc = {
+        serviceConfig = {
+          Label = "io.github.xuio.wsgc";
+          ProgramArguments = [ "${runScript}/bin/wsgc-scheduled-run" ];
+          ProcessType = "Background";
+          LowPriorityBackgroundIO = true;
+          Nice = 15;
+          StartInterval = cfg.intervalSeconds;
+          RunAtLoad = false;
+          StandardOutPath = "/tmp/wsgc.out.log";
+          StandardErrorPath = "/tmp/wsgc.err.log";
+        };
+      };
+    }
+    // lib.optionalAttrs hasFastSchedule {
+      wsgc-fast = {
+        serviceConfig = {
+          Label = "io.github.xuio.wsgc-fast";
+          ProgramArguments = [ "${fastRunScript}/bin/wsgc-scheduled-run-fast" ];
+          ProcessType = "Background";
+          LowPriorityBackgroundIO = true;
+          Nice = 15;
+          StartInterval = cfg.fastIntervalSeconds;
+          RunAtLoad = false;
+          StandardOutPath = "/tmp/wsgc-fast.out.log";
+          StandardErrorPath = "/tmp/wsgc-fast.err.log";
+        };
+      };
+    }
+    // lib.optionalAttrs cfg.watchWriters.enable {
+      wsgc-watch-writers = {
+        serviceConfig = {
+          Label = "io.github.xuio.wsgc-watch-writers";
+          ProgramArguments = [ "${watchWritersScript}/bin/wsgc-watch-writers" ];
+          ProcessType = "Background";
+          LowPriorityBackgroundIO = true;
+          Nice = 15;
+          StartInterval = cfg.watchWriters.intervalSeconds;
+          RunAtLoad = false;
+          StandardOutPath = "/tmp/wsgc-watch-writers.out.log";
+          StandardErrorPath = "/tmp/wsgc-watch-writers.err.log";
+        };
       };
     };
   };

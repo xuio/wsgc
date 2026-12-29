@@ -93,65 +93,22 @@ pub fn collect(
             continue;
         }
         let expected_dev = dir_meta.dev();
-        let Ok(entries) = std::fs::read_dir(&resolved_dir) else {
-            continue;
-        };
-        scanned_dirs += 1;
 
         let mut tiny_idle_count = 0usize;
         let mut tiny_idle_bytes = 0u64;
 
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
-                continue;
-            }
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if excludes.is_match(&name) || is_hard_denied_path(&p) {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || meta.dev() != expected_dev {
-                continue;
-            }
-            // HARD INVARIANT: strictly inspect ONLY entries owned by the unprivileged wsgc user.
-            if meta.uid() != my_uid {
-                continue;
-            }
-
-            let (size_bytes, newest_mtime) = if ft.is_dir() {
-                // APFS (macOS) fast-path: an empty directory always has st_nlink == 2 and st_size <= 64.
-                // Skipping open/getdirentries/close saves ~670k syscalls on 223k empty `.tmp*` dirs!
-                if cfg!(target_os = "macos") && meta.nlink() == 2 && meta.len() <= 64 {
-                    (0, meta.mtime())
-                } else {
-                    let Ok(stats) = measure_directory_serial(&p, expected_dev) else {
-                        continue;
-                    };
-                    (stats.total_bytes, stats.newest_mtime_secs)
-                }
-            } else {
-                let alloc = meta.blocks().saturating_mul(512);
-                let b = if alloc > 0 && alloc < meta.len() {
-                    alloc
-                } else {
-                    meta.len()
-                };
-                (b, meta.mtime())
-            };
-
+        let mut record_entry = |p: PathBuf,
+                                name: String,
+                                is_dir: bool,
+                                size_bytes: u64,
+                                newest_mtime: i64| {
             if size_bytes < min_bytes {
                 let age_h = ((now.timestamp() - newest_mtime).max(0) as f64) / 3600.0;
                 if age_h >= cfg.idle_hours as f64 {
                     tiny_idle_count += 1;
                     tiny_idle_bytes = tiny_idle_bytes.saturating_add(size_bytes.max(4096));
                 }
-                continue;
+                return;
             }
 
             let idle_hours = ((now.timestamp() - newest_mtime).max(0) as f64) / 3600.0;
@@ -173,9 +130,9 @@ pub fn collect(
 
             let eligible = blocks.is_empty();
             items.push(CollectorItem {
-                id: next_collector_id(next_id),
+                id: String::new(),
                 collector: "tmp_scratch".into(),
-                kind: if ft.is_dir() {
+                kind: if is_dir {
                     "tmp_dir".into()
                 } else {
                     "tmp_file".into()
@@ -197,12 +154,137 @@ pub fn collect(
                 },
                 block_reasons: blocks,
             });
+        };
+
+        // On macOS, prefer `getattrlistbulk(2)` to enumerate thousands of `$TMPDIR` entries
+        // in bulk with zero per-entry `lstat()` and zero `open()`/`readdir()` on empty dirs.
+        // Automatically falls back to `std::fs::read_dir` on any error or non-macOS OS.
+        let mut used_fast_bulk = false;
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(fast_entries) = crate::fs::fast_list_dir_entries(&resolved_dir) {
+                used_fast_bulk = true;
+                scanned_dirs += 1;
+                for entry in fast_entries {
+                    let is_dir = match entry.file_type {
+                        crate::fs::FastFileType::Dir => true,
+                        crate::fs::FastFileType::File => false,
+                        _ => continue,
+                    };
+                    if excludes.is_match(&entry.name) {
+                        continue;
+                    }
+                    let p = resolved_dir.join(&entry.name);
+                    if is_hard_denied_path(&p) || entry.is_mountpoint {
+                        continue;
+                    }
+                    // Verify filesystem boundary without extra syscall when ATTR_CMN_DEVID was returned.
+                    if let Some(dev) = entry.dev {
+                        if dev != expected_dev {
+                            continue;
+                        }
+                    } else {
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                            continue;
+                        }
+                    }
+                    // HARD INVARIANT: strictly inspect ONLY entries owned by the unprivileged wsgc user.
+                    if entry.uid != my_uid {
+                        continue;
+                    }
+
+                    let (size_bytes, newest_mtime) = if is_dir {
+                        // APFS `ATTR_DIR_ENTRYCOUNT == 0` identifies empty dirs directly from
+                        // the bulk syscall: zero open(), zero lstat(), zero readdir()!
+                        if entry.dir_entry_count == Some(0) {
+                            (0, entry.mtime_secs)
+                        } else {
+                            let Ok(stats) = measure_directory_serial(&p, expected_dev) else {
+                                continue;
+                            };
+                            (stats.total_bytes, stats.newest_mtime_secs)
+                        }
+                    } else if let Some(len) = entry.data_length {
+                        let alloc = entry.alloc_size.unwrap_or(0);
+                        let b = if alloc > 0 && alloc < len { alloc } else { len };
+                        (b, entry.mtime_secs)
+                    } else {
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        let alloc = meta.blocks().saturating_mul(512);
+                        let b = if alloc > 0 && alloc < meta.len() {
+                            alloc
+                        } else {
+                            meta.len()
+                        };
+                        (b, meta.mtime())
+                    };
+
+                    record_entry(p, entry.name, is_dir, size_bytes, newest_mtime);
+                }
+            }
+        }
+
+        if !used_fast_bulk {
+            let Ok(entries) = std::fs::read_dir(&resolved_dir) else {
+                continue;
+            };
+            scanned_dirs += 1;
+
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                    continue;
+                }
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if excludes.is_match(&name) || is_hard_denied_path(&p) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                    continue;
+                }
+                // HARD INVARIANT: strictly inspect ONLY entries owned by the unprivileged wsgc user.
+                if meta.uid() != my_uid {
+                    continue;
+                }
+
+                let (size_bytes, newest_mtime) = if ft.is_dir() {
+                    if cfg!(target_os = "macos") && meta.nlink() == 2 && meta.len() <= 64 {
+                        (0, meta.mtime())
+                    } else {
+                        let Ok(stats) = measure_directory_serial(&p, expected_dev) else {
+                            continue;
+                        };
+                        (stats.total_bytes, stats.newest_mtime_secs)
+                    }
+                } else {
+                    let alloc = meta.blocks().saturating_mul(512);
+                    let b = if alloc > 0 && alloc < meta.len() {
+                        alloc
+                    } else {
+                        meta.len()
+                    };
+                    (b, meta.mtime())
+                };
+
+                record_entry(p, name, ft.is_dir(), size_bytes, newest_mtime);
+            }
         }
 
         // Surface inode-bomb temp directories (e.g. >10k stale `.tmp*` dirs in macOS $TMPDIR).
         if tiny_idle_count >= 10_000 {
             items.push(CollectorItem {
-                id: next_collector_id(next_id),
+                id: String::new(),
                 collector: "tmp_scratch".into(),
                 kind: "tmp_inode_bloat".into(),
                 label: format!(
@@ -225,7 +307,15 @@ pub fn collect(
         }
     }
 
-    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    items.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    for item in &mut items {
+        item.id = next_collector_id(next_id);
+    }
 
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
     let reclaimable_bytes = items

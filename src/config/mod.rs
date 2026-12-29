@@ -451,7 +451,7 @@ impl Default for DedupCollectorConfig {
 }
 
 fn default_dedup_min_mib() -> u64 {
-    128
+    32
 }
 
 fn default_dedup_max_depth() -> usize {

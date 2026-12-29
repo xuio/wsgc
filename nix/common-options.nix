@@ -26,7 +26,29 @@ in
     intervalSeconds = lib.mkOption {
       type = lib.types.ints.positive;
       default = 1800;
-      description = "Seconds between scheduled wsgc runs.";
+      description = "Seconds between scheduled full wsgc runs.";
+    };
+
+    fastIntervalSeconds = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        Optional frequent fast-profile scan interval in seconds. When set, a
+        dedicated fast timer runs `wsgc run --profile fast` at this interval
+        while the main timer runs `wsgc run --profile full` every
+        `intervalSeconds`. When null (default), only the main timer runs
+        `wsgc run` without `--profile`.
+      '';
+    };
+
+    watchWriters = {
+      enable = lib.mkEnableOption "lightweight periodic wsgc watch-writers runaway-disk-writer watchdog";
+
+      intervalSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 120;
+        description = "Seconds between lightweight `wsgc watch-writers` watchdog runs.";
+      };
     };
 
     policyFile = lib.mkOption {

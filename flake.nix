@@ -27,7 +27,7 @@
         {
           wsgc = pkgs.rustPlatform.buildRustPackage {
             pname = "wsgc";
-            version = "0.6.1";
+            version = "0.7.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
