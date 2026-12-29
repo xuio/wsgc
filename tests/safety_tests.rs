@@ -880,14 +880,18 @@ fn provenance_tracks_ai_vs_human_growth_dry_run_nudges_and_hook_check() {
 fn self_tag_enforces_root_boundaries_and_writes_cachedir_tag() {
     let tmp = TempDir::new().unwrap();
     let inside = tmp.path().join("projects/my-app/scratch-run-1");
+    let git_dir = tmp.path().join("projects/my-app/.git");
     let outside = tmp.path().join("outside-dir");
     std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&git_dir).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
 
     let policy = base_policy(tmp.path(), Mode::Report);
 
     // Outside configured roots -> MUST BE REJECTED!
     assert!(wsgc::provenance::self_tag_disposable(&policy, &outside, "nope", true).is_err());
+    // Hard-denied subpath (.git) -> MUST BE REJECTED!
+    assert!(wsgc::provenance::self_tag_disposable(&policy, &git_dir, "nope", true).is_err());
     // Root directory itself -> MUST BE REJECTED!
     assert!(
         wsgc::provenance::self_tag_disposable(&policy, &tmp.path().join("projects"), "nope", true)

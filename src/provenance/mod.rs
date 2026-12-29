@@ -4,7 +4,7 @@ use crate::detectors::lease::LeaseStore;
 use crate::detectors::process::ProcessSnapshot;
 use crate::detectors::t3::T3Snapshot;
 use crate::error::{Result, WsgcError};
-use crate::fs::{is_hard_denied_path, is_hard_denied_root};
+use crate::fs::is_hard_denied_path;
 use crate::planner::Plan;
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
@@ -447,7 +447,7 @@ pub fn self_tag_disposable(
         path: expanded.clone(),
         source,
     })?;
-    if is_hard_denied_root(&canon) || is_hard_denied_path(&canon) {
+    if is_hard_denied_path(&canon) {
         return Err(WsgcError::SafetyViolation(format!(
             "refusing to self-tag hard-denied path: {}",
             canon.display()
