@@ -1,3 +1,4 @@
+use crate::collectors::CollectorItem;
 use crate::planner::{Candidate, Plan};
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -94,6 +95,64 @@ pub fn render_plan_summary(plan: &Plan) -> String {
         ));
     }
 
+    if !plan.collectors.is_empty() {
+        out.push_str(&format!("\nSystem Collectors ({}):\n", plan.collectors.len()));
+        for col in &plan.collectors {
+            out.push_str(&format!(
+                "  [{}] {}: total={}, reclaimable={} ({})\n",
+                if col.ok { "OK" } else { "ERR" },
+                col.name,
+                format_bytes(col.total_bytes),
+                format_bytes(col.reclaimable_bytes),
+                col.detail
+            ));
+            for item in &col.items {
+                let idle = item
+                    .idle_hours
+                    .map(|h| format!("{:>5.1}h", h))
+                    .unwrap_or_else(|| "    - ".into());
+                out.push_str(&format!(
+                    "    {}  {:>10}  {:26}  {:8}  idle={}  {}\n",
+                    item.id,
+                    format_bytes(item.size_bytes),
+                    item.kind,
+                    if item.eligible { "ELIGIBLE" } else { "BLOCKED" },
+                    idle,
+                    item.label
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+pub fn render_collector_item_explanation(item: &CollectorItem) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Collector Item: {}\n", item.id));
+    out.push_str(&format!("Collector:      {}\n", item.collector));
+    out.push_str(&format!("Kind:           {}\n", item.kind));
+    out.push_str(&format!("Label:          {}\n", item.label));
+    if let Some(ref p) = item.path {
+        out.push_str(&format!("Path:           {}\n", p.display()));
+    }
+    out.push_str(&format!(
+        "Size:           {} (reclaimable: {})\n",
+        format_bytes(item.size_bytes),
+        format_bytes(item.reclaimable_bytes)
+    ));
+    if let Some(h) = item.idle_hours {
+        out.push_str(&format!("Idle:           {:.1}h\n", h));
+    }
+    out.push_str(&format!("Action:         {:?}\n", item.action));
+    out.push_str(&format!("Eligible:       {}\n", item.eligible));
+    out.push_str(&format!("Prune Op:       {:?}\n", item.prune_op));
+    if !item.block_reasons.is_empty() {
+        out.push_str("\nBlock Reasons:\n");
+        for b in &item.block_reasons {
+            out.push_str(&format!("  * {}\n", b));
+        }
+    }
     out
 }
 

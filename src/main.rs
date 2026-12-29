@@ -164,16 +164,29 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                 }
                 Commands::Explain { candidate_id, json } => {
                     let plan = planner::build_plan(&policy)?;
-                    let Some(cand) = plan.candidates.iter().find(|c| c.id == candidate_id) else {
-                        eprintln!("candidate '{}' not found in current scan", candidate_id);
-                        return Ok(ExitCode::from(1));
-                    };
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(cand)?);
-                    } else {
-                        print!("{}", explain::render_candidate_explanation(cand));
+                    if let Some(cand) = plan.candidates.iter().find(|c| c.id == candidate_id) {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(cand)?);
+                        } else {
+                            print!("{}", explain::render_candidate_explanation(cand));
+                        }
+                        return Ok(ExitCode::SUCCESS);
                     }
-                    Ok(ExitCode::SUCCESS)
+                    if let Some(item) = plan
+                        .collectors
+                        .iter()
+                        .flat_map(|col| col.items.iter())
+                        .find(|i| i.id == candidate_id)
+                    {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(item)?);
+                        } else {
+                            print!("{}", explain::render_collector_item_explanation(item));
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    eprintln!("candidate '{}' not found in current scan", candidate_id);
+                    Ok(ExitCode::from(1))
                 }
                 Commands::Run {
                     prometheus_out,

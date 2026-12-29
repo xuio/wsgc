@@ -18,6 +18,7 @@ let
       pkgs.util-linux
     ];
     text = ''
+      export PATH="$PATH:/run/wrappers/bin:/run/current-system/sw/bin"
       exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
         run \
         ${lib.optionalString (cfg.prometheusOutputFile != null) "--prometheus-out ${lib.escapeShellArg cfg.prometheusOutputFile}"}

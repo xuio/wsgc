@@ -85,6 +85,7 @@ fn base_policy(tmp: &Path, mode: Mode) -> Policy {
         volumes,
         roots,
         external_queues: BTreeMap::new(),
+        collectors: Default::default(),
         unknown_large_mib: 512,
     }
 }
@@ -556,4 +557,133 @@ fn nested_monorepo_caches_discovered_without_double_counting_or_touching_manual_
         "matched unverified docs/target!"
     );
     assert_eq!(paths.len(), 2);
+}
+
+#[test]
+fn broader_workspace_build_caches_require_sibling_manifests() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. SwiftPM project with Package.swift + .build/workspace-state.json
+    let swift = tmp.path().join("projects/swift-app");
+    let swift_build = swift.join(".build");
+    std::fs::create_dir_all(&swift_build).unwrap();
+    std::fs::write(swift.join("Package.swift"), "// swift-tools-version:6.0\n").unwrap();
+    std::fs::write(swift_build.join("workspace-state.json"), "{}\n").unwrap();
+
+    // 2. Python project with setup.py + venv/pyvenv.cfg + .pytest_cache
+    let py = tmp.path().join("projects/py-app");
+    let py_venv = py.join("venv");
+    let py_pytest = py.join(".pytest_cache");
+    std::fs::create_dir_all(&py_venv).unwrap();
+    std::fs::create_dir_all(&py_pytest).unwrap();
+    std::fs::write(py.join("setup.py"), "from setuptools import setup\n").unwrap();
+    std::fs::write(py_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(py_pytest.join("README.md"), "cache\n").unwrap();
+
+    // 3. CMake project with CMakeLists.txt + cmake-build-release/CMakeCache.txt
+    let cmake = tmp.path().join("projects/cpp-app");
+    let cmake_build = cmake.join("cmake-build-release");
+    std::fs::create_dir_all(&cmake_build).unwrap();
+    std::fs::write(cmake.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\n").unwrap();
+    std::fs::write(cmake_build.join("CMakeCache.txt"), "# cache\n").unwrap();
+
+    // 4. Zig project with build.zig + .zig-cache
+    let zig = tmp.path().join("projects/zig-app");
+    let zig_cache = zig.join(".zig-cache");
+    std::fs::create_dir_all(&zig_cache).unwrap();
+    std::fs::write(zig.join("build.zig"), "pub fn build() void {}\n").unwrap();
+    std::fs::write(zig_cache.join("h"), "data\n").unwrap();
+
+    // 5. Direnv with .envrc + .direnv
+    let env_proj = tmp.path().join("projects/nix-app");
+    let direnv = env_proj.join(".direnv");
+    std::fs::create_dir_all(&direnv).unwrap();
+    std::fs::write(env_proj.join(".envrc"), "use flake\n").unwrap();
+    std::fs::write(direnv.join("flake-profile"), "x\n").unwrap();
+
+    // 6. Unverified manual folders (no sibling manifest!) -> MUST NOT be matched!
+    let unverified = tmp.path().join("projects/random-folder");
+    std::fs::create_dir_all(unverified.join(".build")).unwrap();
+    std::fs::create_dir_all(unverified.join("build")).unwrap();
+    std::fs::create_dir_all(unverified.join("venv")).unwrap();
+    std::fs::create_dir_all(unverified.join(".direnv")).unwrap();
+    std::fs::write(unverified.join(".build/keep.bin"), vec![1u8; 512]).unwrap();
+    std::fs::write(unverified.join("build/keep.bin"), vec![1u8; 512]).unwrap();
+
+    let policy = base_policy(tmp.path(), Mode::Report);
+    let plan = build_plan(&policy).unwrap();
+    let paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
+
+    for expected in [&swift_build, &py_venv, &py_pytest, &cmake_build, &zig_cache, &direnv] {
+        assert!(paths.contains(expected), "missing expected cache {:?}", expected);
+    }
+    assert!(
+        !paths.iter().any(|p| p.starts_with(&unverified)),
+        "unverified folder matched: {:?}",
+        paths
+    );
+}
+
+#[test]
+fn tmp_scratch_collector_honors_excludes_modes_and_prometheus_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let scratch_root = tmp.path().join("fake-tmp");
+    let eligible_dir = scratch_root.join("bar02_fs_old");
+    let excluded_dir = scratch_root.join("fastspice-port");
+    let builtin_excluded = scratch_root.join("nix-build-foo.drv-0");
+    std::fs::create_dir_all(&eligible_dir).unwrap();
+    std::fs::create_dir_all(&excluded_dir).unwrap();
+    std::fs::create_dir_all(&builtin_excluded).unwrap();
+    std::fs::write(eligible_dir.join("sim.raw"), vec![5u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(excluded_dir.join("ref.raw"), vec![6u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(builtin_excluded.join("build.o"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Quarantine);
+    policy.collectors.tmp_scratch.enabled = true;
+    policy.collectors.tmp_scratch.action = wsgc::config::CollectorAction::Prune;
+    policy.collectors.tmp_scratch.dirs = vec![scratch_root.clone()];
+    policy.collectors.tmp_scratch.idle_hours = 0;
+    policy.collectors.tmp_scratch.min_size_mib = 1;
+    policy.collectors.tmp_scratch.exclude = vec!["fastspice-port*".into()];
+
+    let plan = build_plan(&policy).unwrap();
+    assert_eq!(plan.collectors.len(), 1);
+    let col = &plan.collectors[0];
+    assert_eq!(col.name, "tmp_scratch");
+    assert!(col.ok);
+    assert_eq!(col.items.len(), 1, "only eligible_dir should match, got {:?}", col.items);
+    assert_eq!(col.items[0].path.as_deref(), Some(eligible_dir.as_path()));
+    assert!(col.items[0].eligible);
+
+    // Prometheus metrics expose collector gauges with zero raw paths.
+    let prom = render_prometheus(&policy, &plan);
+    assert!(prom.contains("wsgc_collector_ok{collector=\"tmp_scratch\"} 1"));
+    assert!(prom.contains("wsgc_collector_reclaimable_bytes{collector=\"tmp_scratch\"}"));
+    assert!(!prom.contains("bar02_fs_old"));
+
+    // Mode::Quarantine MUST NOT execute system collector prunes!
+    let q_rep = apply_plan(&policy, &plan).unwrap();
+    assert_eq!(q_rep.applied_count, 0);
+    assert!(eligible_dir.exists());
+
+    // Mode::Enforce DOES remove eligible_dir while preserving excluded dirs!
+    policy.mode = Mode::Enforce;
+    let e_rep = apply_plan(&policy, &plan).unwrap();
+    assert_eq!(e_rep.applied_count, 1);
+    assert!(!eligible_dir.exists());
+    assert!(excluded_dir.join("ref.raw").is_file());
+    assert!(builtin_excluded.join("build.o").is_file());
+}
+
+#[test]
+fn tmp_scratch_rejects_hard_denied_dirs_in_policy_validation() {
+    let raw = r#"
+version = 1
+mode = "report"
+
+[collectors.tmp_scratch]
+enabled = true
+dirs = ["/etc"]
+"#;
+    assert!(Policy::parse_str(raw).is_err());
 }

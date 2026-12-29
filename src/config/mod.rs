@@ -59,6 +59,241 @@ pub enum RootKind {
     Caches,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectorAction {
+    #[default]
+    Report,
+    Prune,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectorsConfig {
+    #[serde(default)]
+    pub nix_store: NixStoreCollectorConfig,
+    #[serde(default)]
+    pub containers: ContainersCollectorConfig,
+    #[serde(default)]
+    pub xcode_simulators: XcodeSimulatorsCollectorConfig,
+    #[serde(default)]
+    pub package_caches: PackageCachesCollectorConfig,
+    #[serde(default)]
+    pub tmp_scratch: TmpScratchCollectorConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NixStoreCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_true")]
+    pub scan_dead_paths: bool,
+    #[serde(default = "default_true")]
+    pub scan_user_nix_cache: bool,
+    #[serde(default = "default_collector_cache_idle_hours")]
+    pub cache_idle_hours: u64,
+    #[serde(default = "default_nix_timeout_seconds")]
+    pub timeout_seconds: u64,
+}
+
+impl Default for NixStoreCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            scan_dead_paths: true,
+            scan_user_nix_cache: true,
+            cache_idle_hours: default_collector_cache_idle_hours(),
+            timeout_seconds: default_nix_timeout_seconds(),
+        }
+    }
+}
+
+fn default_collector_cache_idle_hours() -> u64 {
+    168
+}
+
+fn default_nix_timeout_seconds() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainersCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_container_engines")]
+    pub engines: Vec<String>,
+    #[serde(default = "default_collector_cache_idle_hours")]
+    pub idle_hours: u64,
+    #[serde(default = "default_true")]
+    pub prune_images: bool,
+    #[serde(default = "default_true")]
+    pub prune_build_cache: bool,
+    #[serde(default = "default_true")]
+    pub prune_containers: bool,
+    #[serde(default)]
+    pub prune_volumes: bool,
+}
+
+impl Default for ContainersCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            engines: default_container_engines(),
+            idle_hours: default_collector_cache_idle_hours(),
+            prune_images: true,
+            prune_build_cache: true,
+            prune_containers: true,
+            prune_volumes: false,
+        }
+    }
+}
+
+fn default_container_engines() -> Vec<String> {
+    vec!["podman".into(), "docker".into()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcodeSimulatorsCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_keep_latest_runtimes")]
+    pub keep_latest_runtimes: usize,
+    #[serde(default = "default_runtime_idle_days")]
+    pub runtime_idle_days: u64,
+    #[serde(default = "default_collector_cache_idle_hours")]
+    pub derived_data_idle_hours: u64,
+    #[serde(default = "default_runtime_idle_days")]
+    pub device_support_idle_days: u64,
+    #[serde(default = "default_runtime_idle_days")]
+    pub device_idle_days: u64,
+    #[serde(default = "default_true")]
+    pub prune_unavailable_devices: bool,
+    #[serde(default)]
+    pub erase_stale_devices: bool,
+}
+
+impl Default for XcodeSimulatorsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            keep_latest_runtimes: default_keep_latest_runtimes(),
+            runtime_idle_days: default_runtime_idle_days(),
+            derived_data_idle_hours: default_collector_cache_idle_hours(),
+            device_support_idle_days: default_runtime_idle_days(),
+            device_idle_days: default_runtime_idle_days(),
+            prune_unavailable_devices: true,
+            erase_stale_devices: false,
+        }
+    }
+}
+
+fn default_keep_latest_runtimes() -> usize {
+    1
+}
+
+fn default_runtime_idle_days() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageCachesCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_collector_cache_idle_hours")]
+    pub idle_hours: u64,
+    #[serde(default = "default_cache_min_mib")]
+    pub min_size_mib: u64,
+    #[serde(default = "default_package_cache_targets")]
+    pub targets: Vec<String>,
+}
+
+impl Default for PackageCachesCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            idle_hours: default_collector_cache_idle_hours(),
+            min_size_mib: default_cache_min_mib(),
+            targets: default_package_cache_targets(),
+        }
+    }
+}
+
+fn default_cache_min_mib() -> u64 {
+    128
+}
+
+fn default_package_cache_targets() -> Vec<String> {
+    vec![
+        "uv".into(),
+        "homebrew".into(),
+        "swiftpm".into(),
+        "esphome".into(),
+        "go_build".into(),
+        "pnpm".into(),
+        "npm".into(),
+        "playwright".into(),
+        "camoufox".into(),
+        "rattler".into(),
+        "torch".into(),
+        "huggingface".into(),
+        "codex_runtimes".into(),
+        "cargo_cache".into(),
+        "shipit_updaters".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmpScratchCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_tmp_dirs")]
+    pub dirs: Vec<PathBuf>,
+    #[serde(default = "default_tmp_idle_hours")]
+    pub idle_hours: u64,
+    #[serde(default = "default_tmp_min_mib")]
+    pub min_size_mib: u64,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl Default for TmpScratchCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            dirs: default_tmp_dirs(),
+            idle_hours: default_tmp_idle_hours(),
+            min_size_mib: default_tmp_min_mib(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+fn default_tmp_dirs() -> Vec<PathBuf> {
+    vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+}
+
+fn default_tmp_idle_hours() -> u64 {
+    72
+}
+
+fn default_tmp_min_mib() -> u64 {
+    64
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     #[serde(default = "default_version")]
@@ -79,6 +314,8 @@ pub struct Policy {
     pub roots: BTreeMap<String, RootConfig>,
     #[serde(default)]
     pub external_queues: BTreeMap<String, ExternalQueueConfig>,
+    #[serde(default)]
+    pub collectors: CollectorsConfig,
     #[serde(default = "default_unknown_large_mib")]
     pub unknown_large_mib: u64,
 }
@@ -312,6 +549,9 @@ impl Policy {
                 *d = expand_tilde(d);
             }
         }
+        for d in &mut self.collectors.tmp_scratch.dirs {
+            *d = expand_tilde(d);
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -356,6 +596,20 @@ impl Policy {
                         class.as_str()
                     )));
                 }
+            }
+        }
+        for d in &self.collectors.tmp_scratch.dirs {
+            if !d.is_absolute() {
+                return Err(WsgcError::Config(format!(
+                    "collectors.tmp_scratch dir must be absolute: {}",
+                    d.display()
+                )));
+            }
+            if d == Path::new("/") || crate::fs::is_hard_denied_root(d) {
+                return Err(WsgcError::SafetyViolation(format!(
+                    "collectors.tmp_scratch dir points to hard-denied path: {}",
+                    d.display()
+                )));
             }
         }
         Ok(())

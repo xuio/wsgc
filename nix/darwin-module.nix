@@ -16,7 +16,7 @@ let
       pkgs.openssh
     ];
     text = ''
-      export PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      export PATH="$PATH:/run/current-system/sw/bin:/opt/homebrew/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
         run \
         ${lib.optionalString (cfg.prometheusOutputFile != null) "--prometheus-out ${lib.escapeShellArg cfg.prometheusOutputFile}"}

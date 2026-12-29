@@ -1,4 +1,5 @@
 pub mod advise;
+pub mod collectors;
 pub mod config;
 pub mod detectors;
 pub mod error;

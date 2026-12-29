@@ -14,12 +14,14 @@ pub struct ProcessSnapshot {
     pub tmux_paths: Vec<PathBuf>,
     pub docker_mounts: Vec<PathBuf>,
     pub proc_active_paths: Vec<PathBuf>,
+    pub running_comms: HashSet<String>,
 }
 
 impl ProcessSnapshot {
     pub fn capture() -> Self {
         let tmux_paths = collect_tmux_pane_paths();
         let docker_mounts = collect_container_bind_mounts();
+        let running_comms = collect_running_process_names();
         #[cfg(target_os = "linux")]
         let (proc_ok, proc_paths) = collect_linux_proc_paths();
         #[cfg(not(target_os = "linux"))]
@@ -36,7 +38,14 @@ impl ProcessSnapshot {
             tmux_paths,
             docker_mounts,
             proc_active_paths: proc_paths,
+            running_comms,
         }
+    }
+
+    pub fn any_process_named(&self, names: &[&str]) -> bool {
+        names
+            .iter()
+            .any(|n| self.running_comms.contains(&n.to_ascii_lowercase()))
     }
 
     pub fn health(&self) -> DetectorHealth {
@@ -302,4 +311,31 @@ fn collect_container_bind_mounts() -> Vec<PathBuf> {
         }
     }
     mounts.into_iter().collect()
+}
+
+fn collect_running_process_names() -> HashSet<String> {
+    let mut set = HashSet::new();
+    let ps_bin = if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    let Ok(out) = Command::new(ps_bin).args(["-eo", "comm="]).output() else {
+        return set;
+    };
+    if !out.status.success() {
+        return set;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+        set.insert(base.to_ascii_lowercase());
+    }
+    set
 }

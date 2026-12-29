@@ -62,6 +62,8 @@ pub struct Plan {
     pub volumes: BTreeMap<String, VolumeStatus>,
     pub roots: Vec<RootSummary>,
     pub candidates: Vec<Candidate>,
+    #[serde(default)]
+    pub collectors: Vec<crate::collectors::CollectorReport>,
 }
 
 pub fn build_plan(policy: &Policy) -> Result<Plan> {
@@ -197,6 +199,9 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    // Run opt-in tool-native system collectors (100% read-only during planning).
+    let collectors = crate::collectors::collect_all(policy, now, &t3_snap, &proc_snap);
+
     Ok(Plan {
         schema: 1,
         plan_id,
@@ -208,6 +213,7 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
         volumes,
         roots: roots_summary,
         candidates,
+        collectors,
     })
 }
 
@@ -589,22 +595,100 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             matched_here.push(node_modules);
         }
 
-        // 3. Python `.venv/` — requires sibling pyproject.toml or requirements.txt + pyvenv.cfg inside.
-        let venv = dir.join(".venv");
-        if (dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file())
-            && is_same_dev_dir(&venv, expected_dev)
-            && venv.join("pyvenv.cfg").is_file()
-        {
-            matched_here.push(venv);
+        // 3. Python `.venv/` & `venv/` — requires sibling pyproject.toml, requirements.txt, or setup.py + pyvenv.cfg inside.
+        let is_py_proj = dir.join("pyproject.toml").is_file()
+            || dir.join("requirements.txt").is_file()
+            || dir.join("setup.py").is_file();
+        if is_py_proj {
+            for vname in [".venv", "venv"] {
+                let venv = dir.join(vname);
+                if is_same_dev_dir(&venv, expected_dev) && venv.join("pyvenv.cfg").is_file() {
+                    matched_here.push(venv);
+                }
+            }
+            for py_cache in ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"] {
+                let p = dir.join(py_cache);
+                if is_same_dev_dir(&p, expected_dev) {
+                    matched_here.push(p);
+                }
+            }
         }
 
-        // 4. Web build caches `.next/`, `.turbo/` when sibling package.json exists.
+        // 4. Web build caches when sibling package.json exists.
         if dir.join("package.json").is_file() {
-            for sub in [".next", ".turbo"] {
+            for sub in [
+                ".next",
+                ".turbo",
+                ".nuxt",
+                ".svelte-kit",
+                ".parcel-cache",
+                ".vite",
+            ] {
                 let p = dir.join(sub);
                 if is_same_dev_dir(&p, expected_dev) {
                     matched_here.push(p);
                 }
+            }
+        }
+
+        // 5. SwiftPM `.build/` — requires sibling Package.swift + SwiftPM build markers inside.
+        if dir.join("Package.swift").is_file() {
+            let swift_build = dir.join(".build");
+            if is_same_dev_dir(&swift_build, expected_dev)
+                && (swift_build.join("workspace-state.json").is_file()
+                    || swift_build.join("debug").is_dir()
+                    || swift_build.join("release").is_dir()
+                    || swift_build.join("checkouts").is_dir()
+                    || swift_build.join("repositories").is_dir())
+            {
+                matched_here.push(swift_build);
+            }
+        }
+
+        // 6. Zig `.zig-cache/` and `zig-out/` — requires sibling build.zig.
+        if dir.join("build.zig").is_file() {
+            for sub in [".zig-cache", "zig-out"] {
+                let p = dir.join(sub);
+                if is_same_dev_dir(&p, expected_dev) {
+                    matched_here.push(p);
+                }
+            }
+        }
+
+        // 7. CMake `cmake-build-*` — requires sibling CMakeLists.txt + CMakeCache.txt inside.
+        if dir.join("CMakeLists.txt").is_file()
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("cmake-build-") {
+                    let p = entry.path();
+                    if is_same_dev_dir(&p, expected_dev) && p.join("CMakeCache.txt").is_file() {
+                        matched_here.push(p);
+                    }
+                }
+            }
+        }
+
+        // 8. Gradle `.gradle/` and `build/` — requires sibling build.gradle / settings.gradle.
+        if dir.join("build.gradle").is_file()
+            || dir.join("build.gradle.kts").is_file()
+            || dir.join("settings.gradle").is_file()
+            || dir.join("settings.gradle.kts").is_file()
+        {
+            for sub in [".gradle", "build"] {
+                let p = dir.join(sub);
+                if is_same_dev_dir(&p, expected_dev) {
+                    matched_here.push(p);
+                }
+            }
+        }
+
+        // 9. Direnv `.direnv/` — requires sibling `.envrc`.
+        if dir.join(".envrc").is_file() {
+            let p = dir.join(".direnv");
+            if is_same_dev_dir(&p, expected_dev) {
+                matched_here.push(p);
             }
         }
 
@@ -629,8 +713,22 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                         | "node_modules"
                         | "target"
                         | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | ".pytest_cache"
+                        | ".mypy_cache"
+                        | ".ruff_cache"
                         | ".next"
                         | ".turbo"
+                        | ".nuxt"
+                        | ".svelte-kit"
+                        | ".parcel-cache"
+                        | ".vite"
+                        | ".build"
+                        | ".zig-cache"
+                        | "zig-out"
+                        | ".gradle"
+                        | ".direnv"
                         | ".wsgc-quarantine"
                 ) || is_hard_denied_path(&child)
                 {

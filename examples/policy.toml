@@ -78,3 +78,47 @@ action = "quarantine"
 # timing_status_cmd = ["fsq", "status"]
 # protected_roots = ["spice"]
 # min_idle_hours_between_jobs = 48
+
+# Opt-in tool-native system collectors (all default to enabled = false, action = "report").
+# Collectors NEVER mutate in mode = "report" or mode = "quarantine".
+[collectors.nix_store]
+enabled = false # Enable on hosts where Nix GC is permitted; keep false if builds link live store paths
+action = "report"
+scan_dead_paths = true
+scan_user_nix_cache = true
+cache_idle_hours = 168
+
+[collectors.containers]
+enabled = false
+action = "report"
+engines = ["podman", "docker"] # Add "podman_root_readonly" on Linux to inspect root Podman read-only
+idle_hours = 168
+prune_images = true
+prune_build_cache = true
+prune_containers = true
+prune_volumes = false
+
+[collectors.xcode_simulators]
+enabled = false # macOS-only
+action = "report"
+keep_latest_runtimes = 1
+runtime_idle_days = 30
+derived_data_idle_hours = 168
+device_support_idle_days = 30
+device_idle_days = 30
+prune_unavailable_devices = true
+erase_stale_devices = false
+
+[collectors.package_caches]
+enabled = false
+action = "report"
+idle_hours = 168
+min_size_mib = 128
+
+[collectors.tmp_scratch]
+enabled = false
+action = "report"
+dirs = ["/tmp", "/var/tmp"]
+idle_hours = 72
+min_size_mib = 64
+exclude = ["fastspice-port*"]

@@ -220,6 +220,20 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
         }
     }
 
+    // System collectors execute ONLY in Mode::Enforce (never in Report or Quarantine).
+    if policy.mode == Mode::Enforce {
+        let (col_applied, col_deleted, col_skipped, col_race, col_entries) =
+            crate::collectors::execute_collectors(policy, plan)?;
+        report.applied_count += col_applied;
+        report.deleted_bytes = report.deleted_bytes.saturating_add(col_deleted);
+        report.skipped_count += col_skipped;
+        report.race_aborted_count += col_race;
+        for entry in col_entries {
+            append_journal(&policy.state_dir, &entry)?;
+            report.entries.push(entry);
+        }
+    }
+
     Ok(report)
 }
 

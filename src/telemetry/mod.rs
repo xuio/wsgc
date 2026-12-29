@@ -125,6 +125,35 @@ pub fn render_prometheus(policy: &Policy, plan: &Plan) -> String {
     out.push_str("# TYPE wsgc_quarantine_bytes gauge\n");
     out.push_str(&format!("wsgc_quarantine_bytes {}\n", quarantine_bytes));
 
+    if !plan.collectors.is_empty() {
+        out.push_str(
+            "# HELP wsgc_collector_ok 1 when a system-level collector succeeded, 0 on error.\n",
+        );
+        out.push_str("# TYPE wsgc_collector_ok gauge\n");
+        out.push_str(
+            "# HELP wsgc_collector_total_bytes Total bytes discovered by each system collector.\n",
+        );
+        out.push_str("# TYPE wsgc_collector_total_bytes gauge\n");
+        out.push_str("# HELP wsgc_collector_reclaimable_bytes Eligible reclaimable bytes reported by each system collector.\n");
+        out.push_str("# TYPE wsgc_collector_reclaimable_bytes gauge\n");
+        for col in &plan.collectors {
+            let lbl = escape_label(&col.name);
+            out.push_str(&format!(
+                "wsgc_collector_ok{{collector=\"{}\"}} {}\n",
+                lbl,
+                if col.ok { 1 } else { 0 }
+            ));
+            out.push_str(&format!(
+                "wsgc_collector_total_bytes{{collector=\"{}\"}} {}\n",
+                lbl, col.total_bytes
+            ));
+            out.push_str(&format!(
+                "wsgc_collector_reclaimable_bytes{{collector=\"{}\"}} {}\n",
+                lbl, col.reclaimable_bytes
+            ));
+        }
+    }
+
     out
 }
 

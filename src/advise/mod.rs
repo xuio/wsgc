@@ -13,6 +13,17 @@ pub struct AdviseExportV1 {
     pub schema: u32,
     pub plan_id: String,
     pub candidates: Vec<SanitizedCandidate>,
+    #[serde(default)]
+    pub collectors: Vec<SanitizedCollectorSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanitizedCollectorSummary {
+    pub name: String,
+    pub ok: bool,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub item_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,10 +112,23 @@ pub fn export_sanitized(plan: &Plan) -> AdviseExportV1 {
         });
     }
 
+    let collectors = plan
+        .collectors
+        .iter()
+        .map(|c| SanitizedCollectorSummary {
+            name: c.name.clone(),
+            ok: c.ok,
+            total_bytes: c.total_bytes,
+            reclaimable_bytes: c.reclaimable_bytes,
+            item_count: c.items.len(),
+        })
+        .collect();
+
     AdviseExportV1 {
         schema: 1,
         plan_id: plan.plan_id.clone(),
         candidates,
+        collectors,
     }
 }
 

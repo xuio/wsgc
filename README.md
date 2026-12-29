@@ -8,9 +8,10 @@
    `wsgc` discovers candidates, enforces safety invariants, quarantines, restores, and deletes strictly through deterministic Rust code. The optional AI advisor (`wsgc advise`) operates over sanitized metadata and opaque candidate IDs (`cand_0001`), never reads raw file contents, never runs tools, and can **only** classify unknown directories, draft TOML rules for human review, or place extra holds (one-way caution).
 2. **Never touches manually placed user files.**
    `wsgc` only operates inside explicitly configured roots bound to a volume UUID and filesystem device (`st_dev`), and only on verified machine/AI-generated artifacts:
-   - Marker-verified build caches (`Cargo.toml` + `target/CACHEDIR.TAG`, `package.json` + `node_modules`, `.venv`, etc.)
+   - Marker-verified build caches across monorepos up to depth 3 (`Cargo.toml` + `target/`, `package.json` + `node_modules`/`.next`/`.turbo`/`.vite`, Python `.venv`/`venv` + `__pycache__`/`.pytest_cache`/`.mypy_cache`/`.ruff_cache`, SwiftPM `Package.swift` + `.build/`, CMake `CMakeLists.txt` + `cmake-build-*`, Zig `build.zig` + `.zig-cache`/`zig-out`, Gradle, and Direnv `.direnv/`)
    - Two-phase worktree cleanup (**dehydrate** regenerable caches first; **prune** only after full git + T3 safety checks)
    - Explicitly declared simulation scratch directories (never assumed disposable by default)
+   - **Opt-in tool-native system collectors** (`[collectors.*]`): Nix store dead paths & `~/.cache/nix` (opt-in per host), Podman/Docker unused images & build caches, macOS Xcode & iOS Simulator runtimes/devices/DerivedData/DeviceSupport, global developer/AI caches (`uv`, Homebrew, SwiftPM, ESPHome, Go, pnpm, npm, Playwright, Camoufox, PyTorch, HuggingFace, Codex runtimes, Cargo registry tarballs, app updater caches), and user-owned `/tmp`/`/var/tmp` scratch directories. All collectors default to `enabled = false`, `action = "report"`, and never mutate in `report` or `quarantine` modes.
 3. **Fail-closed multi-layer activity detection.**
    Every detector returns `active`, `idle`, or `unknown`. **Any `active` or `unknown` vetoes mutation:**
    - **T3 Code v2 integration:** WAL-safe read-only SQLite snapshot of `orchestration_v2_projection_threads` (`payload_json.worktreePath`), `projection_projects`, and `scheduled_tasks` + T3 CLI live state + Nightly schema canary (`~/.t3/worktrees` coverage).
