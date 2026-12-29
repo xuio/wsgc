@@ -4,8 +4,8 @@ use crate::detectors::ActivityState;
 use crate::detectors::process::ProcessSnapshot;
 use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
-    DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
-    measure_directory_cached_with_delta, sanitize_basename,
+    DirSizeCache, DirStats, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
+    is_hard_denied_path, measure_directory_cached_with_delta, sanitize_basename,
 };
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
@@ -343,33 +343,79 @@ pub fn collect_with_delta_in_home(
 
     // 4. Antigravity / Gemini (STRICTLY report-only)
     if cfg.scan_antigravity {
-        for (raw, kind, label) in [
-            (
-                "~/.antigravity",
-                "antigravity_data",
-                "Antigravity agent storage (report-only)",
-            ),
-            (
-                "~/.gemini/antigravity/brain",
-                "antigravity_brain",
-                "Gemini Antigravity brain artifacts (report-only)",
-            ),
-        ] {
-            let path = resolve_home_path(raw, home_override);
-            if inspect_report_only_dir(
-                path,
-                kind,
+        let ag_data = resolve_home_path("~/.antigravity", home_override);
+        if inspect_report_only_dir(
+            ag_data,
+            "antigravity_data",
+            "Antigravity agent storage (report-only)",
+            "report-only: Antigravity/Gemini agent state and brain artifacts",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "antigravity");
+        }
+
+        let ag_brain = resolve_home_path("~/.gemini/antigravity/brain", home_override);
+        if let Some((bytes, idle_hours, _dev)) = measure_dir_cached(&ag_brain, now, dir_cache, delta)
+            && bytes >= min_bytes
+            && seen_paths.insert(ag_brain.clone())
+        {
+            let largest = find_largest_subdir(&ag_brain, min_bytes, now, dir_cache, delta);
+            let (label, reason) = if let Some((ref name, b)) = largest {
+                let short = short_conversation_id(name);
+                (
+                    format!(
+                        "Gemini Antigravity brain artifacts (largest: {} ({})) (report-only)",
+                        short,
+                        format_bytes(b)
+                    ),
+                    format!(
+                        "report-only: Antigravity/Gemini brain artifacts (largest conversation: {} ({})); review and prune old conversations manually",
+                        short,
+                        format_bytes(b)
+                    ),
+                )
+            } else {
+                (
+                    "Gemini Antigravity brain artifacts (report-only)".into(),
+                    "report-only: Antigravity/Gemini agent state and brain artifacts".into(),
+                )
+            };
+            items.push(CollectorItem {
+                id: String::new(),
+                collector: "ai_sessions".into(),
+                kind: "antigravity_brain".into(),
                 label,
-                "report-only: Antigravity/Gemini agent state and brain artifacts",
-                min_bytes,
-                now,
-                dir_cache,
-                delta,
-                &mut seen_paths,
-                &mut items,
-            ) {
-                push_detail(&mut details, "antigravity");
-            }
+                path: Some(ag_brain),
+                size_bytes: bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![reason],
+            });
+            push_detail(&mut details, "antigravity");
+        }
+
+        let ag_conv = resolve_home_path("~/.gemini/antigravity/conversations", home_override);
+        if inspect_report_only_dir(
+            ag_conv,
+            "antigravity_conversations",
+            "Gemini Antigravity conversations (report-only)",
+            "report-only: Antigravity/Gemini conversation history; review and prune manually",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "antigravity");
         }
     }
 
@@ -434,6 +480,20 @@ pub fn collect_with_delta_in_home(
                 push_detail(&mut details, "cursor");
             }
         }
+    }
+
+    // 5b. Oversized MCP server dotdir log directories (e.g. ~/.kicad-mcp) (STRICTLY report-only)
+    if inspect_mcp_server_logs(
+        home_override,
+        min_bytes,
+        now,
+        dir_cache,
+        delta,
+        &mut seen_paths,
+        &mut items,
+    ) > 0
+    {
+        push_detail(&mut details, "mcp_logs");
     }
 
     // 6. User-configured extra_dirs (STRICTLY report-only)
@@ -525,12 +585,12 @@ fn push_detail(details: &mut Vec<String>, tag: &str) {
     }
 }
 
-fn measure_dir_cached(
+fn measure_dir_stats_cached(
     path: &Path,
     now: DateTime<Utc>,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
-) -> Option<(u64, f64, u64)> {
+) -> Option<(DirStats, f64, u64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return None;
@@ -547,7 +607,170 @@ fn measure_dir_cached(
     )
     .ok()?;
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    Some((stats, idle_hours, dev))
+}
+
+fn measure_dir_cached(
+    path: &Path,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<(u64, f64, u64)> {
+    let (stats, idle_hours, dev) = measure_dir_stats_cached(path, now, dir_cache, delta)?;
     Some((stats.total_bytes, idle_hours, dev))
+}
+
+fn short_conversation_id(name: &str) -> String {
+    if name.chars().count() > 12 {
+        let prefix: String = name.chars().take(8).collect();
+        format!("{}...", prefix)
+    } else {
+        name.to_string()
+    }
+}
+
+/// Inspect immediate non-hidden non-symlink subdirectories of `parent_dir` via `DirSizeCache`
+/// and return the single largest subdirectory meeting `>= min_bytes`.
+fn find_largest_subdir(
+    parent_dir: &Path,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<(String, u64)> {
+    let rd = std::fs::read_dir(parent_dir).ok()?;
+    let mut best: Option<(String, u64)> = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = entry.path();
+        if let Some((b, _, _)) = measure_dir_cached(&p, now, dir_cache, delta)
+            && b >= min_bytes
+        {
+            let replace = match &best {
+                None => true,
+                Some((best_name, best_b)) => b > *best_b || (b == *best_b && name < *best_name),
+            };
+            if replace {
+                best = Some((name, b));
+            }
+        }
+    }
+    best
+}
+
+/// Enumerate immediate hidden directories in `$HOME` (`~/.<name>`) whose name ends in `-mcp`
+/// or contains `mcp` (e.g. `~/.kicad-mcp`), skipping sensitive/already-managed dotdirs.
+/// If `>= min_bytes` and dominated (`>= 50%`) by `.log`/`.ndjson`/`.jsonl`/`.txt` files,
+/// emit strictly report-only `kind = "mcp_server_logs"`.
+#[allow(clippy::too_many_arguments)]
+fn inspect_mcp_server_logs(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    const SKIPPED_DOTDIRS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".t3",
+        ".codex",
+        ".cache",
+        ".local",
+        ".config",
+        ".antigravity",
+        ".gemini",
+        ".aws",
+        ".kube",
+        ".git",
+    ];
+    const LOG_EXTENSIONS: &[&str] = &[".log", ".ndjson", ".jsonl", ".txt"];
+
+    let home_dir = resolve_home_path("~", home_override);
+    let Ok(rd) = std::fs::read_dir(&home_dir) else {
+        return 0;
+    };
+
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') || name.len() <= 1 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if SKIPPED_DOTDIRS.contains(&lower.as_str()) || lower.starts_with(".claude") {
+            continue;
+        }
+        if !lower.ends_with("-mcp") && !lower.contains("mcp") {
+            continue;
+        }
+        let p = entry.path();
+        if is_hard_denied_path(&p) || seen_paths.contains(&p) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            candidates.push((name, p));
+        }
+    }
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut added = 0usize;
+    for (_name, path) in candidates {
+        let Some((stats, idle_hours, _dev)) = measure_dir_stats_cached(&path, now, dir_cache, delta)
+        else {
+            continue;
+        };
+        if stats.total_bytes < min_bytes || stats.total_bytes == 0 {
+            continue;
+        }
+        let log_bytes: u64 = stats
+            .extension_bytes
+            .iter()
+            .filter(|(ext, _)| {
+                let norm = ext.to_ascii_lowercase();
+                LOG_EXTENSIONS.contains(&norm.as_str())
+            })
+            .fold(0u64, |acc, (_, b)| acc.saturating_add(*b));
+        if log_bytes.saturating_mul(2) < stats.total_bytes {
+            continue;
+        }
+        if !seen_paths.insert(path.clone()) {
+            continue;
+        }
+        let log_pct = ((log_bytes as f64) * 100.0 / (stats.total_bytes as f64)).round() as u64;
+        out.push(CollectorItem {
+            id: String::new(),
+            collector: "ai_sessions".into(),
+            kind: "mcp_server_logs".into(),
+            label: format!(
+                "MCP server log directory ~/{} ({}% logs) (report-only)",
+                sanitize_basename(&path),
+                log_pct
+            ),
+            path: Some(path),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: oversized MCP dotdir log storage ({} of {} in .log/.ndjson/.jsonl/.txt); rotate or truncate logs manually",
+                format_bytes(log_bytes),
+                format_bytes(stats.total_bytes)
+            )],
+        });
+        added += 1;
+    }
+    added
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,8 +877,9 @@ fn inspect_disposable_dir(
 }
 
 /// Inspect `~/.t3/userdata/providers` (strictly report-only) and clearly surface
-/// nested `antigravity/*/antigravity-acp/brain` storage when present.
-/// Returns `Some(has_antigravity_brain)` when an item is emitted.
+/// nested `antigravity/*/antigravity-acp/brain`, `antigravity-acp/conversations`, and the
+/// single largest brain conversation offender when present.
+/// Returns `Some(has_antigravity)` when an item is emitted.
 #[allow(clippy::too_many_arguments)]
 fn inspect_t3_providers(
     home_override: Option<&Path>,
@@ -677,31 +901,70 @@ fn inspect_t3_providers(
 
     let mut brain_bytes = 0u64;
     let mut brain_dirs = 0usize;
+    let mut conversations_bytes = 0u64;
+    let mut conversations_dirs = 0usize;
+    let mut largest_brain: Option<(String, u64)> = None;
     let ag_root = providers_path.join("antigravity");
     if let Ok(entries) = std::fs::read_dir(&ag_root) {
         for entry in entries.flatten() {
-            let brain = entry.path().join("antigravity-acp/brain");
+            let acp_dir = entry.path().join("antigravity-acp");
+            let brain = acp_dir.join("brain");
             if let Some((b, _, _)) = measure_dir_cached(&brain, now, dir_cache, delta) {
                 brain_dirs += 1;
                 brain_bytes = brain_bytes.saturating_add(b);
+                if let Some((name, sub_b)) =
+                    find_largest_subdir(&brain, min_bytes, now, dir_cache, delta)
+                {
+                    let replace = match &largest_brain {
+                        None => true,
+                        Some((best_name, best_b)) => {
+                            sub_b > *best_b || (sub_b == *best_b && name < *best_name)
+                        }
+                    };
+                    if replace {
+                        largest_brain = Some((name, sub_b));
+                    }
+                }
+            }
+            let conversations = acp_dir.join("conversations");
+            if let Some((b, _, _)) = measure_dir_cached(&conversations, now, dir_cache, delta) {
+                conversations_dirs += 1;
+                conversations_bytes = conversations_bytes.saturating_add(b);
             }
         }
     }
 
-    let has_brain = brain_dirs > 0;
-    let label = if has_brain {
+    let has_ag = brain_dirs > 0 || conversations_dirs > 0;
+    let mut breakdown_parts: Vec<String> = Vec::new();
+    if brain_dirs > 0 {
+        breakdown_parts.push(format!("antigravity-acp/brain: {}", format_bytes(brain_bytes)));
+    }
+    if conversations_dirs > 0 {
+        breakdown_parts.push(format!(
+            "conversations: {}",
+            format_bytes(conversations_bytes)
+        ));
+    }
+    if let Some((ref name, b)) = largest_brain {
+        breakdown_parts.push(format!(
+            "largest: {} ({})",
+            short_conversation_id(name),
+            format_bytes(b)
+        ));
+    }
+
+    let label = if has_ag {
         format!(
-            "T3 Code provider state (includes antigravity-acp/brain: {}) (report-only)",
-            format_bytes(brain_bytes)
+            "T3 Code provider state (includes {}) (report-only)",
+            breakdown_parts.join(", ")
         )
     } else {
         "T3 Code provider state (report-only)".into()
     };
-    let block_reason = if has_brain {
+    let block_reason = if has_ag {
         format!(
-            "report-only: T3 Code provider state contains {} antigravity-acp/brain dir(s) ({}); prune old conversations via T3/Antigravity manually",
-            brain_dirs,
-            format_bytes(brain_bytes)
+            "report-only: T3 Code provider state breakdown ({}); prune old conversations via T3/Antigravity manually",
+            breakdown_parts.join(", ")
         )
     } else {
         "report-only: T3 Code provider state is never deleted automatically".into()
@@ -721,7 +984,7 @@ fn inspect_t3_providers(
         prune_op: CollectorPruneOp::None,
         block_reasons: vec![block_reason],
     });
-    Some(has_brain)
+    Some(has_ag)
 }
 
 /// Inspect `~/.local/share/claude/versions/*` to surface superseded old Claude Code binaries.
@@ -1544,5 +1807,137 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("active AI agent process"))
         );
+    }
+
+    #[test]
+    fn ai_sessions_reports_antigravity_brain_conversations_top_offender_and_mcp_server_logs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let now = Utc::now();
+
+        // 1. T3 Antigravity brain + conversations + two brain UUID subdirs (largest = 171c5603-...)
+        write_blob(
+            &home.join(".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain/171c5603-1111-2222-3333-444455556666/artifact.bin"),
+            4 * 1024 * 1024,
+        );
+        write_blob(
+            &home.join(".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain/aaaa0000-0000-0000-0000-000000000000/small.bin"),
+            2 * 1024 * 1024,
+        );
+        write_blob(
+            &home.join(".t3/userdata/providers/antigravity/acct1/antigravity-acp/conversations/conv1.pb"),
+            3 * 1024 * 1024,
+        );
+
+        // 2. ~/.gemini/antigravity/brain + conversations
+        write_blob(
+            &home.join(".gemini/antigravity/brain/deadbeef-9999-8888-7777-666655554444/out.bin"),
+            3 * 1024 * 1024,
+        );
+        write_blob(
+            &home.join(".gemini/antigravity/conversations/chat.pb"),
+            2 * 1024 * 1024,
+        );
+
+        // 3. Oversized log-dominated MCP dotdir (~/.kicad-mcp: 3 MiB .log + 1 MiB .bin = 75% logs -> emitted!)
+        write_blob(&home.join(".kicad-mcp/server.log"), 2 * 1024 * 1024);
+        write_blob(&home.join(".kicad-mcp/events.ndjson"), 1024 * 1024);
+        write_blob(&home.join(".kicad-mcp/state.bin"), 1024 * 1024);
+
+        // 4. Non-log-dominated MCP dotdir (~/.binary-mcp: 90% .bin -> MUST NOT emit mcp_server_logs!)
+        write_blob(&home.join(".binary-mcp/weights.bin"), 4 * 1024 * 1024);
+        write_blob(&home.join(".binary-mcp/tiny.log"), 256 * 1024);
+
+        // 5. Excluded dotdirs matching *mcp* (e.g. .claude-mcp) MUST NOT emit mcp_server_logs!
+        write_blob(&home.join(".claude-mcp/debug.log"), 4 * 1024 * 1024);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let cfg = AiSessionsCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            min_size_mib: 1,
+            idle_hours: 168,
+            scan_claude: false,
+            scan_codex: false,
+            scan_t3: true,
+            scan_antigravity: true,
+            scan_cursor: false,
+            extra_dirs: Vec::new(),
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            now,
+            &idle_proc_snap(),
+            Some(&cache),
+            None,
+            &mut next_id,
+        );
+        assert!(rep.ok);
+        assert!(rep.detail.contains("antigravity"));
+        assert!(rep.detail.contains("mcp_logs"));
+
+        // T3 providers surfaces brain (6 MiB), conversations (3 MiB), AND top offender `171c5603... (4.00 MiB)`!
+        let providers = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "t3_providers")
+            .expect("missing t3_providers");
+        assert!(!providers.eligible);
+        assert_eq!(providers.action, CollectorAction::Report);
+        assert!(matches!(providers.prune_op, CollectorPruneOp::None));
+        assert!(
+            providers.label.contains("antigravity-acp/brain: 6.0 MiB"),
+            "unexpected providers label: {}",
+            providers.label
+        );
+        assert!(
+            providers.label.contains("conversations: 3.0 MiB"),
+            "unexpected providers label: {}",
+            providers.label
+        );
+        assert!(
+            providers.label.contains("largest: 171c5603... (4.0 MiB)"),
+            "unexpected providers label: {}",
+            providers.label
+        );
+
+        // ~/.gemini/antigravity/brain reports top offender + conversations reported separately!
+        let ag_brain = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "antigravity_brain")
+            .expect("missing antigravity_brain");
+        assert!(ag_brain.label.contains("deadbeef... (3.0 MiB)"));
+        assert!(!ag_brain.eligible);
+
+        let ag_conv = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "antigravity_conversations")
+            .expect("missing antigravity_conversations");
+        assert_eq!(ag_conv.size_bytes, 2 * 1024 * 1024);
+        assert!(!ag_conv.eligible);
+        assert_eq!(ag_conv.action, CollectorAction::Report);
+        assert!(matches!(ag_conv.prune_op, CollectorPruneOp::None));
+
+        // ONLY ~/.kicad-mcp emitted as `mcp_server_logs` (strictly report-only)!
+        let mcp_items: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "mcp_server_logs")
+            .collect();
+        assert_eq!(mcp_items.len(), 1, "got mcp_items: {:?}", mcp_items);
+        let kicad = mcp_items[0];
+        assert!(!kicad.eligible);
+        assert_eq!(kicad.action, CollectorAction::Report);
+        assert!(matches!(kicad.prune_op, CollectorPruneOp::None));
+        assert_eq!(kicad.reclaimable_bytes, 0);
+        assert_eq!(kicad.size_bytes, 4 * 1024 * 1024);
+        assert!(kicad.label.contains(".kicad-mcp"));
+        assert!(kicad.label.contains("75% logs"));
     }
 }

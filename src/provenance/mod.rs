@@ -1663,6 +1663,7 @@ fn open_db(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 3000;
          CREATE TABLE IF NOT EXISTS snapshots (
              snapshot_id TEXT PRIMARY KEY,
@@ -2065,5 +2066,24 @@ mod tests {
             stored_after.iter().all(|r| r.last_seen_at == t4.timestamp()),
             "all rows must refresh after >= 600s"
         );
+    }
+
+    #[test]
+    fn open_db_enables_wal_normal_sync_and_memory_temp_store() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("provenance.sqlite");
+        let conn = open_db(&db_path).unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+        assert_eq!(temp_store, 2, "expected PRAGMA temp_store = MEMORY (2)");
     }
 }

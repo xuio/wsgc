@@ -413,6 +413,7 @@ impl DirSizeCache {
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS dir_sizes (
                  path TEXT PRIMARY KEY,
                  dev INTEGER NOT NULL,
@@ -3161,5 +3162,24 @@ mod tests {
             "expected both deep sibling sentinels + live active_crate bytes, got {}",
             s2.total_bytes
         );
+    }
+
+    #[test]
+    fn dir_size_cache_enables_wal_normal_sync_and_memory_temp_store() {
+        let tmp = TempDir::new().unwrap();
+        let cache = DirSizeCache::open(&tmp.path().join("state")).unwrap();
+        let conn = cache.conn.lock().unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+        assert_eq!(temp_store, 2, "expected PRAGMA temp_store = MEMORY (2)");
     }
 }

@@ -35,15 +35,22 @@ pub const FS_NOCOMP_FL: u64 = 0x0000_0400;
 /// Linux ext2/btrfs inode flag for `chattr +C` (no copy-on-write / NOCOW).
 pub const FS_NOCOW_FL: u64 = 0x0080_0000;
 
+/// Explicitly compressible uncompressed scientific, ML tensor, waveform, and structured
+/// text formats where transparent filesystem compression achieves strong lossless ratios.
+pub const COMPRESSIBLE_EXTENSIONS: &[&str] = &[
+    ".npy", ".f16", ".f32", ".f64", ".u16", ".u32", ".u64", ".u64le", ".i16", ".i32", ".pcm",
+    ".raw", ".vcd", ".fst", ".tsv", ".ndjson", ".jsonl",
+];
+
 /// File extensions that are already compressed or high-entropy binary formats
 /// where transparent filesystem compression wastes CPU for negligible savings.
-/// Note: `.fq.gz` has final extension `.gz` and is caught automatically alongside `.fq`.
+/// Note: `.fq.gz` has final extension `.gz` (and is also listed explicitly alongside `.fq`).
 const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
-    ".zip", ".gz", ".tgz", ".zst", ".zstd", ".xz", ".bz2", ".7z", ".lz4", ".br", ".rar", ".mp4",
-    ".mkv", ".mov", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic",
-    ".avif", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".pdf", ".dmg", ".iso", ".qcow2",
-    ".raw", ".vmdk", ".vdi", ".img", ".pkg", ".whl", ".jar", ".war", ".apk", ".ipa", ".deb",
-    ".rpm", ".squashfs", ".parquet", ".fq",
+    ".zip", ".gz", ".fq.gz", ".tgz", ".zst", ".zstd", ".xz", ".bz2", ".7z", ".lz4", ".br", ".rar",
+    ".npz", ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".webp",
+    ".gif", ".heic", ".avif", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".pdf", ".dmg",
+    ".iso", ".qcow2", ".vmdk", ".vdi", ".img", ".pkg", ".whl", ".jar", ".war", ".apk", ".ipa",
+    ".deb", ".rpm", ".squashfs", ".parquet", ".fq",
 ];
 
 /// Database extensions that must NEVER undergo cold-tier compression/rewrite.
@@ -1311,13 +1318,20 @@ fn push_unique(vec: &mut Vec<String>, msg: &str) {
     }
 }
 
+fn is_incompressible_extension(norm_ext: &str) -> bool {
+    if COMPRESSIBLE_EXTENSIONS.contains(&norm_ext) {
+        return false;
+    }
+    INCOMPRESSIBLE_EXTENSIONS.contains(&norm_ext)
+}
+
 pub fn compute_compressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f64 {
     let mut total = 0u64;
     let mut incompressible = 0u64;
     for (ext, bytes) in extension_bytes {
         let norm = normalize_ext(ext);
         total = total.saturating_add(*bytes);
-        if INCOMPRESSIBLE_EXTENSIONS.contains(&norm.as_str()) {
+        if is_incompressible_extension(&norm) {
             incompressible = incompressible.saturating_add(*bytes);
         }
     }
@@ -1334,7 +1348,7 @@ pub fn compute_incompressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> 
     for (ext, bytes) in extension_bytes {
         let norm = normalize_ext(ext);
         total = total.saturating_add(*bytes);
-        if INCOMPRESSIBLE_EXTENSIONS.contains(&norm.as_str()) {
+        if is_incompressible_extension(&norm) {
             incompressible = incompressible.saturating_add(*bytes);
         }
     }
@@ -2411,5 +2425,163 @@ mod tests {
                 rep.candidates[0].block_reasons
             );
         }
+    }
+
+    #[test]
+    fn numerical_tensor_and_waveform_extensions_are_compressible_while_npz_is_incompressible() {
+        let compressible_exts = [
+            ".npy", ".f16", ".f32", ".f64", ".u16", ".u32", ".u64", ".u64le", ".i16", ".i32",
+            ".pcm", ".raw", ".vcd", ".fst", ".tsv", ".ndjson", ".jsonl",
+        ];
+        for ext in compressible_exts {
+            let mut m = BTreeMap::new();
+            m.insert(ext.to_string(), 10_000);
+            assert!(
+                (compute_compressible_ratio(&m) - 1.0).abs() < f64::EPSILON,
+                "expected {} to be recognized as compressible",
+                ext
+            );
+            assert!(
+                compute_incompressible_ratio(&m).abs() < f64::EPSILON,
+                "expected {} to have 0.0 incompressible ratio",
+                ext
+            );
+        }
+
+        let incompressible_exts = [
+            ".npz", ".parquet", ".gz", ".fq.gz", ".zst", ".zip", ".mp4", ".mkv", ".jpg", ".png",
+            ".mp3", ".flac",
+        ];
+        for ext in incompressible_exts {
+            let mut m = BTreeMap::new();
+            m.insert(ext.to_string(), 10_000);
+            assert!(
+                compute_compressible_ratio(&m).abs() < f64::EPSILON,
+                "expected {} to remain strictly incompressible",
+                ext
+            );
+            assert!(
+                (compute_incompressible_ratio(&m) - 1.0).abs() < f64::EPSILON,
+                "expected {} to have 1.0 incompressible ratio",
+                ext
+            );
+        }
+
+        // End-to-end check: cold dir with `.npy`/`.f32`/`.raw` passes extension filter,
+        // while cold dir with `.npz` is vetoed by >80% incompressible prefilter.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).timestamp();
+
+        let tensors_dir = base.join("raw-tensors");
+        let npz_dir = base.join("compressed-npz");
+        std::fs::create_dir_all(&tensors_dir).unwrap();
+        std::fs::create_dir_all(&npz_dir).unwrap();
+        std::fs::write(tensors_dir.join("weights.npy"), vec![0u8; 80_000]).unwrap();
+        std::fs::write(tensors_dir.join("iq.f32"), vec![0u8; 40_000]).unwrap();
+        std::fs::write(tensors_dir.join("adc.raw"), vec![0u8; 40_000]).unwrap();
+        std::fs::write(npz_dir.join("archive.npz"), vec![0x50u8; 95_000]).unwrap();
+        std::fs::write(npz_dir.join("meta.json"), vec![b'a'; 5_000]).unwrap();
+        for d in [&tensors_dir, &npz_dir] {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                set_mtime_secs(&e.path(), old_ts);
+            }
+            set_mtime_secs(d, old_ts);
+        }
+
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-num-tensors".into(),
+            created_at: now,
+            mode: Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar: RadarReport {
+                enabled: true,
+                min_size_gib: 0,
+                zones: Vec::new(),
+                clusters: Vec::new(),
+                entries: vec![
+                    RadarEntry {
+                        id: "r_tensors".into(),
+                        zone: "share".into(),
+                        path: tensors_dir.clone(),
+                        sanitized_name: sanitize_basename(&tensors_dir),
+                        size_bytes: 160_000,
+                        file_count: 3,
+                        idle_hours: 45.0 * 24.0,
+                        is_git_repo: false,
+                        has_worktrees: false,
+                        has_cachedir_tag: false,
+                        t3_state: "idle".into(),
+                        t3_detail: "idle".into(),
+                        markers: Vec::new(),
+                        top_extensions: vec![
+                            (".npy".into(), 80_000),
+                            (".f32".into(), 40_000),
+                            (".raw".into(), 40_000),
+                        ],
+                        is_dated_backup: false,
+                        regenerable_hint_bytes: 0,
+                    },
+                    RadarEntry {
+                        id: "r_npz".into(),
+                        zone: "share".into(),
+                        path: npz_dir.clone(),
+                        sanitized_name: sanitize_basename(&npz_dir),
+                        size_bytes: 100_000,
+                        file_count: 2,
+                        idle_hours: 45.0 * 24.0,
+                        is_git_repo: false,
+                        has_worktrees: false,
+                        has_cachedir_tag: false,
+                        t3_state: "idle".into(),
+                        t3_detail: "idle".into(),
+                        markers: Vec::new(),
+                        top_extensions: vec![(".npz".into(), 95_000), (".json".into(), 5_000)],
+                        is_dated_backup: false,
+                        regenerable_hint_bytes: 0,
+                    },
+                ],
+            },
+            provenance: Default::default(),
+        };
+
+        let policy = make_test_policy(base);
+        let rep = plan_cold_compression(&policy, &plan, 30, 0);
+        let t_cand = rep
+            .candidates
+            .iter()
+            .find(|c| c.path == tensors_dir)
+            .expect("raw-tensors candidate must be present");
+        assert!((t_cand.compressible_ratio - 1.0).abs() < f64::EPSILON);
+        if rep.backend != "unsupported" {
+            assert!(
+                t_cand.eligible,
+                "expected raw-tensors eligible on {}, got {:?}",
+                rep.backend, t_cand.block_reasons
+            );
+        }
+
+        let npz_cand = rep
+            .candidates
+            .iter()
+            .find(|c| c.path == npz_dir)
+            .expect("compressed-npz candidate must be present");
+        assert!(!npz_cand.eligible);
+        assert!(
+            npz_cand
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("already-compressed media/archives (>80% incompressible extensions)")),
+            "expected >80% prefilter veto on .npz, got {:?}",
+            npz_cand.block_reasons
+        );
     }
 }

@@ -1,3 +1,4 @@
+use crate::collectors::file_index::SharedFileIndex;
 use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::{CollectorAction, Policy, SqliteBloatCollectorConfig};
 use crate::fs::fsevents::FsChangeDelta;
@@ -123,7 +124,20 @@ pub fn collect_with_delta(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
-    collect_with_delta_in_home(policy, None, now, dir_cache, delta, next_id)
+    collect_with_index(policy, now, dir_cache, delta, None, next_id)
+}
+
+/// Same as `collect_with_delta`, consuming a pre-built `SharedFileIndex` to eliminate
+/// redundant directory walks across `dedup`, `ml_models`, `sqlite_bloat`, and `redundant_archives`.
+pub fn collect_with_index(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    shared_index: Option<&SharedFileIndex>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_index_in_home(policy, None, now, dir_cache, delta, shared_index, next_id)
 }
 
 /// Hermetic variant resolving `~/` roots relative to `home_override` (for deterministic tests).
@@ -133,6 +147,19 @@ pub fn collect_with_delta_in_home(
     now: DateTime<Utc>,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_index_in_home(policy, home_override, now, dir_cache, delta, None, next_id)
+}
+
+/// Hermetic variant of `collect_with_index` resolving `~/` roots relative to `home_override`.
+pub fn collect_with_index_in_home(
+    policy: &Policy,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    shared_index: Option<&SharedFileIndex>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let cfg = &policy.collectors.sqlite_bloat;
@@ -148,6 +175,19 @@ pub fn collect_with_delta_in_home(
     let mut all_cands: Vec<SqliteCandMeta> = Vec::new();
 
     for root in &scan_roots {
+        if let Some(idx) = shared_index
+            && let Some(indexed) = idx.sqlite_files_for_root(root, min_db_bytes, cfg.max_depth)
+        {
+            root_cache_hits += 1;
+            all_cands.extend(indexed.into_iter().map(|f| SqliteCandMeta {
+                path: f.path,
+                dev: f.dev,
+                ino: f.ino,
+                size: f.size,
+                mtime: f.mtime,
+            }));
+            continue;
+        }
         let (dbs, hit) = scan_or_load_root(
             root,
             cfg,
@@ -367,7 +407,7 @@ fn is_excluded_t3_db(path: &Path, excluded_paths: &[PathBuf]) -> bool {
     false
 }
 
-fn derive_scan_roots(
+pub(crate) fn derive_scan_roots(
     policy: &Policy,
     cfg: &SqliteBloatCollectorConfig,
     home_override: Option<&Path>,
@@ -415,7 +455,7 @@ fn derive_scan_roots(
     out
 }
 
-fn is_sqlite_candidate_name(name: &str) -> bool {
+pub(crate) fn is_sqlite_candidate_name(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };

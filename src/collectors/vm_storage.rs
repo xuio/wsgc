@@ -11,6 +11,7 @@ use crate::fs::{
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -173,8 +174,14 @@ fn collect_with_delta_in_home_with_thresholds(
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let default_home_scans =
         cfg.scan_lima || cfg.scan_parallels || cfg.scan_utm || cfg.scan_claude_vm;
+    let extra_vm_canon: HashSet<PathBuf> = cfg
+        .extra_vm_dirs
+        .iter()
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .collect();
 
     // 1. Lima VMs (~/.lima/*)
     if cfg.scan_lima {
@@ -334,8 +341,9 @@ fn collect_with_delta_in_home_with_thresholds(
     // 3f. User-owned libvirt disk images (~/.local/share/libvirt/images)
     if cfg.scan_user_libvirt.unwrap_or(default_home_scans) {
         let user_libvirt = resolve_home_path("~/.local/share/libvirt/images", home_override);
-        let already_in_extra = cfg.extra_vm_dirs.iter().any(|d| d == &user_libvirt);
-        if !already_in_extra {
+        let canon_libvirt =
+            std::fs::canonicalize(&user_libvirt).unwrap_or_else(|_| user_libvirt.clone());
+        if !extra_vm_canon.contains(&canon_libvirt) && seen_paths.insert(canon_libvirt) {
             let count = scan_vm_entries_or_files(
                 &user_libvirt,
                 "user_libvirt_vm",
@@ -354,8 +362,62 @@ fn collect_with_delta_in_home_with_thresholds(
         }
     }
 
+    // 3g. Generic home VM directories (~/Virtual Machines, ~/Virtual Machines.localized)
+    if default_home_scans {
+        let mut vm_home_count = 0usize;
+        for raw in ["~/Virtual Machines", "~/Virtual Machines.localized"] {
+            let vm_dir = resolve_home_path(raw, home_override);
+            let Ok(meta) = std::fs::symlink_metadata(&vm_dir) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&vm_dir).unwrap_or_else(|_| vm_dir.clone());
+            if extra_vm_canon.contains(&canon) || !seen_paths.insert(canon) {
+                continue;
+            }
+            let child_count = scan_vm_entries_or_files(
+                &vm_dir,
+                "virtual_machines_vm",
+                "Virtual Machine",
+                min_bytes,
+                now,
+                dir_cache,
+                delta,
+                thresholds,
+                next_id,
+                &mut items,
+            );
+            if child_count > 0 {
+                vm_home_count += child_count;
+            } else if scan_single_vm_dir(
+                &vm_dir,
+                "virtual_machines_vm",
+                &format!("Virtual Machines directory ({}) (report-only)", raw),
+                "Virtual Machines directory is report-only; inspect or remove unused VMs manually",
+                min_bytes,
+                now,
+                dir_cache,
+                delta,
+                thresholds,
+                next_id,
+                &mut items,
+            ) {
+                vm_home_count += 1;
+            }
+        }
+        if vm_home_count > 0 {
+            details.push(format!("virtual_machines={}", vm_home_count));
+        }
+    }
+
     // 4. Extra VM image directories (e.g. /var/lib/libvirt/images)
     for dir in &cfg.extra_vm_dirs {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !seen_paths.insert(canon) {
+            continue;
+        }
         let count = scan_vm_entries_or_files(
             dir,
             "vm_image",
@@ -664,7 +726,7 @@ fn inspect_vm_dir_cached(
     delta: Option<&FsChangeDelta>,
     thresholds: VmInspectThresholds,
 ) -> (Vec<SuspendedRamFile>, Vec<VmDiskInfo>) {
-    let cache_key = format!("vm_inspect:{}", dir.to_string_lossy());
+    let cache_key = format!("vm_inspect_v2:{}", dir.to_string_lossy());
     let subtree_clean =
         delta.is_some_and(|d| d.is_subtree_clean(dir) && !d.requires_meta_check_for(dir));
     let delta_known_dirty = delta.is_some_and(|d| {
@@ -703,6 +765,8 @@ fn inspect_vm_dir_cached(
         let Ok(rd) = std::fs::read_dir(&cur) else {
             continue;
         };
+        let mut normal_subdirs: Vec<PathBuf> = Vec::new();
+        let mut priority_subdirs: Vec<PathBuf> = Vec::new();
         for entry in rd.flatten() {
             visited += 1;
             if visited > VM_INSPECT_MAX_ENTRIES {
@@ -743,8 +807,13 @@ fn inspect_vm_dir_cached(
                 {
                     disks.push(disk_info);
                 }
-            } else if ft.is_dir() && depth + 1 < VM_INSPECT_MAX_DEPTH {
-                if name == ".git" {
+            } else if ft.is_dir() && depth < VM_INSPECT_MAX_DEPTH {
+                // Skip Parallels proxy `.app` stub trees and `.git` so they never starve
+                // `Snapshots/` or `*.hdd/` under `VM_INSPECT_MAX_ENTRIES`.
+                if name == ".git"
+                    || name == "Windows Applications"
+                    || name.ends_with(".app")
+                {
                     continue;
                 }
                 let Ok(dm) = std::fs::symlink_metadata(&p) else {
@@ -753,8 +822,26 @@ fn inspect_vm_dir_cached(
                 if !dm.is_dir() || dm.file_type().is_symlink() || dm.dev() != expected_dev {
                     continue;
                 }
-                stack.push((p, depth + 1));
+                let lower = name.to_ascii_lowercase();
+                if lower == "snapshots"
+                    || lower.ends_with(".hdd")
+                    || lower == "data"
+                    || lower == "vms"
+                    || lower == "_lima"
+                {
+                    priority_subdirs.push(p);
+                } else {
+                    normal_subdirs.push(p);
+                }
             }
+        }
+        // Push normal subdirs first and priority subdirs last onto the LIFO stack so
+        // `Snapshots/` and `*.hdd/` are ALWAYS inspected first!
+        for sub in normal_subdirs {
+            stack.push((sub, depth + 1));
+        }
+        for sub in priority_subdirs {
+            stack.push((sub, depth + 1));
         }
         if visited > VM_INSPECT_MAX_ENTRIES {
             break;
@@ -806,16 +893,37 @@ fn emit_suspended_ram_and_annotate_disks(
     let mut emitted_ram_bytes = 0u64;
     for ram in ram_dumps {
         let ram_idle = ((now_ts - ram.mtime).max(0) as f64) / 3600.0;
+        let in_snapshots = ram.path.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("snapshots"))
+        });
+        let (ram_label, ram_reason) = if in_snapshots {
+            (
+                format!(
+                    "VM snapshot RAM dump ({}): {} ({}) (report-only)",
+                    parent_name,
+                    ram.name,
+                    format_bytes(ram.size_bytes)
+                ),
+                "report-only: snapshot suspended VM RAM dump; delete unneeded VM snapshots via Parallels/VMware to reclaim",
+            )
+        } else {
+            (
+                format!(
+                    "Suspended VM RAM dump ({}): {} ({}) (report-only)",
+                    parent_name,
+                    ram.name,
+                    format_bytes(ram.size_bytes)
+                ),
+                "report-only: suspended VM RAM dump; shut down VM cleanly instead of suspending to reclaim",
+            )
+        };
         out.push(CollectorItem {
             id: next_collector_id(next_id),
             collector: "vm_storage".into(),
             kind: "vm_suspended_ram".into(),
-            label: format!(
-                "Suspended VM RAM dump ({}): {} ({}) (report-only)",
-                parent_name,
-                ram.name,
-                format_bytes(ram.size_bytes)
-            ),
+            label: ram_label,
             path: Some(ram.path.clone()),
             size_bytes: ram.size_bytes,
             reclaimable_bytes: 0,
@@ -823,10 +931,7 @@ fn emit_suspended_ram_and_annotate_disks(
             eligible: false,
             action: CollectorAction::Report,
             prune_op: CollectorPruneOp::None,
-            block_reasons: vec![
-                "report-only: suspended VM RAM dump; shut down VM cleanly instead of suspending to reclaim"
-                    .into(),
-            ],
+            block_reasons: vec![ram_reason.into()],
         });
         emitted_ram_bytes = emitted_ram_bytes.saturating_add(ram.size_bytes);
     }
@@ -1656,5 +1761,142 @@ mod tests {
         assert_eq!(rep2.items.len(), rep1.items.len());
         assert_eq!(rep2.total_bytes, rep1.total_bytes);
         assert_eq!(cache.stats(), (2, 2));
+    }
+
+    #[test]
+    fn vm_storage_discovers_virtual_machines_home_dirs_and_parallels_snapshots_without_double_counting()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+
+        // 1. ~/Virtual Machines & ~/Virtual Machines.localized (report-only, deduped if symlinked/in extra)
+        let vm1 = home.join("Virtual Machines/Ubuntu.vmwarevm/disk.vmdk");
+        let vm2 = home.join("Virtual Machines.localized/Debian.vmwarevm/disk.vmdk");
+        for p in [&vm1, &vm2] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![1u8; 2 * 1024 * 1024]).unwrap();
+        }
+
+        // 2. ~/Parallels/Windows 11.pvm/Snapshots/*.mem + nested depth-3 .sav, PLUS 600 decoy
+        //    Windows Applications stubs (must NOT starve Snapshots/ under VM_INSPECT_MAX_ENTRIES!)
+        let pvm = home.join("Parallels/Windows 11.pvm");
+        let snaps = pvm.join("Snapshots");
+        let nested_snap = snaps.join("{snap-nested}");
+        let hdd = pvm.join("Windows 11-0.hdd");
+        let win_apps = pvm.join("Windows Applications");
+        for d in [&nested_snap, &hdd, &win_apps] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for i in 0..600usize {
+            let app = win_apps.join(format!("ProxyApp{:03}.app", i));
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(app.join("stub"), b"x").unwrap();
+        }
+        let snap_mem_bytes = 2 * 1024 * 1024usize;
+        let snap_sav_bytes = 1_500 * 1024usize;
+        let hds_bytes = 3 * 1024 * 1024usize;
+        let snap_mem = snaps.join("{1111-2222}.mem");
+        let snap_sav = nested_snap.join("state.sav");
+        let hds_file = hdd.join("Windows 11-0.hdd.0.{3333}.hds");
+        std::fs::write(&snap_mem, vec![0xAAu8; snap_mem_bytes]).unwrap();
+        std::fs::write(&snap_sav, vec![0xBBu8; snap_sav_bytes]).unwrap();
+        std::fs::write(&hds_file, vec![0xCCu8; hds_bytes]).unwrap();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let cfg = VmStorageCollectorConfig {
+            enabled: true,
+            min_size_mib: 1,
+            scan_lima: false,
+            scan_parallels: true,
+            scan_utm: false,
+            scan_claude_vm: false,
+            scan_docker_vms: Some(false),
+            scan_orbstack: Some(false),
+            scan_colima: Some(false),
+            scan_user_libvirt: Some(false),
+            ..Default::default()
+        };
+        let thresholds = VmInspectThresholds {
+            ram_min_bytes: 1024 * 1024,
+            disk_min_bytes: 1024 * 1024,
+            compact_hint_min_bytes: 10 * 1024 * 1024,
+        };
+
+        let now = Utc::now();
+        let mut next_id = 1usize;
+        let rep = collect_with_delta_in_home_with_thresholds(
+            &cfg,
+            Some(&home),
+            now,
+            &proc_snap,
+            Some(&cache),
+            None,
+            thresholds,
+            &mut next_id,
+        );
+        assert!(rep.ok);
+        assert_eq!(rep.reclaimable_bytes, 0);
+
+        // Both ~/Virtual Machines/Ubuntu.vmwarevm and ~/Virtual Machines.localized/Debian.vmwarevm found!
+        let vm_home_items: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "virtual_machines_vm")
+            .collect();
+        assert_eq!(
+            vm_home_items.len(),
+            2,
+            "expected 2 virtual_machines_vm items, got: {:?}",
+            rep.items
+        );
+        for it in &vm_home_items {
+            assert!(!it.eligible);
+            assert_eq!(it.action, CollectorAction::Report);
+            assert!(matches!(it.prune_op, CollectorPruneOp::None));
+        }
+
+        // BOTH Parallels snapshot `.mem` and nested `.sav` surfaced as `vm_suspended_ram`!
+        let ram_items: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "vm_suspended_ram")
+            .collect();
+        assert_eq!(
+            ram_items.len(),
+            2,
+            "expected 2 snapshot RAM items (.mem + nested .sav), got: {:?}",
+            rep.items
+        );
+        let ram_sum: u64 = ram_items.iter().map(|i| i.size_bytes).sum();
+        assert_eq!(ram_sum, (snap_mem_bytes + snap_sav_bytes) as u64);
+        assert!(ram_items.iter().all(|i| i.label.contains("snapshot")));
+
+        // ZERO double-counting against parent `.pvm`!
+        let pvm_item = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "parallels_vm")
+            .expect("missing parallels_vm item");
+        let raw_pvm_bytes = crate::fs::measure_directory(
+            &pvm,
+            std::fs::symlink_metadata(&pvm).unwrap().dev(),
+        )
+        .unwrap()
+        .total_bytes;
+        assert_eq!(
+            pvm_item.size_bytes + ram_sum,
+            raw_pvm_bytes,
+            "parent .pvm + snapshot RAM items must equal exact total .pvm bytes (zero double-counting)"
+        );
     }
 }

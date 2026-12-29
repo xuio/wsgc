@@ -6,6 +6,9 @@ use crate::detectors::process::ProcessSnapshot;
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +17,9 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_BTRFS_JSON_AGE_SECS: i64 = 6 * 3600;
 const TMUTIL_CACHE_FILENAME: &str = "fs_health_tmutil_cache.json";
 const TMUTIL_CACHE_TTL_SECS: i64 = 120;
-const TMUTIL_CACHE_BYPASS_PROCS: &[&str] = &["backupd", "tmutil"];
+const TMUTIL_CACHE_BYPASS_PROCS: &[&str] = &["tmutil"];
+#[cfg(target_os = "macos")]
+const MACOS_CRYPTEX_MNT_DIR: &str = "/private/var/run/com.apple.security.cryptexd/mnt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TmutilSnapshotCache {
@@ -166,7 +171,7 @@ pub fn collect(
 
 /// Same as `collect`, additionally caching macOS `tmutil listlocalsnapshots /` output in
 /// `<state_dir>/fs_health_tmutil_cache.json` (120s TTL, invalidated immediately if `/` free
-/// space changes by >1% via `statvfs(2)` or whenever `backupd`/`tmutil` is running).
+/// space changes by >1% via `statvfs(2)` or whenever `tmutil` is running).
 pub fn collect_with_state_dir(
     cfg: &FsHealthCollectorConfig,
     state_dir: Option<&Path>,
@@ -314,6 +319,16 @@ fn collect_impl(
         }
     }
 
+    // 3. Duplicate macOS Cryptex / MobileAsset Toolchains (zero subprocesses, <0.05 ms).
+    #[cfg(target_os = "macos")]
+    {
+        let cryptex_items = inspect_cryptex_mounts_in(Path::new(MACOS_CRYPTEX_MNT_DIR), next_id);
+        if !cryptex_items.is_empty() {
+            details.push(format!("duplicate_cryptexes={}", cryptex_items.len()));
+            items.extend(cryptex_items);
+        }
+    }
+
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
     CollectorReport {
@@ -447,6 +462,165 @@ fn extract_tm_snapshot_date(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("com.apple.TimeMachine.")?;
     let date = rest.strip_suffix(".local").unwrap_or(rest);
     if date.is_empty() { None } else { Some(date) }
+}
+
+/// Parse a cryptex mountpoint entry name of the form `<family>-v<version>.<suffix>`
+/// (e.g. `com.apple.MobileAsset.MetalToolchain-v27.2.47.0.mb6JXe`), returning
+/// `(family, version_str, numeric_version_segments)`.
+fn parse_cryptex_mount_name(name: &str) -> Option<(&str, &str, Vec<u64>)> {
+    let (family, rest) = name.rsplit_once("-v")?;
+    if family.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (ver_str, suffix) = rest.rsplit_once('.')?;
+    if ver_str.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in ver_str.split('.') {
+        let num = seg.parse::<u64>().ok()?;
+        segments.push(num);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some((family, ver_str, segments))
+}
+
+/// Compute `statvfs(2)` used bytes (`total - free`) for a mounted filesystem path.
+fn statvfs_used_bytes(path: &Path) -> Option<u64> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let free = (stat.f_bfree as u64).saturating_mul(frsize);
+    Some(total.saturating_sub(free))
+}
+
+#[derive(Debug, Clone)]
+struct CryptexMountEntry {
+    path: PathBuf,
+    version_str: String,
+    version_nums: Vec<u64>,
+    used_bytes: u64,
+}
+
+/// Inspect a macOS Cryptex / MobileAsset mount directory (typically
+/// `/private/var/run/com.apple.security.cryptexd/mnt`) for duplicate mounted versions sharing
+/// the same `<family>-v<version>.<suffix>` prefix.
+///
+/// Strictly read-only (`eligible = false`, `CollectorAction::Report`, `CollectorPruneOp::None`):
+/// preserves the highest version per family and sums older duplicate version(s) using `statvfs(2)`
+/// used bytes (`total - free`) on genuine mountpoints (zero subprocesses, `<0.05 ms`).
+pub fn inspect_cryptex_mounts_in(mnt_dir: &Path, next_id: &mut usize) -> Vec<CollectorItem> {
+    let Ok(mnt_meta) = std::fs::symlink_metadata(mnt_dir) else {
+        return Vec::new();
+    };
+    if !mnt_meta.is_dir() || mnt_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let parent_dev = mnt_meta.dev();
+    let Ok(entries) = std::fs::read_dir(mnt_dir) else {
+        return Vec::new();
+    };
+
+    let mut families: BTreeMap<String, Vec<CryptexMountEntry>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some((family, ver_str, ver_nums)) = parse_cryptex_mount_name(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let used_bytes = if meta.dev() != parent_dev {
+            statvfs_used_bytes(&path).unwrap_or(0)
+        } else {
+            // Non-mountpoint directory (e.g. unmounted leftover or hermetic TempDir test):
+            // avoid attributing the host root filesystem's used bytes.
+            crate::fs::measure_directory(&path, meta.dev())
+                .map(|s| s.total_bytes)
+                .unwrap_or(0)
+        };
+        families
+            .entry(family.to_string())
+            .or_default()
+            .push(CryptexMountEntry {
+                path,
+                version_str: ver_str.to_string(),
+                version_nums: ver_nums,
+                used_bytes,
+            });
+    }
+
+    let mut items = Vec::new();
+    for (family, mut mounts) in families {
+        if mounts.len() < 2 {
+            continue;
+        }
+        // Highest version first; preserve index 0 and report older duplicates.
+        mounts.sort_by(|a, b| {
+            b.version_nums
+                .cmp(&a.version_nums)
+                .then_with(|| b.version_str.cmp(&a.version_str))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let latest = &mounts[0];
+        let older = &mounts[1..];
+        let older_bytes: u64 = older
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.used_bytes));
+        let older_vers: Vec<&str> = older.iter().map(|m| m.version_str.as_str()).collect();
+        let short_family = family
+            .strip_prefix("com.apple.MobileAsset.")
+            .unwrap_or(&family);
+        let guidance = "inspect/remove older toolchains via `xcodebuild -showComponent MetalToolchain` or `xcrun simctl runtime list`";
+
+        items.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "fs_health".into(),
+            kind: "macos_duplicate_cryptex".into(),
+            label: format!(
+                "Duplicate macOS Cryptex {} ({} older version(s) [{}], keeping v{}; {}) (report-only)",
+                short_family,
+                older.len(),
+                older_vers.join(", "),
+                latest.version_str,
+                guidance
+            ),
+            path: Some(older[0].path.clone()),
+            size_bytes: older_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: None,
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: {} duplicate mounted Cryptex version(s) of {} [{}] alongside v{}; {}",
+                older.len(),
+                family,
+                older_vers.join(", "),
+                latest.version_str,
+                guidance
+            )],
+        });
+    }
+
+    items
 }
 
 fn parse_btrfs_otime(raw: &str) -> Option<DateTime<Utc>> {
@@ -665,29 +839,96 @@ com.apple.TimeMachine.2026-12-29-093015.local
             load_cached_tmutil_snapshots(state_dir, t0 + 121, false, Some(base_free)).is_none()
         );
 
-        // Bypassed whenever `backupd` or `tmutil` is active in ProcessSnapshot.
-        for proc_name in TMUTIL_CACHE_BYPASS_PROCS {
-            let mut comms = HashSet::new();
-            comms.insert((*proc_name).to_string());
-            let snap = ProcessSnapshot {
-                healthy: true,
-                detail: "busy".into(),
-                tmux_paths: Vec::new(),
-                docker_mounts: Vec::new(),
-                proc_active_paths: Vec::new(),
-                proc_path_comms: Vec::new(),
-                running_comms: comms,
-            };
-            assert!(snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS));
-            assert!(
-                load_cached_tmutil_snapshots(
-                    state_dir,
-                    t0 + 10,
-                    snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS),
-                    Some(base_free),
-                )
-                .is_none()
-            );
+        // Bypassed ONLY when `tmutil` is active (idle resident `backupd` must NOT bypass cache!).
+        assert_eq!(TMUTIL_CACHE_BYPASS_PROCS, &["tmutil"]);
+        let mut tmutil_comms = HashSet::new();
+        tmutil_comms.insert("tmutil".to_string());
+        let tmutil_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "busy".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: tmutil_comms,
+        };
+        assert!(tmutil_snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS));
+        assert!(
+            load_cached_tmutil_snapshots(
+                state_dir,
+                t0 + 10,
+                tmutil_snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS),
+                Some(base_free),
+            )
+            .is_none()
+        );
+
+        // Resident idle `backupd` must still hit cache within TTL when free space is unchanged.
+        let mut backupd_comms = HashSet::new();
+        backupd_comms.insert("backupd".to_string());
+        let backupd_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "idle backupd".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: backupd_comms,
+        };
+        assert!(!backupd_snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS));
+        assert_eq!(
+            load_cached_tmutil_snapshots(
+                state_dir,
+                t0 + 10,
+                backupd_snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS),
+                Some(base_free),
+            ),
+            Some(snaps)
+        );
+    }
+
+    #[test]
+    fn inspect_cryptex_mounts_in_detects_duplicate_metal_toolchain_cryptexes_report_only() {
+        let tmp = TempDir::new().unwrap();
+        let mnt = tmp.path();
+
+        // Duplicate MetalToolchainCryptex family (3 versions: 27.2.47.0, 27.3.47.0, 27.10.1.0).
+        // Highest version `27.10.1.0` MUST be preserved (numeric comparison: 10 > 3 > 2)!
+        let old1 = mnt.join("com.apple.MobileAsset.MetalToolchain-v27.2.47.0.mb6JXe");
+        let old2 = mnt.join("com.apple.MobileAsset.MetalToolchain-v27.3.47.0.mN2ugz");
+        let newest = mnt.join("com.apple.MobileAsset.MetalToolchain-v27.10.1.0.aBcDeF");
+        // Single-version family (must NOT be flagged).
+        let single = mnt.join("com.apple.MobileAsset.iOSSimulatorRuntime-v22.4.0.xYz123");
+        // Non-versioned entry (must be ignored).
+        let other = mnt.join("com.apple.cryptex.os");
+
+        for dir in [&old1, &old2, &newest, &single, &other] {
+            std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(old1.join("Metal.dmg"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(old2.join("Metal.dmg"), vec![2u8; 3 * 1024 * 1024]).unwrap();
+        std::fs::write(newest.join("Metal.dmg"), vec![3u8; 5 * 1024 * 1024]).unwrap();
+        std::fs::write(single.join("Sim.dmg"), vec![4u8; 4 * 1024 * 1024]).unwrap();
+
+        let mut next_id = 1usize;
+        let items = inspect_cryptex_mounts_in(mnt, &mut next_id);
+        assert_eq!(items.len(), 1, "expected only 1 duplicate family: {:?}", items);
+
+        let item = &items[0];
+        assert_eq!(item.kind, "macos_duplicate_cryptex");
+        assert!(!item.eligible);
+        assert_eq!(item.action, CollectorAction::Report);
+        assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        assert_eq!(item.reclaimable_bytes, 0);
+        // Sum of the 2 older versions ONLY (2 MiB + 3 MiB = 5 MiB), excluding newest (5 MiB) and single (4 MiB)!
+        assert_eq!(item.size_bytes, 5 * 1024 * 1024);
+        assert!(item.label.contains("27.2.47.0"));
+        assert!(item.label.contains("27.3.47.0"));
+        assert!(item.label.contains("keeping v27.10.1.0"));
+        assert!(item.label.contains("xcodebuild -showComponent MetalToolchain"));
+        assert!(item.label.contains("xcrun simctl runtime list"));
+
+        // Direct statvfs_used_bytes helper returns Some on valid filesystem paths.
+        assert!(statvfs_used_bytes(mnt).is_some());
     }
 }

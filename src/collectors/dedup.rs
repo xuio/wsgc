@@ -1,3 +1,4 @@
+use crate::collectors::file_index::SharedFileIndex;
 use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::DedupCollectorConfig;
 use crate::detectors::ActivityState;
@@ -1105,6 +1106,29 @@ pub fn collect_with_delta(
     is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_index(
+        cfg,
+        state_dir,
+        proc_snap,
+        extra_files,
+        is_subtree_clean,
+        None,
+        next_id,
+    )
+}
+
+/// Same as `collect_with_delta`, optionally consuming a pre-built `SharedFileIndex`
+/// for Stage 1 file discovery (while preserving the whole-collector `dedup_report_cache`
+/// fast path and all CoW / `FS_NOCOW_FL` / BLAKE3 safety invariants).
+pub fn collect_with_index(
+    cfg: &DedupCollectorConfig,
+    state_dir: &Path,
+    proc_snap: &ProcessSnapshot,
+    extra_files: &[PathBuf],
+    is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
+    shared_index: Option<&SharedFileIndex>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_file_mib.max(1) * 1024 * 1024;
     let mut hash_cache = HashCache::open(state_dir);
     let now_ts = Utc::now().timestamp();
@@ -1219,86 +1243,112 @@ pub fn collect_with_delta(
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
 
-    // Load `dedup_dir_index` ONCE into an immutable in-memory map for lock-free parallel reads.
-    let dir_index: HashMap<String, DedupDirIndexRow> = hash_cache
-        .as_ref()
-        .map(|c| c.load_dir_index(min_bytes, now_ts))
-        .unwrap_or_default();
-    let pending_upserts: Mutex<Vec<DedupDirIndexUpsert>> = Mutex::new(Vec::new());
+    let mut discovered_cands: Vec<FileCand> = Vec::new();
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    let mut shared_index_hits = 0usize;
+
+    for root_dir in &cfg.dirs {
+        if is_hard_denied_path(root_dir) || is_btrfs_nocow(root_dir) {
+            continue;
+        }
+        if let Some(idx) = shared_index
+            && let Some(indexed_files) =
+                idx.large_files_for_root_with_depth(root_dir, min_bytes, cfg.max_depth, &excludes)
+        {
+            shared_index_hits += 1;
+            discovered_cands.extend(indexed_files.into_iter().map(|f| FileCand {
+                path: f.path,
+                dev: f.dev,
+                ino: f.ino,
+                size: f.size,
+                mtime: f.mtime,
+                ctime: f.ctime,
+                nlink: f.nlink,
+                phys_offset: None,
+            }));
+        } else {
+            fallback_dirs.push(root_dir.clone());
+        }
+    }
+
     let dir_index_hits = AtomicUsize::new(0);
     let delta_hits = AtomicUsize::new(0);
 
-    let walk_root = |root_dir: &PathBuf| -> Vec<FileCand> {
-        if is_hard_denied_path(root_dir) {
-            return Vec::new();
-        }
-        // Depth-0 kernel-delta fast path: emit cached root candidates in O(1) without touching disk!
-        if let Some(clean_fn) = is_subtree_clean
-            && clean_fn(root_dir)
-            && let Some(root_key) = root_dir.to_str()
-            && let Some(row) = dir_index.get(root_key)
-            && is_dedup_dir_index_delta_hit(row, None, min_bytes, cfg.max_depth, now_ts)
-            && let Some(cands) = decode_cached_file_cands(&row.files_json, row.dev, min_bytes)
-        {
-            dir_index_hits.fetch_add(1, Ordering::Relaxed);
-            delta_hits.fetch_add(1, Ordering::Relaxed);
-            return cands;
-        }
+    if !fallback_dirs.is_empty() {
+        // Load `dedup_dir_index` ONCE into an immutable in-memory map for lock-free parallel reads.
+        let dir_index: HashMap<String, DedupDirIndexRow> = hash_cache
+            .as_ref()
+            .map(|c| c.load_dir_index(min_bytes, now_ts))
+            .unwrap_or_default();
+        let pending_upserts: Mutex<Vec<DedupDirIndexUpsert>> = Mutex::new(Vec::new());
 
-        let Ok(root_meta) = std::fs::symlink_metadata(root_dir) else {
-            return Vec::new();
+        let walk_root = |root_dir: &PathBuf| -> Vec<FileCand> {
+            if is_hard_denied_path(root_dir) {
+                return Vec::new();
+            }
+            // Depth-0 kernel-delta fast path: emit cached root candidates in O(1) without touching disk!
+            if let Some(clean_fn) = is_subtree_clean
+                && clean_fn(root_dir)
+                && let Some(root_key) = root_dir.to_str()
+                && let Some(row) = dir_index.get(root_key)
+                && is_dedup_dir_index_delta_hit(row, None, min_bytes, cfg.max_depth, now_ts)
+                && let Some(cands) = decode_cached_file_cands(&row.files_json, row.dev, min_bytes)
+            {
+                dir_index_hits.fetch_add(1, Ordering::Relaxed);
+                delta_hits.fetch_add(1, Ordering::Relaxed);
+                return cands;
+            }
+
+            let Ok(root_meta) = std::fs::symlink_metadata(root_dir) else {
+                return Vec::new();
+            };
+            if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+                return Vec::new();
+            }
+            if is_btrfs_nocow(root_dir) {
+                return Vec::new();
+            }
+            let ctx = DedupWalkCtx {
+                expected_dev: root_meta.dev(),
+                min_bytes,
+                max_depth: cfg.max_depth,
+                now_ts,
+                excludes: &excludes,
+                dir_index: &dir_index,
+                pending_upserts: &pending_upserts,
+                dir_index_hits: &dir_index_hits,
+                delta_hits: &delta_hits,
+                is_subtree_clean,
+            };
+            let root_files = walk_dir_dedup(root_dir, 0, &ctx);
+            // Persist depth-0 root index so subsequent kernel-clean runs finish in O(1).
+            queue_dir_index_upsert(
+                &pending_upserts,
+                root_dir,
+                root_meta.dev(),
+                root_meta.mtime(),
+                root_meta.ctime(),
+                min_bytes,
+                cfg.max_depth,
+                &root_files,
+            );
+            root_files
         };
-        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
-            return Vec::new();
-        }
-        if is_btrfs_nocow(root_dir) {
-            return Vec::new();
-        }
-        let ctx = DedupWalkCtx {
-            expected_dev: root_meta.dev(),
-            min_bytes,
-            max_depth: cfg.max_depth,
-            now_ts,
-            excludes: &excludes,
-            dir_index: &dir_index,
-            pending_upserts: &pending_upserts,
-            dir_index_hits: &dir_index_hits,
-            delta_hits: &delta_hits,
-            is_subtree_clean,
+
+        let walked_cands: Vec<FileCand> = if fallback_dirs.len() > 1 {
+            fallback_dirs.par_iter().flat_map(walk_root).collect()
+        } else {
+            fallback_dirs.iter().flat_map(walk_root).collect()
         };
-        let root_files = walk_dir_dedup(root_dir, 0, &ctx);
-        // Persist depth-0 root index so subsequent kernel-clean runs finish in O(1).
-        queue_dir_index_upsert(
-            &pending_upserts,
-            root_dir,
-            root_meta.dev(),
-            root_meta.mtime(),
-            root_meta.ctime(),
-            min_bytes,
-            cfg.max_depth,
-            &root_files,
-        );
-        root_files
-    };
+        discovered_cands.extend(walked_cands);
 
-    let mut discovered_cands: Vec<FileCand> = if cfg.dirs.len() > 1 {
-        cfg.dirs
-            .par_iter()
-            .flat_map(walk_root)
-            .collect()
-    } else {
-        cfg.dirs
-            .iter()
-            .flat_map(walk_root)
-            .collect()
-    };
-
-    // Persist newly walked depth 0..=3 subtree indices in ONE single SQLite transaction.
-    if let Some(ref mut cache) = hash_cache {
-        let upserts = pending_upserts
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.put_dir_index_batch(&upserts, now_ts);
+        // Persist newly walked depth 0..=3 subtree indices in ONE single SQLite transaction.
+        if let Some(ref mut cache) = hash_cache {
+            let upserts = pending_upserts
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put_dir_index_batch(&upserts, now_ts);
+        }
     }
 
     // Sort deterministically before hardlink inode deduplication so results are 100% repeatable.
@@ -1623,13 +1673,19 @@ pub fn collect_with_delta(
     let total_dir_index_hits = dir_index_hits.load(Ordering::Relaxed);
     let total_delta_hits = delta_hits.load(Ordering::Relaxed);
 
+    let shared_suffix = if shared_index_hits > 0 {
+        format!(", shared_index_roots={}", shared_index_hits)
+    } else {
+        String::new()
+    };
+
     CollectorReport {
         name: "dedup".into(),
         enabled: true,
         ok: true,
         detail: if total_delta_hits > 0 {
             format!(
-                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={}, delta_hits={})",
+                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={}, delta_hits={}{})",
                 scanned_files,
                 cfg.min_file_mib,
                 items.len(),
@@ -1638,10 +1694,11 @@ pub fn collect_with_delta(
                 full_hashed,
                 total_dir_index_hits,
                 total_delta_hits,
+                shared_suffix,
             )
         } else {
             format!(
-                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={})",
+                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits={}, full_hashed={}, dir_index_hits={}{})",
                 scanned_files,
                 cfg.min_file_mib,
                 items.len(),
@@ -1649,6 +1706,7 @@ pub fn collect_with_delta(
                 cache_hits,
                 full_hashed,
                 total_dir_index_hits,
+                shared_suffix,
             )
         },
         total_bytes,

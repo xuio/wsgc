@@ -22,12 +22,15 @@ const ACTIVE_NIX_PROCS: &[&str] = &[
 
 const MAX_STALE_GCROOTS_ATTRIBUTION: usize = 40;
 const STALE_GCROOT_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const COLD_AUTO_GCROOT_MIN_AGE_DAYS: u64 = 30;
+const EXTRA_GCROOT_MIN_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB per individual non-result/tmp gcroot item
+const MAX_EXTRA_GCROOT_ITEMS_PER_KIND: usize = 10;
 const NIX_DB_PATH: &str = "/nix/var/nix/db/db.sqlite";
 const NIX_DB_WAL_PATH: &str = "/nix/var/nix/db/db.sqlite-wal";
 const NIX_CONF_PATH: &str = "/etc/nix/nix.conf";
 const NIX_CUSTOM_CONF_PATH: &str = "/etc/nix/nix.custom.conf";
 const NIX_STORE_CACHE_FILENAME: &str = "nix_store_cache.json";
-const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 4;
+const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 5;
 const NIX_STORE_CACHE_TTL_SECS: i64 = 3600; // 1 hour (validated by db/gcroots/profiles mtime+size + live roots)
 const ACTIVE_NIX_BUILD_TMP_MAX_AGE_SECS: i64 = 12 * 3600; // Ignore stale --keep-failed /tmp/nix-build-* older than 12h
 const MAX_GCROOT_WALK_DEPTH: usize = 8;
@@ -1221,7 +1224,7 @@ pub fn collect_with_state_dir(
         all_gen_families.push((uf.kind.label().to_string(), uf.links.clone()));
     }
 
-    // 3. Stale / broken auto GC roots in /nix/var/nix/gcroots/auto + exclusive-closure attribution.
+    // 3. Stale / broken / temp-dir / cold auto GC roots in /nix/var/nix/gcroots/auto + exclusive-closure attribution.
     if cfg.scan_stale_gcroots {
         let auto = inspect_auto_gcroots_in_dir(
             Path::new("/nix/var/nix/gcroots/auto"),
@@ -1235,6 +1238,12 @@ pub fn collect_with_state_dir(
                 auto.broken,
                 auto.stale.len()
             ));
+        }
+        if !auto.tmp_gcroots.is_empty() {
+            details.push(format!("tmp_gcroots={}", auto.tmp_gcroots.len()));
+        }
+        if !auto.cold_auto.is_empty() {
+            details.push(format!("cold_auto={}", auto.cold_auto.len()));
         }
         if !auto.stale.is_empty() {
             match attribute_stale_auto_gcroots(
@@ -1250,6 +1259,46 @@ pub fn collect_with_state_dir(
                 }
                 Err(err) => {
                     details.push(format!("stale_gcroot_scan={}", err));
+                }
+            }
+        }
+        if !auto.tmp_gcroots.is_empty() {
+            match attribute_extra_auto_gcroots(
+                "nix_tmp_gcroot",
+                &all_gen_families,
+                &auto.fresh_store_paths,
+                &auto.tmp_gcroots,
+                EXTRA_GCROOT_MIN_BYTES,
+                MAX_EXTRA_GCROOT_ITEMS_PER_KIND,
+                timeout,
+                db_graph.as_ref(),
+                next_id,
+            ) {
+                Ok(mut tmp_items) => {
+                    items.append(&mut tmp_items);
+                }
+                Err(err) => {
+                    details.push(format!("tmp_gcroot_scan={}", err));
+                }
+            }
+        }
+        if !auto.cold_auto.is_empty() {
+            match attribute_extra_auto_gcroots(
+                "nix_cold_auto_gcroot",
+                &all_gen_families,
+                &auto.fresh_store_paths,
+                &auto.cold_auto,
+                EXTRA_GCROOT_MIN_BYTES,
+                MAX_EXTRA_GCROOT_ITEMS_PER_KIND,
+                timeout,
+                db_graph.as_ref(),
+                next_id,
+            ) {
+                Ok(mut cold_items) => {
+                    items.append(&mut cold_items);
+                }
+                Err(err) => {
+                    details.push(format!("cold_auto_gcroot_scan={}", err));
                 }
             }
         }
@@ -1837,6 +1886,8 @@ struct AutoGcrootsSummary {
     broken: usize,
     fresh_store_paths: Vec<String>,
     stale: Vec<StaleAutoGcroot>,
+    tmp_gcroots: Vec<StaleAutoGcroot>,
+    cold_auto: Vec<StaleAutoGcroot>,
 }
 
 /// Pure helper: compute sorted store paths in `candidate_closure` that are NOT in `keep_closure`.
@@ -2005,15 +2056,271 @@ fn attribute_stale_auto_gcroots(
     Ok(items)
 }
 
+/// Returns true for protected system, profile, service, and FastSpice auto-gcroots that
+/// must NEVER be surfaced as stale, temp-dir, or cold auto-gcroots.
+fn is_excluded_auto_gcroot_target(target: &Path) -> bool {
+    let s = target.to_string_lossy();
+    s.starts_with("/nix/var/nix/profiles/")
+        || s.contains("/.local/state/nix/profiles/")
+        || s.starts_with("/var/tmp/fastspice-port")
+        || s.starts_with("/private/var/tmp/fastspice-port")
+        || s == "/root/.cache/nix/flake-registry.json"
+        || s.starts_with("/var/db/")
+        || s.starts_with("/private/var/db/")
+        || s.starts_with("/etc/")
+        || s.starts_with("/private/etc/")
+}
+
+fn is_tmp_auto_gcroot_target(target: &Path) -> bool {
+    if is_excluded_auto_gcroot_target(target) {
+        return false;
+    }
+    let s = target.to_string_lossy();
+    s.starts_with("/tmp/")
+        || s.starts_with("/private/tmp/")
+        || s.starts_with("/var/tmp/")
+        || s.starts_with("/private/var/tmp/")
+}
+
+fn is_result_auto_gcroot_target(target: &Path) -> bool {
+    target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "result" || n.starts_with("result-"))
+}
+
+/// Attribute temp-dir (`nix_tmp_gcroot`) or cold non-`result` (`nix_cold_auto_gcroot`)
+/// auto-gcroots strictly report-only, reusing the already-loaded `NixDbGraph` (or
+/// `compute_exclusive_closure_paths` CLI fallback) to compute exact exclusive `/nix/store` bytes.
+///
+/// Emits up to `max_items` individual items with `>= min_item_bytes` exclusive bytes, plus a
+/// single crisp grouped summary item for any remaining targets whose combined exclusive closure
+/// is non-empty (so shared dependencies among smaller/overflow targets are never double-counted).
+#[allow(clippy::too_many_arguments)]
+fn attribute_extra_auto_gcroots(
+    kind: &str,
+    gen_families: &[(String, Vec<GenLink>)],
+    fresh_store_paths: &[String],
+    targets: &[StaleAutoGcroot],
+    min_item_bytes: u64,
+    max_items: usize,
+    timeout: Duration,
+    db_graph: Option<&NixDbGraph>,
+    next_id: &mut usize,
+) -> std::result::Result<Vec<CollectorItem>, String> {
+    let cap = if db_graph.is_some() {
+        targets.len().max(1)
+    } else {
+        MAX_STALE_GCROOTS_ATTRIBUTION
+    };
+    let selected = select_stale_gcroot_targets(targets, cap);
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut keep_roots: Vec<String> = Vec::new();
+    for (_family, links) in gen_families {
+        for link in links {
+            let store_root = extract_store_root_path(&link.store_target)
+                .unwrap_or_else(|| link.store_target.to_string_lossy().into_owned());
+            keep_roots.push(store_root);
+        }
+    }
+    keep_roots.extend(fresh_store_paths.iter().cloned());
+    keep_roots.sort();
+    keep_roots.dedup();
+
+    let mut attributed: Vec<(StaleAutoGcroot, usize, u64)> = Vec::new();
+    let keep_mask_opt = db_graph.map(|g| g.closure_mask(&keep_roots));
+
+    if let (Some(graph), Some(keep_mask)) = (db_graph, keep_mask_opt.as_ref()) {
+        let mut visited = vec![false; graph.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        for target in selected {
+            let (exclusive_paths_count, exclusive_bytes) = graph
+                .exclusive_bytes_against_with_scratch(
+                    std::slice::from_ref(&target.resolved_store_path),
+                    keep_mask,
+                    true,
+                    &mut visited,
+                    &mut touched,
+                    &mut stack,
+                );
+            if exclusive_paths_count == 0 {
+                continue;
+            }
+            attributed.push((target, exclusive_paths_count, exclusive_bytes));
+        }
+    } else {
+        let nix_store_bin = resolve_nix_store_bin();
+        let keep_closure = if keep_roots.is_empty() {
+            HashSet::new()
+        } else {
+            query_requisites(&nix_store_bin, &keep_roots, timeout)?
+        };
+        for target in selected {
+            let target_closure = match query_requisites(
+                &nix_store_bin,
+                std::slice::from_ref(&target.resolved_store_path),
+                timeout,
+            ) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let exclusive = compute_exclusive_closure_paths(&target_closure, &keep_closure);
+            if exclusive.is_empty() {
+                continue;
+            }
+            let exclusive_bytes = query_store_paths_size(&nix_store_bin, &exclusive, timeout);
+            attributed.push((target, exclusive.len(), exclusive_bytes));
+        }
+    }
+
+    attributed.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.symlink_target_path.cmp(&b.0.symlink_target_path))
+    });
+
+    let mut individual: Vec<(StaleAutoGcroot, usize, u64)> = Vec::new();
+    let mut remainder: Vec<(StaleAutoGcroot, usize, u64)> = Vec::new();
+    for entry in attributed {
+        if individual.len() < max_items && entry.2 >= min_item_bytes {
+            individual.push(entry);
+        } else if entry.2 > 0 {
+            remainder.push(entry);
+        }
+    }
+
+    let is_tmp = kind == "nix_tmp_gcroot";
+    let mut items = Vec::with_capacity(individual.len() + usize::from(!remainder.is_empty()));
+
+    for (target, exclusive_paths_count, exclusive_bytes) in &individual {
+        let label = if is_tmp {
+            format!(
+                "Temp-dir Nix auto-gcroot (age {}d; remove symlink + nix-store --gc) (report-only)",
+                target.age_days
+            )
+        } else {
+            format!(
+                "Cold Nix auto-gcroot (age {}d >= {}d; remove symlink + nix-store --gc) (report-only)",
+                target.age_days, COLD_AUTO_GCROOT_MIN_AGE_DAYS
+            )
+        };
+        items.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "nix_store".into(),
+            kind: kind.into(),
+            label,
+            path: Some(target.symlink_target_path.clone()),
+            size_bytes: *exclusive_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some((target.age_days as f64) * 24.0),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: pins {} exclusive store path(s); remove '{}' and run nix-store --gc",
+                exclusive_paths_count,
+                target.symlink_target_path.display()
+            )],
+        });
+    }
+
+    if !remainder.is_empty() {
+        let rem_store_paths: Vec<String> = remainder
+            .iter()
+            .map(|(t, _, _)| t.resolved_store_path.clone())
+            .collect();
+        let (union_paths, union_bytes) = if let (Some(graph), Some(keep_mask)) =
+            (db_graph, keep_mask_opt.as_ref())
+        {
+            let mut visited = vec![false; graph.len()];
+            let mut touched = Vec::new();
+            let mut stack = Vec::new();
+            graph.exclusive_bytes_against_with_scratch(
+                &rem_store_paths,
+                keep_mask,
+                true,
+                &mut visited,
+                &mut touched,
+                &mut stack,
+            )
+        } else {
+            let sum_paths: usize = remainder.iter().map(|(_, c, _)| *c).sum();
+            let sum_bytes: u64 = remainder.iter().map(|(_, _, b)| *b).sum();
+            (sum_paths, sum_bytes)
+        };
+
+        if union_bytes > 0 {
+            let max_age_days = remainder
+                .iter()
+                .map(|(t, _, _)| t.age_days)
+                .max()
+                .unwrap_or(0);
+            let sample_paths: Vec<String> = remainder
+                .iter()
+                .take(3)
+                .map(|(t, _, _)| t.symlink_target_path.display().to_string())
+                .collect();
+            let prefix = if individual.is_empty() {
+                if is_tmp {
+                    "Temp-dir Nix auto-gcroots"
+                } else {
+                    "Cold Nix auto-gcroots"
+                }
+            } else if is_tmp {
+                "Other temp-dir Nix auto-gcroots"
+            } else {
+                "Other cold Nix auto-gcroots"
+            };
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "nix_store".into(),
+                kind: kind.into(),
+                label: format!(
+                    "{} ({} root(s), {} exclusive store paths; report-only)",
+                    prefix,
+                    remainder.len(),
+                    union_paths
+                ),
+                path: Some(PathBuf::from("/nix/var/nix/gcroots/auto")),
+                size_bytes: union_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some((max_age_days as f64) * 24.0),
+                eligible: false,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![format!(
+                    "report-only: grouped auto-gcroots (e.g. {}); remove unneeded symlinks and run nix-store --gc",
+                    sample_paths.join(", ")
+                )],
+            });
+        }
+    }
+
+    Ok(items)
+}
+
 fn inspect_auto_gcroots_in_dir(
     auto_dir: &Path,
     now: DateTime<Utc>,
     min_age_days: u64,
 ) -> AutoGcrootsSummary {
+    inspect_auto_gcroots_in_dir_inner(auto_dir, now, min_age_days, true)
+}
+
+fn inspect_auto_gcroots_in_dir_inner(
+    auto_dir: &Path,
+    now: DateTime<Utc>,
+    min_age_days: u64,
+    require_store_exists: bool,
+) -> AutoGcrootsSummary {
     let Ok(entries) = std::fs::read_dir(auto_dir) else {
         return AutoGcrootsSummary::default();
     };
     let min_age_secs = (min_age_days * 86400) as i64;
+    let cold_min_age_secs = (COLD_AUTO_GCROOT_MIN_AGE_DAYS * 86400) as i64;
     let mut summary = AutoGcrootsSummary::default();
 
     for entry in entries.flatten() {
@@ -2029,30 +2336,63 @@ fn inspect_auto_gcroots_in_dir(
             summary.broken += 1;
             continue;
         };
-        if !target.exists() {
+        let target_ok = if require_store_exists {
+            target.exists()
+        } else {
+            std::fs::symlink_metadata(&target).is_ok()
+        };
+        if !target_ok {
             summary.broken += 1;
             continue;
         }
-        let s = target.to_string_lossy();
-        if s.starts_with("/nix/var/nix/profiles/")
-            || s.contains("/.local/state/nix/profiles/")
-        {
+        let resolved_store_path = if require_store_exists {
+            std::fs::canonicalize(&target)
+                .ok()
+                .and_then(|c| extract_store_root_path(&c))
+                .or_else(|| resolve_symlink_to_store_root(&target))
+        } else {
+            resolve_symlink_to_store_root(&target)
+        };
+
+        if is_excluded_auto_gcroot_target(&target) {
+            if let Some(store_path) = resolved_store_path {
+                summary.fresh_store_paths.push(store_path);
+            }
             continue;
         }
-        let resolved_store_path = std::fs::canonicalize(&target)
-            .ok()
-            .and_then(|c| extract_store_root_path(&c));
 
         let newest_mtime = std::fs::symlink_metadata(&target)
             .map(|tm| meta.mtime().max(tm.mtime()))
             .unwrap_or(meta.mtime());
         let age = now.timestamp().saturating_sub(newest_mtime);
-        if age >= min_age_secs {
+        let age_days = (age / 86_400) as u64;
+
+        if is_tmp_auto_gcroot_target(&target) {
             if let Some(store_path) = resolved_store_path {
-                summary.stale.push(StaleAutoGcroot {
+                summary.tmp_gcroots.push(StaleAutoGcroot {
                     symlink_target_path: target,
                     resolved_store_path: store_path,
-                    age_days: (age / 86_400) as u64,
+                    age_days,
+                });
+            }
+        } else if is_result_auto_gcroot_target(&target) {
+            if age >= min_age_secs {
+                if let Some(store_path) = resolved_store_path {
+                    summary.stale.push(StaleAutoGcroot {
+                        symlink_target_path: target,
+                        resolved_store_path: store_path,
+                        age_days,
+                    });
+                }
+            } else if let Some(store_path) = resolved_store_path {
+                summary.fresh_store_paths.push(store_path);
+            }
+        } else if age >= cold_min_age_secs {
+            if let Some(store_path) = resolved_store_path {
+                summary.cold_auto.push(StaleAutoGcroot {
+                    symlink_target_path: target,
+                    resolved_store_path: store_path,
+                    age_days,
                 });
             }
         } else if let Some(store_path) = resolved_store_path {
@@ -3068,5 +3408,276 @@ mod tests {
         let mtimes_before = capture_user_profiles_mtimes_in(&xdg_profiles, Some(&per_user), None);
         assert!(mtimes_before.iter().any(|(k, _)| k == "xdg_profiles"));
         assert!(mtimes_before.iter().any(|(k, _)| k == "per_user_profiles"));
+    }
+
+    #[test]
+    fn detector_3_surfaces_tmp_and_cold_auto_gcroots_excluding_fastspice_and_profiles() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let db_path = root.join("db.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (
+                id integer primary key autoincrement not null,
+                path text unique not null,
+                hash text not null,
+                registrationTime integer not null,
+                deriver text,
+                narSize integer
+            );
+            CREATE TABLE Refs (
+                referrer integer not null,
+                reference integer not null,
+                primary key (referrer, reference)
+            );",
+        )
+        .unwrap();
+
+        const MIB: i64 = 1024 * 1024;
+        // Store graph:
+        //  1: glibc (shared live dep: 10 MiB)
+        //  2: sys-current (active generation: 5 MiB) -> refs glibc
+        //  3: fastspice-env (pinned by /var/tmp/fastspice-port: 50 MiB) -> refs glibc
+        //  4: tmp-big (pinned by /tmp/build-out: 25 MiB) -> refs glibc, tmp-big-dep (5: 15 MiB), fastspice-env (3)
+        //  6: tmp-small (pinned by /var/tmp/tiny-out: 2 MiB) -> refs glibc
+        //  7: cold-direnv (pinned by /home/u/old/.direnv/flake-profile: 30 MiB) -> refs glibc, cold-dep (8: 12 MiB)
+        //  9: warm-direnv (pinned by /home/u/active/.direnv/flake-profile, 5d old: 20 MiB) -> refs glibc
+        // 10: stale-result (pinned by /home/u/proj/result, 20d old: 80 MiB) -> refs glibc
+        let rows: &[(i64, &str, i64)] = &[
+            (1, "/nix/store/0001-glibc", 10 * MIB),
+            (2, "/nix/store/0002-sys-current", 5 * MIB),
+            (3, "/nix/store/0003-fastspice-env", 50 * MIB),
+            (4, "/nix/store/0004-tmp-big", 25 * MIB),
+            (5, "/nix/store/0005-tmp-big-dep", 15 * MIB),
+            (6, "/nix/store/0006-tmp-small", 2 * MIB),
+            (7, "/nix/store/0007-cold-direnv", 30 * MIB),
+            (8, "/nix/store/0008-cold-dep", 12 * MIB),
+            (9, "/nix/store/0009-warm-direnv", 20 * MIB),
+            (10, "/nix/store/0010-stale-result", 80 * MIB),
+        ];
+        for &(id, path, size) in rows {
+            conn.execute(
+                "INSERT INTO ValidPaths (id, path, hash, registrationTime, narSize) VALUES (?1, ?2, 'sha256:0', 1700000000, ?3)",
+                rusqlite::params![id, path, size],
+            )
+            .unwrap();
+        }
+        for &(u, v) in &[
+            (2i64, 1i64),
+            (3, 1),
+            (4, 1),
+            (4, 5),
+            (4, 3), // tmp-big shares fastspice-env, which MUST be subtracted!
+            (6, 1),
+            (7, 1),
+            (7, 8),
+            (9, 1),
+            (10, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                rusqlite::params![u, v],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let graph = NixDbGraph::load(&db_path).unwrap();
+
+        // Pure target exclusion & classification checks (including FastSpice, profiles, /etc, /var/db, flake-registry).
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/var/tmp/fastspice-port"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/var/tmp/fastspice-port/env-link"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/var/tmp/fastspice-port-worker/out"
+        )));
+        assert!(!is_tmp_auto_gcroot_target(Path::new(
+            "/var/tmp/fastspice-port/env-link"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/nix/var/nix/profiles/system-42-link"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/home/alice/.local/state/nix/profiles/home-manager-9-link"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/root/.cache/nix/flake-registry.json"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/var/db/nix-darwin/current"
+        )));
+        assert!(is_excluded_auto_gcroot_target(Path::new(
+            "/etc/static/nix-link"
+        )));
+        assert!(is_tmp_auto_gcroot_target(Path::new("/tmp/nix-out-123")));
+        assert!(is_tmp_auto_gcroot_target(Path::new("/var/tmp/scratch-out")));
+        assert!(is_result_auto_gcroot_target(Path::new("/home/u/proj/result")));
+        assert!(is_result_auto_gcroot_target(Path::new(
+            "/home/u/proj/result-bin"
+        )));
+        assert!(!is_result_auto_gcroot_target(Path::new(
+            "/home/u/proj/.direnv/flake-profile-1"
+        )));
+
+        // Build realistic auto-gcroot symlink directory testing classification & age gating.
+        let auto_dir = root.join("gcroots/auto");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&auto_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let now = Utc::now();
+        let ts_45d = (now - chrono::Duration::days(45)).timestamp();
+        let ts_20d = (now - chrono::Duration::days(20)).timestamp();
+        let ts_5d = (now - chrono::Duration::days(5)).timestamp();
+
+        let set_symlink_mtime = |p: &Path, ts: i64| {
+            let cpath = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: ts as libc::time_t,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: ts as libc::time_t,
+                    tv_nsec: 0,
+                },
+            ];
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    cpath.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(rc, 0);
+        };
+
+        // 1. Cold non-result auto-gcroot (45d >= 30d) -> classified into `cold_auto`.
+        let cold_link = work_dir.join("flake-profile-old");
+        symlink("/nix/store/0007-cold-direnv", &cold_link).unwrap();
+        set_symlink_mtime(&cold_link, ts_45d);
+        let auto_cold = auto_dir.join("hash-cold");
+        symlink(&cold_link, &auto_cold).unwrap();
+        set_symlink_mtime(&auto_cold, ts_45d);
+
+        // 2. Warm non-result auto-gcroot (5d < 30d) -> kept in `fresh_store_paths` (NOT flagged!).
+        let warm_link = work_dir.join("flake-profile-warm");
+        symlink("/nix/store/0009-warm-direnv", &warm_link).unwrap();
+        set_symlink_mtime(&warm_link, ts_5d);
+        let auto_warm = auto_dir.join("hash-warm");
+        symlink(&warm_link, &auto_warm).unwrap();
+        set_symlink_mtime(&auto_warm, ts_5d);
+
+        // 3. Stale result symlink (20d >= 14d) -> classified into `stale`, NOT `cold_auto`.
+        let res_link = work_dir.join("result");
+        symlink("/nix/store/0010-stale-result", &res_link).unwrap();
+        set_symlink_mtime(&res_link, ts_20d);
+        let auto_res = auto_dir.join("hash-result");
+        symlink(&res_link, &auto_res).unwrap();
+        set_symlink_mtime(&auto_res, ts_20d);
+
+        // 4. Broken auto-gcroot -> counted in `broken`, never emitted.
+        symlink(work_dir.join("missing-link"), auto_dir.join("hash-broken")).unwrap();
+
+        let summary = inspect_auto_gcroots_in_dir_inner(&auto_dir, now, 14, false);
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.broken, 1);
+        assert_eq!(summary.stale.len(), 1);
+        assert_eq!(summary.cold_auto.len(), 1);
+        assert!(summary
+            .fresh_store_paths
+            .contains(&"/nix/store/0009-warm-direnv".to_string()));
+
+        // Verify exact exclusive closure attribution for BOTH `nix_tmp_gcroot` (large individual +
+        // small grouped summary, subtracting live sys-current AND protected fastspice-port!) and
+        // `nix_cold_auto_gcroot`!
+        let gen_families = vec![(
+            "system".to_string(),
+            vec![GenLink {
+                num: 1,
+                mtime_secs: ts_5d,
+                link_path: PathBuf::from("/nix/var/nix/profiles/system-1-link"),
+                store_target: PathBuf::from("/nix/store/0002-sys-current"),
+            }],
+        )];
+        let mut fresh_roots = summary.fresh_store_paths.clone();
+        // Protected /var/tmp/fastspice-port root stays live in fresh_roots!
+        fresh_roots.push("/nix/store/0003-fastspice-env".to_string());
+
+        let tmp_targets = vec![
+            StaleAutoGcroot {
+                symlink_target_path: PathBuf::from("/tmp/old-build-out"),
+                resolved_store_path: "/nix/store/0004-tmp-big".into(),
+                age_days: 2,
+            },
+            StaleAutoGcroot {
+                symlink_target_path: PathBuf::from("/var/tmp/tiny-out"),
+                resolved_store_path: "/nix/store/0006-tmp-small".into(),
+                age_days: 1,
+            },
+        ];
+
+        let mut next_id = 1usize;
+        let tmp_items = attribute_extra_auto_gcroots(
+            "nix_tmp_gcroot",
+            &gen_families,
+            &fresh_roots,
+            &tmp_targets,
+            EXTRA_GCROOT_MIN_BYTES,
+            MAX_EXTRA_GCROOT_ITEMS_PER_KIND,
+            Duration::from_secs(5),
+            Some(&graph),
+            &mut next_id,
+        )
+        .unwrap();
+        // 1 individual item for /tmp/old-build-out (25 + 15 = 40 MiB, subtracting 10 MiB glibc & 50 MiB fastspice-env!)
+        // + 1 grouped summary item for /var/tmp/tiny-out (2 MiB < 10 MiB threshold!).
+        assert_eq!(tmp_items.len(), 2, "got tmp_items: {:?}", tmp_items);
+        let big_tmp = &tmp_items[0];
+        assert_eq!(big_tmp.kind, "nix_tmp_gcroot");
+        assert_eq!(
+            big_tmp.path.as_deref(),
+            Some(Path::new("/tmp/old-build-out"))
+        );
+        assert_eq!(big_tmp.size_bytes, (40 * MIB) as u64);
+        assert!(!big_tmp.eligible);
+        assert_eq!(big_tmp.action, crate::config::CollectorAction::Report);
+        assert!(matches!(big_tmp.prune_op, CollectorPruneOp::None));
+        assert_eq!(big_tmp.reclaimable_bytes, 0);
+
+        let small_tmp = &tmp_items[1];
+        assert_eq!(small_tmp.kind, "nix_tmp_gcroot");
+        assert_eq!(small_tmp.size_bytes, (2 * MIB) as u64);
+        assert!(!small_tmp.eligible);
+        assert_eq!(small_tmp.action, crate::config::CollectorAction::Report);
+        assert!(matches!(small_tmp.prune_op, CollectorPruneOp::None));
+
+        let cold_items = attribute_extra_auto_gcroots(
+            "nix_cold_auto_gcroot",
+            &gen_families,
+            &fresh_roots,
+            &summary.cold_auto,
+            EXTRA_GCROOT_MIN_BYTES,
+            MAX_EXTRA_GCROOT_ITEMS_PER_KIND,
+            Duration::from_secs(5),
+            Some(&graph),
+            &mut next_id,
+        )
+        .unwrap();
+        assert_eq!(cold_items.len(), 1);
+        let cold_item = &cold_items[0];
+        assert_eq!(cold_item.kind, "nix_cold_auto_gcroot");
+        // Exact exclusive bytes: cold-direnv (30 MiB) + cold-dep (12 MiB) = 42 MiB (glibc subtracted!)
+        assert_eq!(cold_item.size_bytes, (42 * MIB) as u64);
+        assert!(!cold_item.eligible);
+        assert_eq!(cold_item.action, crate::config::CollectorAction::Report);
+        assert!(matches!(cold_item.prune_op, CollectorPruneOp::None));
+        assert_eq!(cold_item.reclaimable_bytes, 0);
     }
 }

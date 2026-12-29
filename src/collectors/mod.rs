@@ -1,10 +1,12 @@
 pub mod ai_sessions;
 pub mod containers;
 pub mod dedup;
+pub mod file_index;
 pub mod fs_health;
 pub mod ml_models;
 pub mod nix_store;
 pub mod package_caches;
+pub mod redundant_archives;
 pub mod sqlite_bloat;
 pub mod system_junk;
 pub mod tmp_scratch;
@@ -159,6 +161,19 @@ pub fn collect_all_with_profile_delta_and_timings(
     let clean_opt: Option<&(dyn Fn(&Path) -> bool + Sync)> =
         active_delta.map(|_| &clean_fn as &(dyn Fn(&Path) -> bool + Sync));
 
+    let fallback_cache = if dir_cache.is_none() {
+        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
+    } else {
+        None
+    };
+    let effective_dir_cache = dir_cache.or(fallback_cache.as_ref());
+
+    let any_indexed = run_cold
+        && (policy.collectors.dedup.enabled
+            || policy.collectors.ml_models.enabled
+            || policy.collectors.sqlite_bloat.enabled
+            || policy.collectors.redundant_archives.enabled);
+
     let (mut reports, timings): (Vec<CollectorReport>, std::collections::BTreeMap<String, f64>) =
         std::thread::scope(|s| {
             let h_nix = policy.collectors.nix_store.enabled.then(|| {
@@ -183,7 +198,7 @@ pub fn collect_all_with_profile_delta_and_timings(
                         &policy.collectors.containers,
                         Some(&policy.state_dir),
                         proc_snap,
-                        dir_cache,
+                        effective_dir_cache,
                         now,
                         &mut local_id,
                     );
@@ -199,7 +214,7 @@ pub fn collect_all_with_profile_delta_and_timings(
                         Some(&policy.state_dir),
                         now,
                         proc_snap,
-                        dir_cache,
+                        effective_dir_cache,
                         active_delta,
                         &mut local_id,
                     );
@@ -210,16 +225,11 @@ pub fn collect_all_with_profile_delta_and_timings(
                 s.spawn(|| {
                     let started = Instant::now();
                     let mut local_id = 1usize;
-                    let fallback_cache = if dir_cache.is_none() {
-                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
-                    } else {
-                        None
-                    };
                     let rep = package_caches::collect_with_delta(
                         &policy.collectors.package_caches,
                         now,
                         proc_snap,
-                        dir_cache.or(fallback_cache.as_ref()),
+                        effective_dir_cache,
                         active_delta,
                         &mut local_id,
                     );
@@ -250,23 +260,8 @@ pub fn collect_all_with_profile_delta_and_timings(
                         &policy.collectors.vm_storage,
                         now,
                         proc_snap,
-                        dir_cache,
+                        effective_dir_cache,
                         active_delta,
-                        &mut local_id,
-                    );
-                    (rep, started.elapsed().as_secs_f64() * 1000.0)
-                })
-            });
-            let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
-                s.spawn(|| {
-                    let started = Instant::now();
-                    let mut local_id = 1usize;
-                    let rep = dedup::collect_with_delta(
-                        &policy.collectors.dedup,
-                        &policy.state_dir,
-                        proc_snap,
-                        &[],
-                        clean_opt,
                         &mut local_id,
                     );
                     (rep, started.elapsed().as_secs_f64() * 1000.0)
@@ -280,7 +275,7 @@ pub fn collect_all_with_profile_delta_and_timings(
                         &policy.collectors.system_junk,
                         Some(&policy.state_dir),
                         now,
-                        dir_cache,
+                        effective_dir_cache,
                         active_delta,
                         &mut local_id,
                     );
@@ -309,72 +304,133 @@ pub fn collect_all_with_profile_delta_and_timings(
                         &policy.collectors.ai_sessions,
                         now,
                         proc_snap,
-                        dir_cache,
+                        effective_dir_cache,
                         active_delta,
                         &mut local_id,
                     );
                     (rep, started.elapsed().as_secs_f64() * 1000.0)
                 })
             });
-            let h_ml_models = (run_cold && policy.collectors.ml_models.enabled).then(|| {
+
+            // Build `SharedFileIndex` ONCE concurrently with the other collectors, then immediately
+            // fan out `dedup`, `ml_models`, `sqlite_bloat`, and `redundant_archives` in parallel!
+            let h_indexed = any_indexed.then(|| {
                 s.spawn(|| {
-                    let started = Instant::now();
-                    let mut local_id = 1usize;
-                    let fallback_cache = if dir_cache.is_none() {
-                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
-                    } else {
-                        None
-                    };
-                    let rep = ml_models::collect_with_delta(
+                    let t_idx = Instant::now();
+                    let shared_index = file_index::SharedFileIndex::build(
                         policy,
                         now,
-                        dir_cache.or(fallback_cache.as_ref()),
+                        effective_dir_cache,
                         active_delta,
-                        &mut local_id,
                     );
-                    (rep, started.elapsed().as_secs_f64() * 1000.0)
-                })
-            });
-            let h_sqlite_bloat = (run_cold && policy.collectors.sqlite_bloat.enabled).then(|| {
-                s.spawn(|| {
-                    let started = Instant::now();
-                    let mut local_id = 1usize;
-                    let fallback_cache = if dir_cache.is_none() {
-                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
-                    } else {
-                        None
-                    };
-                    let rep = sqlite_bloat::collect_with_delta(
-                        policy,
-                        now,
-                        dir_cache.or(fallback_cache.as_ref()),
-                        active_delta,
-                        &mut local_id,
-                    );
-                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                    let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+
+                    let (res_dedup, res_ml, res_sql, res_arch) = std::thread::scope(|inner| {
+                        let h_dedup = policy.collectors.dedup.enabled.then(|| {
+                            inner.spawn(|| {
+                                let started = Instant::now();
+                                let mut local_id = 1usize;
+                                let rep = dedup::collect_with_index(
+                                    &policy.collectors.dedup,
+                                    &policy.state_dir,
+                                    proc_snap,
+                                    &[],
+                                    clean_opt,
+                                    Some(&shared_index),
+                                    &mut local_id,
+                                );
+                                (rep, started.elapsed().as_secs_f64() * 1000.0)
+                            })
+                        });
+                        let h_ml = policy.collectors.ml_models.enabled.then(|| {
+                            inner.spawn(|| {
+                                let started = Instant::now();
+                                let mut local_id = 1usize;
+                                let rep = ml_models::collect_with_index(
+                                    policy,
+                                    now,
+                                    effective_dir_cache,
+                                    active_delta,
+                                    Some(&shared_index),
+                                    &mut local_id,
+                                );
+                                (rep, started.elapsed().as_secs_f64() * 1000.0)
+                            })
+                        });
+                        let h_sql = policy.collectors.sqlite_bloat.enabled.then(|| {
+                            inner.spawn(|| {
+                                let started = Instant::now();
+                                let mut local_id = 1usize;
+                                let rep = sqlite_bloat::collect_with_index(
+                                    policy,
+                                    now,
+                                    effective_dir_cache,
+                                    active_delta,
+                                    Some(&shared_index),
+                                    &mut local_id,
+                                );
+                                (rep, started.elapsed().as_secs_f64() * 1000.0)
+                            })
+                        });
+                        let h_arch = policy.collectors.redundant_archives.enabled.then(|| {
+                            inner.spawn(|| {
+                                let started = Instant::now();
+                                let mut local_id = 1usize;
+                                let rep = redundant_archives::collect_with_index(
+                                    policy,
+                                    now,
+                                    effective_dir_cache,
+                                    active_delta,
+                                    Some(&shared_index),
+                                    &mut local_id,
+                                );
+                                (rep, started.elapsed().as_secs_f64() * 1000.0)
+                            })
+                        });
+
+                        let join_inner = |name: &str,
+                                          handle: Option<
+                            std::thread::ScopedJoinHandle<'_, (CollectorReport, f64)>,
+                        >|
+                         -> Option<(CollectorReport, f64)> {
+                            handle.map(|h| match h.join() {
+                                Ok(res) => res,
+                                Err(_) => (
+                                    CollectorReport {
+                                        name: name.into(),
+                                        enabled: true,
+                                        ok: false,
+                                        detail: "collector thread panicked".into(),
+                                        total_bytes: 0,
+                                        reclaimable_bytes: 0,
+                                        items: Vec::new(),
+                                    },
+                                    0.0,
+                                ),
+                            })
+                        };
+
+                        (
+                            join_inner("dedup", h_dedup),
+                            join_inner("ml_models", h_ml),
+                            join_inner("sqlite_bloat", h_sql),
+                            join_inner("redundant_archives", h_arch),
+                        )
+                    });
+
+                    (idx_ms, res_dedup, res_ml, res_sql, res_arch)
                 })
             });
 
             type TimedCollectorHandle<'scope> =
                 std::thread::ScopedJoinHandle<'scope, (CollectorReport, f64)>;
-            let mut out = Vec::with_capacity(12);
+            let mut out = Vec::with_capacity(13);
             let mut timing_map = std::collections::BTreeMap::new();
-            let handles: [(&str, Option<TimedCollectorHandle<'_>>); 12] = [
-                ("nix_store", h_nix),
-                ("containers", h_containers),
-                ("xcode_simulators", h_xcode),
-                ("package_caches", h_pkg),
-                ("tmp_scratch", h_tmp),
-                ("vm_storage", h_vm),
-                ("dedup", h_dedup),
-                ("system_junk", h_junk),
-                ("fs_health", h_fs_health),
-                ("ai_sessions", h_ai),
-                ("ml_models", h_ml_models),
-                ("sqlite_bloat", h_sqlite_bloat),
-            ];
 
-            for (name, handle) in handles {
+            let push_handle = |name: &str,
+                               handle: Option<TimedCollectorHandle<'_>>,
+                               out: &mut Vec<CollectorReport>,
+                               timing_map: &mut std::collections::BTreeMap<String, f64>| {
                 if let Some(h) = handle {
                     match h.join() {
                         Ok((rep, ms)) => {
@@ -395,7 +451,107 @@ pub fn collect_all_with_profile_delta_and_timings(
                         }
                     }
                 }
+            };
+
+            let (indexed_ms, mut res_dedup, mut res_ml, mut res_sql, mut res_arch) =
+                if let Some(h) = h_indexed {
+                    match h.join() {
+                        Ok((ms, d, m, sq, a)) => (Some(ms), d, m, sq, a),
+                        Err(_) => (
+                            Some(0.0),
+                            policy.collectors.dedup.enabled.then(|| {
+                                (
+                                    CollectorReport {
+                                        name: "dedup".into(),
+                                        enabled: true,
+                                        ok: false,
+                                        detail: "file_index thread panicked".into(),
+                                        total_bytes: 0,
+                                        reclaimable_bytes: 0,
+                                        items: Vec::new(),
+                                    },
+                                    0.0,
+                                )
+                            }),
+                            policy.collectors.ml_models.enabled.then(|| {
+                                (
+                                    CollectorReport {
+                                        name: "ml_models".into(),
+                                        enabled: true,
+                                        ok: false,
+                                        detail: "file_index thread panicked".into(),
+                                        total_bytes: 0,
+                                        reclaimable_bytes: 0,
+                                        items: Vec::new(),
+                                    },
+                                    0.0,
+                                )
+                            }),
+                            policy.collectors.sqlite_bloat.enabled.then(|| {
+                                (
+                                    CollectorReport {
+                                        name: "sqlite_bloat".into(),
+                                        enabled: true,
+                                        ok: false,
+                                        detail: "file_index thread panicked".into(),
+                                        total_bytes: 0,
+                                        reclaimable_bytes: 0,
+                                        items: Vec::new(),
+                                    },
+                                    0.0,
+                                )
+                            }),
+                            policy.collectors.redundant_archives.enabled.then(|| {
+                                (
+                                    CollectorReport {
+                                        name: "redundant_archives".into(),
+                                        enabled: true,
+                                        ok: false,
+                                        detail: "file_index thread panicked".into(),
+                                        total_bytes: 0,
+                                        reclaimable_bytes: 0,
+                                        items: Vec::new(),
+                                    },
+                                    0.0,
+                                )
+                            }),
+                        ),
+                    }
+                } else {
+                    (None, None, None, None, None)
+                };
+
+            if let Some(ms) = indexed_ms {
+                timing_map.insert("file_index".to_string(), ms);
             }
+
+            // Preserve exact canonical report order across all collectors.
+            push_handle("nix_store", h_nix, &mut out, &mut timing_map);
+            push_handle("containers", h_containers, &mut out, &mut timing_map);
+            push_handle("xcode_simulators", h_xcode, &mut out, &mut timing_map);
+            push_handle("package_caches", h_pkg, &mut out, &mut timing_map);
+            push_handle("tmp_scratch", h_tmp, &mut out, &mut timing_map);
+            push_handle("vm_storage", h_vm, &mut out, &mut timing_map);
+            if let Some((rep, ms)) = res_dedup.take() {
+                timing_map.insert("dedup".to_string(), ms);
+                out.push(rep);
+            }
+            push_handle("system_junk", h_junk, &mut out, &mut timing_map);
+            push_handle("fs_health", h_fs_health, &mut out, &mut timing_map);
+            push_handle("ai_sessions", h_ai, &mut out, &mut timing_map);
+            if let Some((rep, ms)) = res_ml.take() {
+                timing_map.insert("ml_models".to_string(), ms);
+                out.push(rep);
+            }
+            if let Some((rep, ms)) = res_sql.take() {
+                timing_map.insert("sqlite_bloat".to_string(), ms);
+                out.push(rep);
+            }
+            if let Some((rep, ms)) = res_arch.take() {
+                timing_map.insert("redundant_archives".to_string(), ms);
+                out.push(rep);
+            }
+
             (out, timing_map)
         });
 
@@ -821,14 +977,17 @@ mod tests {
         std::fs::write(dedup_dir.join("b.bin"), &payload).unwrap();
 
         let mut policy = Policy::parse_str("version = 1\nmode = \"report\"\n").unwrap();
-        // Existing policy.toml files enable ml_models & sqlite_bloat by default (strictly report-only).
+        // Existing policy.toml files enable ml_models, sqlite_bloat & redundant_archives by default (strictly report-only).
         assert!(policy.collectors.ml_models.enabled);
         assert!(policy.collectors.sqlite_bloat.enabled);
-        // Point them at hermetic temp dirs so this test validates all 4 collectors deterministically.
+        assert!(policy.collectors.redundant_archives.enabled);
+        // Point them at hermetic temp dirs so this test validates all 5 collectors deterministically.
         let ml_dir = tmp.path().join("ml_empty");
         let sql_dir = tmp.path().join("sql_empty");
+        let arch_dir = tmp.path().join("arch_empty");
         std::fs::create_dir_all(&ml_dir).unwrap();
         std::fs::create_dir_all(&sql_dir).unwrap();
+        std::fs::create_dir_all(&arch_dir).unwrap();
         policy.state_dir = state_dir;
         policy.collectors.tmp_scratch.enabled = true;
         policy.collectors.tmp_scratch.dirs = vec![scratch];
@@ -840,6 +999,7 @@ mod tests {
         policy.collectors.dedup.min_file_mib = 1;
         policy.collectors.ml_models.dirs = vec![ml_dir];
         policy.collectors.sqlite_bloat.dirs = vec![sql_dir];
+        policy.collectors.redundant_archives.dirs = vec![arch_dir];
 
         let proc_snap = ProcessSnapshot {
             healthy: true,
@@ -862,13 +1022,21 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(reports.len(), 4);
+        assert_eq!(reports.len(), 5);
         assert_eq!(reports[0].name, "tmp_scratch");
         assert_eq!(reports[1].name, "dedup");
         assert_eq!(reports[2].name, "ml_models");
         assert_eq!(reports[3].name, "sqlite_bloat");
-        assert_eq!(timings.len(), 4);
-        for key in ["tmp_scratch", "dedup", "ml_models", "sqlite_bloat"] {
+        assert_eq!(reports[4].name, "redundant_archives");
+        assert_eq!(timings.len(), 6);
+        for key in [
+            "tmp_scratch",
+            "file_index",
+            "dedup",
+            "ml_models",
+            "sqlite_bloat",
+            "redundant_archives",
+        ] {
             assert!(
                 timings[key] >= 0.0 && timings[key].is_finite(),
                 "missing/invalid timing for {}",
@@ -876,7 +1044,7 @@ mod tests {
             );
         }
 
-        // Fast profile records only fast collectors in timings map (skips dedup, ml_models, sqlite_bloat).
+        // Fast profile records only fast collectors in timings map (skips file_index, dedup, ml_models, sqlite_bloat, redundant_archives).
         let (fast_reports, fast_timings) = collect_all_with_profile_delta_and_timings(
             &policy,
             now,
@@ -889,9 +1057,11 @@ mod tests {
         assert_eq!(fast_reports.len(), 1);
         assert_eq!(fast_timings.len(), 1);
         assert!(fast_timings.contains_key("tmp_scratch"));
+        assert!(!fast_timings.contains_key("file_index"));
         assert!(!fast_timings.contains_key("dedup"));
         assert!(!fast_timings.contains_key("ml_models"));
         assert!(!fast_timings.contains_key("sqlite_bloat"));
+        assert!(!fast_timings.contains_key("redundant_archives"));
     }
 
     #[test]
@@ -909,8 +1079,16 @@ mod tests {
         assert_eq!(p1.collectors.sqlite_bloat.min_db_mib, 256);
         assert_eq!(p1.collectors.sqlite_bloat.min_reclaim_mib, 64);
         assert_eq!(p1.collectors.sqlite_bloat.max_depth, 4);
+        assert!(p1.collectors.redundant_archives.enabled);
+        assert_eq!(
+            p1.collectors.redundant_archives.action,
+            CollectorAction::Report
+        );
+        assert_eq!(p1.collectors.redundant_archives.min_archive_mib, 256);
+        assert_eq!(p1.collectors.redundant_archives.stale_shard_min_mib, 1024);
+        assert_eq!(p1.collectors.redundant_archives.stale_shard_idle_days, 30);
 
-        // 2. Existing TOML with [collectors.vm_storage] but no ml_models/sqlite_bloat sections
+        // 2. Existing TOML with [collectors.vm_storage] but no ml_models/sqlite_bloat/redundant_archives sections
         let p2 = Policy::parse_str(
             "version = 1\nmode = \"report\"\n\n[collectors.vm_storage]\nenabled = true\n",
         )
@@ -918,13 +1096,15 @@ mod tests {
         assert!(p2.collectors.vm_storage.enabled);
         assert!(p2.collectors.ml_models.enabled);
         assert!(p2.collectors.sqlite_bloat.enabled);
+        assert!(p2.collectors.redundant_archives.enabled);
 
         // 3. Explicit opt-out works
         let p3 = Policy::parse_str(
-            "version = 1\nmode = \"report\"\n\n[collectors.ml_models]\nenabled = false\n\n[collectors.sqlite_bloat]\nenabled = false\n",
+            "version = 1\nmode = \"report\"\n\n[collectors.ml_models]\nenabled = false\n\n[collectors.sqlite_bloat]\nenabled = false\n\n[collectors.redundant_archives]\nenabled = false\n",
         )
         .unwrap();
         assert!(!p3.collectors.ml_models.enabled);
         assert!(!p3.collectors.sqlite_bloat.enabled);
+        assert!(!p3.collectors.redundant_archives.enabled);
     }
 }

@@ -95,12 +95,15 @@ pub struct CollectorsConfig {
     pub ml_models: MlModelsCollectorConfig,
     #[serde(default = "SqliteBloatCollectorConfig::default_enabled")]
     pub sqlite_bloat: SqliteBloatCollectorConfig,
+    #[serde(default = "RedundantArchivesCollectorConfig::default_enabled")]
+    pub redundant_archives: RedundantArchivesCollectorConfig,
 }
 
 fn default_collectors_for_toml() -> CollectorsConfig {
     CollectorsConfig {
         ml_models: MlModelsCollectorConfig::default_enabled(),
         sqlite_bloat: SqliteBloatCollectorConfig::default_enabled(),
+        redundant_archives: RedundantArchivesCollectorConfig::default_enabled(),
         ..CollectorsConfig::default()
     }
 }
@@ -654,6 +657,57 @@ fn default_sqlite_bloat_max_depth() -> usize {
     4
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedundantArchivesCollectorConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_redundant_archives_min_archive_mib")]
+    pub min_archive_mib: u64,
+    #[serde(default = "default_redundant_archives_stale_shard_min_mib")]
+    pub stale_shard_min_mib: u64,
+    #[serde(default = "default_redundant_archives_stale_shard_idle_days")]
+    pub stale_shard_idle_days: u64,
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Default for RedundantArchivesCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            min_archive_mib: default_redundant_archives_min_archive_mib(),
+            stale_shard_min_mib: default_redundant_archives_stale_shard_min_mib(),
+            stale_shard_idle_days: default_redundant_archives_stale_shard_idle_days(),
+            dirs: Vec::new(),
+        }
+    }
+}
+
+impl RedundantArchivesCollectorConfig {
+    /// Default configuration when deserializing TOML policy files (enabled by default, strictly read-only).
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn default_redundant_archives_min_archive_mib() -> u64 {
+    256
+}
+
+fn default_redundant_archives_stale_shard_min_mib() -> u64 {
+    1024
+}
+
+fn default_redundant_archives_stale_shard_idle_days() -> u64 {
+    30
+}
+
 fn default_vm_min_mib() -> u64 {
     512
 }
@@ -1139,6 +1193,9 @@ impl Policy {
             *d = expand_tilde(d);
         }
         for d in &mut self.collectors.sqlite_bloat.dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.redundant_archives.dirs {
             *d = expand_tilde(d);
         }
         for z in &mut self.radar.zones {

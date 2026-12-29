@@ -5,7 +5,10 @@ use crate::config::TmpScratchCollectorConfig;
 use crate::detectors::ActivityState;
 use crate::detectors::process::ProcessSnapshot;
 use crate::detectors::t3::T3Snapshot;
-use crate::fs::{is_hard_denied_path, measure_directory_serial, sanitize_basename};
+use crate::fs::{
+    DirSizeCache, RADAR_DIR_CACHE_TTL_SECS, is_hard_denied_path,
+    measure_directory_cached_with_delta, measure_directory_serial, sanitize_basename,
+};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::rayon::prelude::*;
@@ -35,8 +38,13 @@ const BUILTIN_TMP_EXCLUDES: &[&str] = &[
     "wsgc.*",
 ];
 
-/// Minimum idle time (1 hour) before a cached temp directory size can be served without re-walking.
-const TMP_CACHE_STABLE_SECS: i64 = 3_600;
+/// Stat-stability tier (10 minutes) before cached temp directory measurements are served
+/// without re-walking disk (still validated by `(dev, top_mtime, top_ctime)`, and `prune`
+/// always performs live pre-delete FD/mtime/process checks).
+const TMP_SCAN_STABLE_SECS: i64 = 600;
+
+/// Minimum size (512 MiB) for flagging user home scratch directories (`~/tmp`, `~/temp`).
+const USER_HOME_TMP_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum cache TTL (24 hours) for entries in `<state_dir>/tmp_cache.sqlite`.
 const TMP_CACHE_TTL_SECS: i64 = 24 * 3_600;
@@ -98,6 +106,9 @@ struct TmpRootSnapshotRow {
     items_json: String,
     top_mtime: i64,
     top_ctime: i64,
+    fresh_small_bytes: u64,
+    other_user_count: usize,
+    other_user_bytes: u64,
 }
 
 struct TmpRootSnapshotUpsert {
@@ -110,6 +121,9 @@ struct TmpRootSnapshotUpsert {
     items_json: String,
     top_mtime: i64,
     top_ctime: i64,
+    fresh_small_bytes: u64,
+    other_user_count: usize,
+    other_user_bytes: u64,
 }
 
 struct NonEmptyDirCand {
@@ -154,7 +168,10 @@ impl TmpDirCache {
                  tiny_idle_bytes INTEGER NOT NULL,
                  items_json TEXT NOT NULL,
                  top_mtime INTEGER NOT NULL DEFAULT 0,
-                 top_ctime INTEGER NOT NULL DEFAULT 0
+                 top_ctime INTEGER NOT NULL DEFAULT 0,
+                 fresh_small_bytes INTEGER NOT NULL DEFAULT 0,
+                 other_user_count INTEGER NOT NULL DEFAULT 0,
+                 other_user_bytes INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS tmp_meta (
                  k TEXT PRIMARY KEY,
@@ -163,32 +180,39 @@ impl TmpDirCache {
         )
         .ok()?;
         // Safe idempotent migration for pre-existing `tmp_cache.sqlite` databases.
-        let mut has_top_mtime = false;
-        let mut has_top_ctime = false;
+        let mut existing_cols: HashSet<String> = HashSet::new();
         if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(tmp_root_snapshots)")
             && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
         {
             for col in rows.flatten() {
-                if col == "top_mtime" {
-                    has_top_mtime = true;
-                } else if col == "top_ctime" {
-                    has_top_ctime = true;
-                }
+                existing_cols.insert(col);
             }
         }
-        if !has_top_mtime {
-            conn.execute(
+        for (col, alter_sql) in [
+            (
+                "top_mtime",
                 "ALTER TABLE tmp_root_snapshots ADD COLUMN top_mtime INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .ok()?;
-        }
-        if !has_top_ctime {
-            conn.execute(
+            ),
+            (
+                "top_ctime",
                 "ALTER TABLE tmp_root_snapshots ADD COLUMN top_ctime INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .ok()?;
+            ),
+            (
+                "fresh_small_bytes",
+                "ALTER TABLE tmp_root_snapshots ADD COLUMN fresh_small_bytes INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "other_user_count",
+                "ALTER TABLE tmp_root_snapshots ADD COLUMN other_user_count INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "other_user_bytes",
+                "ALTER TABLE tmp_root_snapshots ADD COLUMN other_user_bytes INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !existing_cols.contains(col) {
+                conn.execute(alter_sql, []).ok()?;
+            }
         }
         Some(Self { conn })
     }
@@ -196,7 +220,8 @@ impl TmpDirCache {
     fn get_root_snapshot(&self, root_path: &str) -> Option<TmpRootSnapshotRow> {
         self.conn
             .query_row(
-                "SELECT dev, min_bytes, idle_hours, cached_at, tiny_idle_count, tiny_idle_bytes, items_json, top_mtime, top_ctime
+                "SELECT dev, min_bytes, idle_hours, cached_at, tiny_idle_count, tiny_idle_bytes,
+                        items_json, top_mtime, top_ctime, fresh_small_bytes, other_user_count, other_user_bytes
                  FROM tmp_root_snapshots
                  WHERE root_path = ?1",
                 params![root_path],
@@ -211,6 +236,9 @@ impl TmpDirCache {
                         items_json: r.get(6)?,
                         top_mtime: r.get(7)?,
                         top_ctime: r.get(8)?,
+                        fresh_small_bytes: r.get::<_, i64>(9)?.max(0) as u64,
+                        other_user_count: r.get::<_, i64>(10)?.max(0) as usize,
+                        other_user_bytes: r.get::<_, i64>(11)?.max(0) as u64,
                     })
                 },
             )
@@ -355,9 +383,10 @@ impl TmpDirCache {
             && let Ok(mut stmt) = tx.prepare_cached(
                 "INSERT INTO tmp_root_snapshots (
                      root_path, dev, min_bytes, idle_hours, cached_at,
-                     tiny_idle_count, tiny_idle_bytes, items_json, top_mtime, top_ctime
+                     tiny_idle_count, tiny_idle_bytes, items_json, top_mtime, top_ctime,
+                     fresh_small_bytes, other_user_count, other_user_bytes
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(root_path) DO UPDATE SET
                      dev = excluded.dev,
                      min_bytes = excluded.min_bytes,
@@ -367,7 +396,10 @@ impl TmpDirCache {
                      tiny_idle_bytes = excluded.tiny_idle_bytes,
                      items_json = excluded.items_json,
                      top_mtime = excluded.top_mtime,
-                     top_ctime = excluded.top_ctime",
+                     top_ctime = excluded.top_ctime,
+                     fresh_small_bytes = excluded.fresh_small_bytes,
+                     other_user_count = excluded.other_user_count,
+                     other_user_bytes = excluded.other_user_bytes",
             )
         {
             for snap in root_snapshots {
@@ -382,6 +414,9 @@ impl TmpDirCache {
                     &snap.items_json,
                     snap.top_mtime,
                     snap.top_ctime,
+                    snap.fresh_small_bytes as i64,
+                    snap.other_user_count as i64,
+                    snap.other_user_bytes as i64,
                 ]);
             }
         }
@@ -448,7 +483,7 @@ fn is_tmp_cache_hit(
     let Some(idle_secs) = now_ts.checked_sub(row.newest_mtime) else {
         return false;
     };
-    if idle_secs < TMP_CACHE_STABLE_SECS {
+    if idle_secs < TMP_SCAN_STABLE_SECS {
         return false;
     }
     // Cache hit directly for `< min_bytes` dirs (all 75k-200k tiny temp dirs);
@@ -557,6 +592,7 @@ pub fn collect_with_delta(
     collect_inner(
         cfg,
         state_dir,
+        None,
         now,
         t3_snap,
         proc_snap,
@@ -583,11 +619,28 @@ pub fn collect_with_fs_delta(
     delta: Option<&crate::fs::fsevents::FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_fs_delta_in_home(cfg, state_dir, None, now, t3_snap, proc_snap, delta, next_id)
+}
+
+/// Hermetic variant of `collect_with_fs_delta` resolving `~/tmp` and `~/temp` relative to
+/// `home_override` when provided (for deterministic unit tests).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_with_fs_delta_in_home(
+    cfg: &TmpScratchCollectorConfig,
+    state_dir: Option<&Path>,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     if let Some(d) = delta.filter(|d| d.available) {
         let clean_fn = |p: &Path| d.is_subtree_clean(p) && !d.requires_meta_check_for(p);
         collect_inner(
             cfg,
             state_dir,
+            home_override,
             now,
             t3_snap,
             proc_snap,
@@ -596,7 +649,17 @@ pub fn collect_with_fs_delta(
             next_id,
         )
     } else {
-        collect_inner(cfg, state_dir, now, t3_snap, proc_snap, None, None, next_id)
+        collect_inner(
+            cfg,
+            state_dir,
+            home_override,
+            now,
+            t3_snap,
+            proc_snap,
+            None,
+            None,
+            next_id,
+        )
     }
 }
 
@@ -750,6 +813,119 @@ fn format_soon_eligible(bytes: u64) -> String {
     }
 }
 
+fn format_tmp_accounting_suffix(
+    soon_eligible_bytes: u64,
+    idle_hours: u64,
+    fresh_small_bytes: u64,
+    other_user_count: usize,
+    other_user_bytes: u64,
+) -> String {
+    let mut suffix = String::new();
+    if soon_eligible_bytes > 0 {
+        suffix.push_str(&format!(
+            ", soon_eligible={} (24h..{}h)",
+            format_soon_eligible(soon_eligible_bytes),
+            idle_hours
+        ));
+    }
+    if fresh_small_bytes > 0 {
+        suffix.push_str(&format!(
+            ", fresh_small={}",
+            format_soon_eligible(fresh_small_bytes)
+        ));
+    }
+    if other_user_count > 0 {
+        if other_user_bytes > 0 {
+            suffix.push_str(&format!(
+                ", other_uid={} entries ({})",
+                other_user_count,
+                format_soon_eligible(other_user_bytes)
+            ));
+        } else {
+            suffix.push_str(&format!(", other_uid={} entries", other_user_count));
+        }
+    }
+    suffix
+}
+
+/// Detector #6c: inspect `~/tmp` and `~/temp` (strictly report-only, skipping symlinks and
+/// any directory already covered by `cfg.dirs`), measured via `DirSizeCache` + `delta` with
+/// `TMP_SCAN_STABLE_SECS` (10 min).
+#[allow(clippy::too_many_arguments)]
+fn inspect_user_home_tmp_dirs(
+    home_override: Option<&Path>,
+    seen_canonical: &mut HashSet<PathBuf>,
+    state_dir: Option<&Path>,
+    now_ts: i64,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+    min_bytes: u64,
+    items: &mut Vec<CollectorItem>,
+) {
+    let mut candidates: Vec<(&str, PathBuf, u64)> = Vec::new();
+    for (subdir, display) in [("tmp", "~/tmp"), ("temp", "~/temp")] {
+        let p = if let Some(home) = home_override {
+            home.join(subdir)
+        } else {
+            crate::config::expand_tilde(&PathBuf::from(display))
+        };
+        if is_hard_denied_path(&p) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen_canonical.insert(canon) {
+            continue;
+        }
+        candidates.push((display, p, meta.dev()));
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let dir_cache = state_dir.and_then(DirSizeCache::open_optional);
+    for (display, path, dev) in candidates {
+        let Ok(stats) = measure_directory_cached_with_delta(
+            dir_cache.as_ref(),
+            &path,
+            dev,
+            now_ts,
+            TMP_SCAN_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            delta,
+        ) else {
+            continue;
+        };
+        if stats.total_bytes < min_bytes {
+            continue;
+        }
+        let idle_hours = ((now_ts - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        items.push(CollectorItem {
+            id: String::new(),
+            collector: "tmp_scratch".into(),
+            kind: "user_home_tmp".into(),
+            label: format!("User home temp dir {} (report-only)", display),
+            path: Some(path),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: user home scratch directory {} ({}); review and clean manually",
+                display,
+                crate::planner::explain::format_bytes(stats.total_bytes)
+            )],
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cached_root_items(
     cached_items: Vec<CachedTmpRootItem>,
@@ -846,6 +1022,7 @@ fn emit_cached_root_items(
 fn collect_inner(
     cfg: &TmpScratchCollectorConfig,
     state_dir: Option<&Path>,
+    home_override: Option<&Path>,
     now: DateTime<Utc>,
     t3_snap: &T3Snapshot,
     proc_snap: &ProcessSnapshot,
@@ -887,6 +1064,9 @@ fn collect_inner(
     let mut root_delta_hits = 0usize;
     let mut root_partial_delta_hits = 0usize;
     let mut delta_subdir_hits = 0usize;
+    let mut total_fresh_small_bytes = 0u64;
+    let mut total_other_user_count = 0usize;
+    let mut total_other_user_bytes = 0u64;
 
     let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
@@ -944,6 +1124,10 @@ fn collect_inner(
         {
             scanned_dirs += 1;
             root_delta_hits += 1;
+            total_fresh_small_bytes =
+                total_fresh_small_bytes.saturating_add(snap.fresh_small_bytes);
+            total_other_user_count += snap.other_user_count;
+            total_other_user_bytes = total_other_user_bytes.saturating_add(snap.other_user_bytes);
             emit_cached_root_items(
                 cached_items,
                 snap.tiny_idle_count,
@@ -1124,6 +1308,11 @@ fn collect_inner(
                 }
 
                 let patched_items: Vec<CachedTmpRootItem> = patched_map.into_values().collect();
+                total_fresh_small_bytes =
+                    total_fresh_small_bytes.saturating_add(snap.fresh_small_bytes);
+                total_other_user_count += snap.other_user_count;
+                total_other_user_bytes =
+                    total_other_user_bytes.saturating_add(snap.other_user_bytes);
                 if let Ok(items_json) = serde_json::to_string(&patched_items) {
                     all_root_snapshots.push(TmpRootSnapshotUpsert {
                         root_path: root_key.to_string(),
@@ -1135,6 +1324,9 @@ fn collect_inner(
                         items_json,
                         top_mtime: dir_meta.mtime(),
                         top_ctime: dir_meta.ctime(),
+                        fresh_small_bytes: snap.fresh_small_bytes,
+                        other_user_count: snap.other_user_count,
+                        other_user_bytes: snap.other_user_bytes,
                     });
                 }
 
@@ -1169,6 +1361,9 @@ fn collect_inner(
 
         let mut tiny_idle_count = 0usize;
         let mut tiny_idle_bytes = 0u64;
+        let mut fresh_small_bytes = 0u64;
+        let mut other_user_count = 0usize;
+        let mut other_user_bytes = 0u64;
         let mut root_large_items: Vec<CachedTmpRootItem> = Vec::new();
         let mut root_snapshot_all_utf8 = true;
         let active_under_root = collect_active_paths_under_root(&resolved_dir, proc_snap, t3_snap);
@@ -1181,7 +1376,9 @@ fn collect_inner(
                                 newest_mtime: i64| {
             if size_bytes < min_bytes {
                 let age_h = ((now_ts - newest_mtime).max(0) as f64) / 3600.0;
-                if age_h >= cfg.idle_hours as f64 && root_detectors_healthy {
+                if age_h < cfg.idle_hours as f64 {
+                    fresh_small_bytes = fresh_small_bytes.saturating_add(size_bytes);
+                } else if root_detectors_healthy {
                     let is_active = !active_under_root.is_empty()
                         && active_under_root
                             .iter()
@@ -1278,8 +1475,17 @@ fn collect_inner(
                     if is_hard_denied_path(&p) || entry.is_mountpoint {
                         continue;
                     }
-                    // HARD INVARIANT: strictly inspect ONLY entries owned by the unprivileged wsgc user.
+                    // HARD INVARIANT: strictly inspect ONLY entries owned by the unprivileged wsgc user;
+                    // record best-effort single-level count/size for other-UID entries without recursing.
                     if entry.uid != my_uid {
+                        other_user_count += 1;
+                        if !is_dir
+                            && let Some(len) = entry.data_length
+                        {
+                            let alloc = entry.alloc_size.unwrap_or(0);
+                            let b = if alloc > 0 && alloc < len { alloc } else { len };
+                            other_user_bytes = other_user_bytes.saturating_add(b);
+                        }
                         continue;
                     }
                     // Verify filesystem boundary without extra syscall when ATTR_CMN_DEVID was returned.
@@ -1421,24 +1627,47 @@ fn collect_inner(
                 raw_entries.push((p, name, ft.is_dir()));
             }
 
-            let stat_entry = |(p, name, is_dir): (PathBuf, String, bool)| -> Option<(PathBuf, String, bool, std::fs::Metadata)> {
+            enum StatedTmpEntry {
+                Owned(PathBuf, String, bool, std::fs::Metadata),
+                OtherUser(u64),
+            }
+
+            let stat_entry = |(p, name, is_dir): (PathBuf, String, bool)| -> Option<StatedTmpEntry> {
                 let meta = std::fs::symlink_metadata(&p).ok()?;
-                if meta.file_type().is_symlink()
-                    || meta.dev() != expected_dev
-                    || meta.uid() != my_uid
-                {
+                if meta.file_type().is_symlink() || meta.dev() != expected_dev {
                     return None;
                 }
-                Some((p, name, is_dir, meta))
+                if meta.uid() != my_uid {
+                    let b = if meta.is_file() {
+                        let alloc = meta.blocks().saturating_mul(512);
+                        if alloc > 0 && alloc < meta.len() {
+                            alloc
+                        } else {
+                            meta.len()
+                        }
+                    } else {
+                        0
+                    };
+                    return Some(StatedTmpEntry::OtherUser(b));
+                }
+                Some(StatedTmpEntry::Owned(p, name, is_dir, meta))
             };
 
-            let stated: Vec<(PathBuf, String, bool, std::fs::Metadata)> = if raw_entries.len() > 64 {
+            let stated: Vec<StatedTmpEntry> = if raw_entries.len() > 64 {
                 raw_entries.into_par_iter().filter_map(stat_entry).collect()
             } else {
                 raw_entries.into_iter().filter_map(stat_entry).collect()
             };
 
-            for (p, name, is_dir, meta) in stated {
+            for entry in stated {
+                let (p, name, is_dir, meta) = match entry {
+                    StatedTmpEntry::OtherUser(b) => {
+                        other_user_count += 1;
+                        other_user_bytes = other_user_bytes.saturating_add(b);
+                        continue;
+                    }
+                    StatedTmpEntry::Owned(p, name, is_dir, meta) => (p, name, is_dir, meta),
+                };
                 if is_dir {
                     if cfg!(target_os = "macos") && meta.nlink() == 2 && meta.len() <= 64 {
                         record_entry(p, name, true, 0, meta.mtime());
@@ -1517,6 +1746,10 @@ fn collect_inner(
             }
         }
 
+        total_fresh_small_bytes = total_fresh_small_bytes.saturating_add(fresh_small_bytes);
+        total_other_user_count += other_user_count;
+        total_other_user_bytes = total_other_user_bytes.saturating_add(other_user_bytes);
+
         // Queue updated whole-root snapshot for batch persistence in the single SQLite transaction.
         if tmp_cache.is_some()
             && root_snapshot_all_utf8
@@ -1533,6 +1766,9 @@ fn collect_inner(
                 items_json,
                 top_mtime: dir_meta.mtime(),
                 top_ctime: dir_meta.ctime(),
+                fresh_small_bytes,
+                other_user_count,
+                other_user_bytes,
             });
         }
 
@@ -1544,6 +1780,26 @@ fn collect_inner(
             &resolved_dir,
             min_bytes,
             cfg,
+            &mut items,
+        );
+    }
+
+    // Detector #6c: inspect `~/tmp` and `~/temp` strictly report-only when running on real host
+    // configs (`include_user_tmpdir`, `/tmp`, `/var/tmp`) or when an explicit `home_override` is passed.
+    let scan_user_home_tmp = home_override.is_some()
+        || cfg.include_user_tmpdir
+        || cfg
+            .dirs
+            .iter()
+            .any(|d| d == Path::new("/tmp") || d == Path::new("/var/tmp"));
+    if scan_user_home_tmp {
+        inspect_user_home_tmp_dirs(
+            home_override,
+            &mut seen_canonical,
+            state_dir,
+            now_ts,
+            delta,
+            USER_HOME_TMP_MIN_BYTES,
             &mut items,
         );
     }
@@ -1584,15 +1840,13 @@ fn collect_inner(
     } else {
         0
     };
-    let soon_suffix = if soon_eligible_bytes > 0 {
-        format!(
-            ", soon_eligible={} (24h..{}h)",
-            format_soon_eligible(soon_eligible_bytes),
-            cfg.idle_hours
-        )
-    } else {
-        String::new()
-    };
+    let accounting_suffix = format_tmp_accounting_suffix(
+        soon_eligible_bytes,
+        cfg.idle_hours,
+        total_fresh_small_bytes,
+        total_other_user_count,
+        total_other_user_bytes,
+    );
 
     CollectorReport {
         name: "tmp_scratch".into(),
@@ -1609,7 +1863,7 @@ fn collect_inner(
                 root_delta_hits,
                 root_partial_delta_hits,
                 delta_subdir_hits,
-                soon_suffix,
+                accounting_suffix,
             )
         } else {
             format!(
@@ -1619,7 +1873,7 @@ fn collect_inner(
                 cfg.min_size_mib,
                 dir_cache_hits,
                 dir_measured,
-                soon_suffix,
+                accounting_suffix,
             )
         },
         total_bytes,
@@ -2253,5 +2507,167 @@ mod tests {
                 .any(|i| i.kind == "tmp_small_stale_aggregate")
         );
         assert!(rep2.detail.contains("soon_eligible=2.0 MiB (24h..72h)"));
+    }
+
+    #[test]
+    fn tmp_scratch_detects_user_home_tmp_and_reports_fresh_small_and_other_uid_accounting() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let scratch = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        std::fs::create_dir_all(home.join("real_target")).unwrap();
+
+        let now = Utc::now();
+        let fresh_ts = (now - ChronoDuration::hours(2)).timestamp();
+        let old_ts = (now - ChronoDuration::days(30)).timestamp();
+
+        // 1. ~/tmp >= 512 MiB (sparse 600 MiB file -> report-only `user_home_tmp`!)
+        let home_tmp_file = home.join("tmp/scratch_dump.bin");
+        let f = std::fs::File::create(&home_tmp_file).unwrap();
+        f.set_len(600 * 1024 * 1024).unwrap();
+        set_mtime(&home_tmp_file, old_ts);
+        set_mtime(&home.join("tmp"), old_ts);
+
+        // 2. ~/temp is a symlink -> MUST be skipped!
+        std::os::unix::fs::symlink(home.join("real_target"), home.join("temp")).unwrap();
+        let f_sym = std::fs::File::create(home.join("real_target/big.bin")).unwrap();
+        f_sym.set_len(600 * 1024 * 1024).unwrap();
+
+        // 3. Fresh small user-owned entries inside `scratch` (< min_size_mib=2 MiB, idle=2h < 72h)
+        //    -> total 1.5 MiB counted in `fresh_small=...` in detail!
+        for i in 0..3usize {
+            let p = scratch.join(format!("fresh_small_{}.tmp", i));
+            std::fs::write(&p, vec![1u8; 512 * 1024]).unwrap();
+            set_mtime(&p, fresh_ts);
+        }
+
+        let cfg = TmpScratchCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Prune,
+            dirs: vec![scratch.clone()],
+            include_user_tmpdir: false,
+            idle_hours: 72,
+            min_size_mib: 2,
+            exclude: Vec::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let proc_snap = idle_proc_snap();
+
+        let mut id1 = 1usize;
+        let rep1 = collect_with_fs_delta_in_home(
+            &cfg,
+            Some(&state_dir),
+            Some(&home),
+            now,
+            &t3,
+            &proc_snap,
+            None,
+            &mut id1,
+        );
+        assert!(rep1.ok);
+
+        let home_tmp_items: Vec<_> = rep1
+            .items
+            .iter()
+            .filter(|i| i.kind == "user_home_tmp")
+            .collect();
+        assert_eq!(
+            home_tmp_items.len(),
+            1,
+            "expected only non-symlink ~/tmp as user_home_tmp, got: {:?}",
+            rep1.items
+        );
+        let hitem = home_tmp_items[0];
+        assert_eq!(hitem.label, "User home temp dir ~/tmp (report-only)");
+        assert_eq!(hitem.size_bytes, 600 * 1024 * 1024);
+        assert!(!hitem.eligible);
+        assert_eq!(hitem.action, crate::config::CollectorAction::Report);
+        assert!(matches!(hitem.prune_op, CollectorPruneOp::None));
+        assert_eq!(hitem.reclaimable_bytes, 0);
+
+        // Fresh small bytes accounted in detail!
+        assert!(
+            rep1.detail.contains("fresh_small=1.5 MiB"),
+            "expected fresh_small=1.5 MiB in detail, got: {}",
+            rep1.detail
+        );
+
+        // Fast Path A preserves `fresh_small` from `tmp_root_snapshots`!
+        let clean_delta = crate::fs::fsevents::FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut id2 = 1usize;
+        let rep2 = collect_with_fs_delta_in_home(
+            &cfg,
+            Some(&state_dir),
+            Some(&home),
+            now + ChronoDuration::seconds(60),
+            &t3,
+            &proc_snap,
+            Some(&clean_delta),
+            &mut id2,
+        );
+        assert!(rep2.detail.contains("root_delta_hits=1"));
+        assert!(
+            rep2.detail.contains("fresh_small=1.5 MiB"),
+            "Fast Path A must preserve fresh_small in detail, got: {}",
+            rep2.detail
+        );
+
+        // If ~/tmp is already explicitly in `cfg.dirs`, it MUST NOT be double-counted as `user_home_tmp`!
+        let cfg_with_home_tmp = TmpScratchCollectorConfig {
+            dirs: vec![scratch, home.join("tmp")],
+            ..cfg
+        };
+        let mut id3 = 1usize;
+        let rep3 = collect_with_fs_delta_in_home(
+            &cfg_with_home_tmp,
+            Some(&state_dir),
+            Some(&home),
+            now,
+            &t3,
+            &proc_snap,
+            None,
+            &mut id3,
+        );
+        assert!(
+            !rep3.items.iter().any(|i| i.kind == "user_home_tmp"),
+            "~/tmp already in cfg.dirs must not double-count as user_home_tmp"
+        );
+
+        // Verify complete accounting formatter including `other_uid` (with and without bytes).
+        let suffix_both = format_tmp_accounting_suffix(
+            0,
+            72,
+            12 * 1024 * 1024 * 1024 + 300 * 1024 * 1024,
+            18,
+            0,
+        );
+        assert_eq!(suffix_both, ", fresh_small=12.3 GiB, other_uid=18 entries");
+        let suffix_with_bytes =
+            format_tmp_accounting_suffix(0, 72, 0, 4, 2 * 1024 * 1024);
+        assert_eq!(suffix_with_bytes, ", other_uid=4 entries (2.0 MiB)");
     }
 }

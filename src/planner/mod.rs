@@ -294,6 +294,12 @@ pub fn build_plan_with_profile(
     build_plan_with_profile_and_timings(policy, profile).map(|(plan, _)| plan)
 }
 
+fn is_root_queue_protected(policy: &Policy, root_name: &str) -> bool {
+    policy.external_queues.values().any(|eq| {
+        eq.protected_roots.is_empty() || eq.protected_roots.iter().any(|r| r == root_name)
+    })
+}
+
 pub fn build_plan_with_profile_and_timings(
     policy: &Policy,
     profile: crate::collectors::ScanProfile,
@@ -310,125 +316,135 @@ pub fn build_plan_with_profile_and_timings(
     let watch_roots = build_watch_roots(policy);
     let live_journal = cfg!(target_os = "macos").then(|| policy.state_dir.join("dirty-dirs.json"));
 
-    // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
+    let (non_queue_roots, queue_protected_roots): (Vec<_>, Vec<_>) = policy
+        .roots
+        .iter()
+        .partition(|(rname, _)| !is_root_queue_protected(policy, rname));
+
+    // Pipeline remote/external queue inspection (`h_ext`, which may incur 41-160ms SSH latency)
+    // concurrently with local detectors, collectors, radar, and all non-queue roots!
     let t_det = Instant::now();
     let (
-        (t3_snap, t3_ms),
-        (proc_snap, proc_ms),
+        t3_snap,
+        t3_ms,
+        proc_snap,
+        proc_ms,
         lease_store,
-        (ext_queues, ext_ms),
-        (volumes_res, vols_ms),
-        (fs_delta, delta_ms),
-    ) = std::thread::scope(|s| {
-        let h_t3 = s.spawn(|| {
-            let t = Instant::now();
-            let snap = T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir));
-            (snap, t.elapsed().as_secs_f64() * 1000.0)
-        });
-        let h_proc = s.spawn(|| {
-            let t = Instant::now();
-            let snap = ProcessSnapshot::capture();
-            (snap, t.elapsed().as_secs_f64() * 1000.0)
-        });
+        ext_queues,
+        ext_ms,
+        volumes,
+        vols_ms,
+        fs_delta,
+        delta_ms,
+        det_total_ms,
+        summary_map,
+        mut candidates,
+        root_timings,
+        roots_total_ms,
+        collectors,
+        collector_timings,
+        collectors_total_ms,
+        mut radar,
+        radar_ms,
+    ) = std::thread::scope(|s| -> Result<_> {
         let h_ext = s.spawn(|| {
             let t = Instant::now();
             let snap = ExternalQueuesSnapshot::load_all(&policy.external_queues);
             (snap, t.elapsed().as_secs_f64() * 1000.0)
         });
-        let h_vols = s.spawn(|| -> (Result<BTreeMap<String, VolumeStatus>>, f64) {
-            let t = Instant::now();
-            let mut vols = BTreeMap::new();
-            for (vname, vcfg) in &policy.volumes {
-                match inspect_volume(vname, vcfg) {
-                    Ok(v) => {
-                        vols.insert(vname.clone(), v);
-                    }
-                    Err(e) => return (Err(e), t.elapsed().as_secs_f64() * 1000.0),
-                }
-            }
-            (Ok(vols), t.elapsed().as_secs_f64() * 1000.0)
-        });
-        let h_delta = s.spawn(|| {
-            let t = Instant::now();
-            let d = crate::fs::fsevents::capture_fs_delta(
-                dir_cache.as_ref(),
-                &watch_roots,
-                live_journal.as_deref(),
-                now.timestamp(),
-            );
-            (d, t.elapsed().as_secs_f64() * 1000.0)
-        });
 
-        let lease_store = LeaseStore::load(&policy.state_dir);
-
-        let t3_res = h_t3
-            .join()
-            .unwrap_or_else(|_| (T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)), 0.0));
-        let proc_res = h_proc
-            .join()
-            .unwrap_or_else(|_| (ProcessSnapshot::capture(), 0.0));
-        let ext_res = h_ext
-            .join()
-            .unwrap_or_else(|_| (ExternalQueuesSnapshot::load_all(&policy.external_queues), 0.0));
-        let vols_res = match h_vols.join() {
-            Ok(r) => r,
-            Err(_) => (Ok(BTreeMap::new()), 0.0),
-        };
-        let delta_res = h_delta.join().unwrap_or_else(|_| (FsChangeDelta::default(), 0.0));
-
-        (t3_res, proc_res, lease_store, ext_res, vols_res, delta_res)
-    });
-    let det_total_ms = t_det.elapsed().as_secs_f64() * 1000.0;
-    timings.record("detectors.t3", t3_ms);
-    timings.record("detectors.proc", proc_ms);
-    timings.record("detectors.ext_queues", ext_ms);
-    timings.record("detectors.volumes", vols_ms);
-    timings.record("detectors.fs_delta", delta_ms);
-    timings.record("detectors.total", det_total_ms);
-
-    let volumes = volumes_res?;
-
-    let timing_lease_veto = ext_queues.timing_lease_veto();
-
-    let mut detectors = vec![t3_snap.health(), proc_snap.health(), lease_store.health()];
-    detectors.extend(ext_queues.health());
-    detectors.push(DetectorHealth {
-        name: "fs_journal".into(),
-        ok: true,
-        detail: format!(
-            "source={}, available={}, dirty_dirs={}, events={}",
-            fs_delta.source,
-            fs_delta.available,
-            fs_delta.dirty_dirs.len(),
-            fs_delta.event_count
-        ),
-    });
-
-    let delta_ref = fs_delta.available.then_some(&fs_delta);
-
-    // Run ALL THREE major phases concurrently inside `std::thread::scope`:
-    //   - Caller thread (Thread A): scan all configured `policy.roots` + sort/renumber `cand_0001..`
-    //   - Thread B: `collectors::collect_all_with_profile_delta_and_timings`
-    //   - Thread C (Full profile only): `radar::scan_radar_with_delta` sharing `&dir_cache` + `delta_ref`
-    // After joining, strip any radar entries overlapping non-dedup collector paths and recompute
-    // zone totals/counts + deterministic `rad_0001..` IDs.
-    let (roots_result, (collectors, collector_timings, collectors_total_ms), (mut radar, radar_ms)) =
-        std::thread::scope(|s| {
-            let h_collectors = s.spawn(|| {
+        // Fast local detectors join first (~3ms) while `h_ext` continues running in outer scope.
+        let (
+            (t3_snap, t3_ms),
+            (proc_snap, proc_ms),
+            lease_store,
+            (volumes_res, vols_ms),
+            (fs_delta, delta_ms),
+        ) = std::thread::scope(|s_local| {
+            let h_t3 = s_local.spawn(|| {
                 let t = Instant::now();
-                let (reps, per_col) = crate::collectors::collect_all_with_profile_delta_and_timings(
-                    policy,
-                    now,
-                    &t3_snap,
-                    &proc_snap,
-                    profile,
+                let snap = T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir));
+                (snap, t.elapsed().as_secs_f64() * 1000.0)
+            });
+            let h_proc = s_local.spawn(|| {
+                let t = Instant::now();
+                let snap = ProcessSnapshot::capture();
+                (snap, t.elapsed().as_secs_f64() * 1000.0)
+            });
+            let h_vols = s_local.spawn(|| -> (Result<BTreeMap<String, VolumeStatus>>, f64) {
+                let t = Instant::now();
+                let mut vols = BTreeMap::new();
+                for (vname, vcfg) in &policy.volumes {
+                    match inspect_volume(vname, vcfg) {
+                        Ok(v) => {
+                            vols.insert(vname.clone(), v);
+                        }
+                        Err(e) => return (Err(e), t.elapsed().as_secs_f64() * 1000.0),
+                    }
+                }
+                (Ok(vols), t.elapsed().as_secs_f64() * 1000.0)
+            });
+            let h_delta = s_local.spawn(|| {
+                let t = Instant::now();
+                let d = crate::fs::fsevents::capture_fs_delta(
                     dir_cache.as_ref(),
-                    delta_ref,
+                    &watch_roots,
+                    live_journal.as_deref(),
+                    now.timestamp(),
                 );
+                (d, t.elapsed().as_secs_f64() * 1000.0)
+            });
+
+            let lease_store = LeaseStore::load(&policy.state_dir);
+
+            let t3_res = h_t3.join().unwrap_or_else(|_| {
+                (
+                    T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)),
+                    0.0,
+                )
+            });
+            let proc_res = h_proc
+                .join()
+                .unwrap_or_else(|_| (ProcessSnapshot::capture(), 0.0));
+            let vols_res = match h_vols.join() {
+                Ok(r) => r,
+                Err(_) => (Ok(BTreeMap::new()), 0.0),
+            };
+            let delta_res = h_delta
+                .join()
+                .unwrap_or_else(|_| (FsChangeDelta::default(), 0.0));
+
+            (t3_res, proc_res, lease_store, vols_res, delta_res)
+        });
+        let det_local_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+
+        let volumes = volumes_res?;
+        let delta_ref = fs_delta.available.then_some(&fs_delta);
+
+        // Immediately launch collectors + radar AND scan non-queue roots concurrently
+        // while `h_ext` is still running in the background!
+        let (
+            (ext_queues, ext_ms),
+            roots_res,
+            (collectors, collector_timings, collectors_total_ms),
+            (radar, radar_ms),
+        ) = std::thread::scope(|s_work| {
+            let h_collectors = s_work.spawn(|| {
+                let t = Instant::now();
+                let (reps, per_col) =
+                    crate::collectors::collect_all_with_profile_delta_and_timings(
+                        policy,
+                        now,
+                        &t3_snap,
+                        &proc_snap,
+                        profile,
+                        dir_cache.as_ref(),
+                        delta_ref,
+                    );
                 (reps, per_col, t.elapsed().as_secs_f64() * 1000.0)
             });
             let h_radar = (profile == crate::collectors::ScanProfile::Full).then(|| {
-                s.spawn(|| {
+                s_work.spawn(|| {
                     let t = Instant::now();
                     let r = crate::radar::scan_radar_with_delta(
                         policy,
@@ -442,16 +458,75 @@ pub fn build_plan_with_profile_and_timings(
                 })
             });
 
-            let roots_result = scan_all_roots_timed(
+            // Phase 2a: scan all non-queue roots immediately using an empty queue snapshot.
+            let empty_ext = ExternalQueuesSnapshot { queues: Vec::new() };
+            let non_queue_res = scan_roots_subset_timed(
                 policy,
+                &non_queue_roots,
                 &volumes,
                 now,
                 &t3_snap,
                 &proc_snap,
                 &lease_store,
-                &ext_queues,
+                &empty_ext,
                 dir_cache.as_ref(),
                 delta_ref,
+            );
+
+            // Phase 2b: join `h_ext` now (SSH latency hidden behind collectors, radar & non-queue roots).
+            let ext_res = h_ext.join().unwrap_or_else(|_| {
+                (
+                    ExternalQueuesSnapshot::load_all(&policy.external_queues),
+                    0.0,
+                )
+            });
+
+            let roots_res = non_queue_res.and_then(
+                |(mut summary_map, mut candidates, mut root_timings, mut roots_total_ms)| {
+                    // Exactness fallback: if any external queue holds an active host-wide timing
+                    // lease veto, re-evaluate non-queue roots (already warm in `dir_cache`) with
+                    // `&ext_res.0` so every candidate verdict & eligibility matches 100%.
+                    if ext_res.0.timing_lease_veto().is_some() && !non_queue_roots.is_empty() {
+                        let (re_sum, re_cands, re_timings, re_ms) = scan_roots_subset_timed(
+                            policy,
+                            &non_queue_roots,
+                            &volumes,
+                            now,
+                            &t3_snap,
+                            &proc_snap,
+                            &lease_store,
+                            &ext_res.0,
+                            dir_cache.as_ref(),
+                            delta_ref,
+                        )?;
+                        summary_map = re_sum;
+                        candidates = re_cands;
+                        root_timings = re_timings;
+                        roots_total_ms = re_ms;
+                    }
+
+                    // Phase 2c: scan queue-protected roots (e.g. `roots.spice`) with `&ext_res.0`.
+                    if !queue_protected_roots.is_empty() {
+                        let (q_sum, q_cands, q_timings, q_ms) = scan_roots_subset_timed(
+                            policy,
+                            &queue_protected_roots,
+                            &volumes,
+                            now,
+                            &t3_snap,
+                            &proc_snap,
+                            &lease_store,
+                            &ext_res.0,
+                            dir_cache.as_ref(),
+                            delta_ref,
+                        )?;
+                        summary_map.extend(q_sum);
+                        candidates.extend(q_cands);
+                        root_timings.extend(q_timings);
+                        roots_total_ms += q_ms;
+                    }
+
+                    Ok((summary_map, candidates, root_timings, roots_total_ms))
+                },
             );
 
             let col_res = h_collectors
@@ -483,10 +558,81 @@ pub fn build_plan_with_profile_and_timings(
                 ),
             };
 
-            (roots_result, col_res, radar_res)
+            (ext_res, roots_res, col_res, radar_res)
         });
 
-    let (roots_summary, candidates, root_timings, roots_total_ms) = roots_result?;
+        let (summary_map, candidates, root_timings, roots_total_ms) = roots_res?;
+        let det_total_ms = det_local_ms.max(ext_ms);
+
+        Ok((
+            t3_snap,
+            t3_ms,
+            proc_snap,
+            proc_ms,
+            lease_store,
+            ext_queues,
+            ext_ms,
+            volumes,
+            vols_ms,
+            fs_delta,
+            delta_ms,
+            det_total_ms,
+            summary_map,
+            candidates,
+            root_timings,
+            roots_total_ms,
+            collectors,
+            collector_timings,
+            collectors_total_ms,
+            radar,
+            radar_ms,
+        ))
+    })?;
+
+    timings.record("detectors.t3", t3_ms);
+    timings.record("detectors.proc", proc_ms);
+    timings.record("detectors.ext_queues", ext_ms);
+    timings.record("detectors.volumes", vols_ms);
+    timings.record("detectors.fs_delta", delta_ms);
+    timings.record("detectors.total", det_total_ms);
+
+    let timing_lease_veto = ext_queues.timing_lease_veto();
+
+    let mut detectors = vec![t3_snap.health(), proc_snap.health(), lease_store.health()];
+    detectors.extend(ext_queues.health());
+    detectors.push(DetectorHealth {
+        name: "fs_journal".into(),
+        ok: true,
+        detail: format!(
+            "source={}, available={}, dirty_dirs={}, events={}",
+            fs_delta.source,
+            fs_delta.available,
+            fs_delta.dirty_dirs.len(),
+            fs_delta.event_count
+        ),
+    });
+
+    // Reassemble `roots_summary` in exact canonical `policy.roots` order.
+    let mut summary_map = summary_map;
+    let roots_summary: Vec<RootSummary> = policy
+        .roots
+        .keys()
+        .filter_map(|rname| summary_map.remove(rname))
+        .collect();
+
+    // Sort deterministically: largest first, then path asc, then class asc, and assign
+    // deterministic sequential candidate IDs (`cand_0001..`) AFTER parallel scanning.
+    candidates.sort_by(|a, b| {
+        b.stats
+            .total_bytes
+            .cmp(&a.stats.total_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.class.cmp(&b.class))
+    });
+    for (idx, cand) in candidates.iter_mut().enumerate() {
+        cand.id = format!("cand_{:04}", idx + 1);
+    }
+
     timings.record("roots.total", roots_total_ms);
     for (rname, rms) in root_timings {
         timings.record(format!("roots.{}", rname), rms);
@@ -567,8 +713,9 @@ pub fn build_plan_with_profile_and_timings(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn scan_all_roots_timed(
+fn scan_roots_subset_timed(
     policy: &Policy,
+    roots: &[(&String, &RootConfig)],
     volumes: &BTreeMap<String, VolumeStatus>,
     now: DateTime<Utc>,
     t3_snap: &T3Snapshot,
@@ -577,48 +724,59 @@ fn scan_all_roots_timed(
     ext_queues: &ExternalQueuesSnapshot,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
-) -> Result<(Vec<RootSummary>, Vec<Candidate>, BTreeMap<String, f64>, f64)> {
+) -> Result<(
+    BTreeMap<String, RootSummary>,
+    Vec<Candidate>,
+    BTreeMap<String, f64>,
+    f64,
+)> {
     let t_all = Instant::now();
-    let mut roots_summary = Vec::new();
+    let mut roots_summary = BTreeMap::new();
     let mut candidates = Vec::new();
     let mut root_timings = BTreeMap::new();
 
-    for (rname, rcfg) in &policy.roots {
+    for &(rname, rcfg) in roots {
         let t_root = Instant::now();
         let vol = &volumes[&rcfg.volume];
         if !vol.mounted || !vol.uuid_matched {
-            roots_summary.push(RootSummary {
-                name: rname.clone(),
-                volume: rcfg.volume.clone(),
-                path: rcfg.path.clone(),
-                skipped_reason: vol
-                    .reason
-                    .clone()
-                    .or_else(|| Some("volume unavailable or UUID mismatch".into())),
-                total_candidate_bytes: 0,
-                reclaimable_bytes: 0,
-                unknown_large_bytes: 0,
-                budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
-                over_budget: false,
-            });
+            roots_summary.insert(
+                rname.clone(),
+                RootSummary {
+                    name: rname.clone(),
+                    volume: rcfg.volume.clone(),
+                    path: rcfg.path.clone(),
+                    skipped_reason: vol
+                        .reason
+                        .clone()
+                        .or_else(|| Some("volume unavailable or UUID mismatch".into())),
+                    total_candidate_bytes: 0,
+                    reclaimable_bytes: 0,
+                    unknown_large_bytes: 0,
+                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                    over_budget: false,
+                },
+            );
             root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
             continue;
         }
         if !rcfg.path.is_dir() {
-            roots_summary.push(RootSummary {
-                name: rname.clone(),
-                volume: rcfg.volume.clone(),
-                path: rcfg.path.clone(),
-                skipped_reason: Some(format!(
-                    "root directory {} does not exist",
-                    rcfg.path.display()
-                )),
-                total_candidate_bytes: 0,
-                reclaimable_bytes: 0,
-                unknown_large_bytes: 0,
-                budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
-                over_budget: false,
-            });
+            roots_summary.insert(
+                rname.clone(),
+                RootSummary {
+                    name: rname.clone(),
+                    volume: rcfg.volume.clone(),
+                    path: rcfg.path.clone(),
+                    skipped_reason: Some(format!(
+                        "root directory {} does not exist",
+                        rcfg.path.display()
+                    )),
+                    total_candidate_bytes: 0,
+                    reclaimable_bytes: 0,
+                    unknown_large_bytes: 0,
+                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                    over_budget: false,
+                },
+            );
             root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
             continue;
         }
@@ -626,17 +784,20 @@ fn scan_all_roots_timed(
         let expected_dev = match std::fs::symlink_metadata(&rcfg.path) {
             Ok(m) if !m.file_type().is_symlink() => m.dev(),
             _ => {
-                roots_summary.push(RootSummary {
-                    name: rname.clone(),
-                    volume: rcfg.volume.clone(),
-                    path: rcfg.path.clone(),
-                    skipped_reason: Some("root path is a symlink or unreadable".into()),
-                    total_candidate_bytes: 0,
-                    reclaimable_bytes: 0,
-                    unknown_large_bytes: 0,
-                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
-                    over_budget: false,
-                });
+                roots_summary.insert(
+                    rname.clone(),
+                    RootSummary {
+                        name: rname.clone(),
+                        volume: rcfg.volume.clone(),
+                        path: rcfg.path.clone(),
+                        skipped_reason: Some("root path is a symlink or unreadable".into()),
+                        total_candidate_bytes: 0,
+                        reclaimable_bytes: 0,
+                        unknown_large_bytes: 0,
+                        budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                        over_budget: false,
+                    },
+                );
                 root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
                 continue;
             }
@@ -673,32 +834,22 @@ fn scan_all_roots_timed(
             .map(|b| total_candidate_bytes > b)
             .unwrap_or(false);
 
-        roots_summary.push(RootSummary {
-            name: rname.clone(),
-            volume: rcfg.volume.clone(),
-            path: rcfg.path.clone(),
-            skipped_reason: None,
-            total_candidate_bytes,
-            reclaimable_bytes,
-            unknown_large_bytes,
-            budget_bytes,
-            over_budget,
-        });
+        roots_summary.insert(
+            rname.clone(),
+            RootSummary {
+                name: rname.clone(),
+                volume: rcfg.volume.clone(),
+                path: rcfg.path.clone(),
+                skipped_reason: None,
+                total_candidate_bytes,
+                reclaimable_bytes,
+                unknown_large_bytes,
+                budget_bytes,
+                over_budget,
+            },
+        );
 
         candidates.extend(root_cands);
-    }
-
-    // Sort deterministically: largest first, then path asc, then class asc, and assign
-    // deterministic sequential candidate IDs (`cand_0001..`) AFTER parallel scanning.
-    candidates.sort_by(|a, b| {
-        b.stats
-            .total_bytes
-            .cmp(&a.stats.total_bytes)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.class.cmp(&b.class))
-    });
-    for (idx, cand) in candidates.iter_mut().enumerate() {
-        cand.id = format!("cand_{:04}", idx + 1);
     }
 
     Ok((
@@ -3629,5 +3780,279 @@ mod tests {
             "unexpected block_reasons: {:?}",
             cand.block_reasons
         );
+    }
+
+    #[test]
+    fn pipelined_ext_queues_preserves_exact_roots_candidates_detectors_and_timing_lease_veto() {
+        use crate::config::{
+            ClassPolicy, ExternalQueueConfig, Mode, Policy, QuarantineConfig, RootConfig,
+            T3Config, VolumeConfig,
+        };
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let projects_root = tmp.path().join("projects");
+        let spice_root = tmp.path().join("spice");
+        let fsq_root = tmp.path().join("fsq");
+        let fsq_jobs = fsq_root.join("jobs");
+        let fsq_state = fsq_root.join("state");
+        std::fs::create_dir_all(&fsq_jobs).unwrap();
+        std::fs::create_dir_all(&fsq_state).unwrap();
+
+        // Non-queue root `projects`: old verified Cargo target (500 KiB -> should be cand_0002).
+        let proj = projects_root.join("alpha");
+        let proj_target = proj.join("target");
+        std::fs::create_dir_all(&proj_target).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+        std::fs::write(proj_target.join(".rustc_info.json"), "{}").unwrap();
+        std::fs::write(proj_target.join("a.rlib"), vec![1u8; 200 * 1024]).unwrap();
+
+        // Queue-protected root `spice`: two old sim output dirs under `worker/` (`out-active`
+        // 400 KiB blocked by fsq, `out-idle` 300 KiB eligible after min_idle_hours_between_jobs).
+        let spice_worker = spice_root.join("worker");
+        let spice_active = spice_worker.join("out-active");
+        let spice_idle = spice_worker.join("out-idle");
+        std::fs::create_dir_all(&spice_active).unwrap();
+        std::fs::create_dir_all(&spice_idle).unwrap();
+        std::fs::write(spice_active.join("wave.raw"), vec![2u8; 400 * 1024]).unwrap();
+        std::fs::write(spice_idle.join("wave.raw"), vec![3u8; 300 * 1024]).unwrap();
+
+        let old_ts = Utc::now().timestamp() - 10 * 86_400;
+        for p in [
+            proj_target.join(".rustc_info.json"),
+            proj_target.join("a.rlib"),
+            proj_target.clone(),
+            proj.join("Cargo.toml"),
+            proj.clone(),
+            spice_active.join("wave.raw"),
+            spice_active.clone(),
+            spice_idle.join("wave.raw"),
+            spice_idle.clone(),
+            spice_worker.clone(),
+        ] {
+            set_mtime(&p, old_ts);
+        }
+
+        // Write an active fsq job targeting `spice_active`.
+        let canon_active = std::fs::canonicalize(&spice_active).unwrap();
+        std::fs::write(
+            fsq_jobs.join("job-001.json"),
+            format!(
+                r#"{{"id":"job-001","status":"running","host":"test-host","work_dir":"{}"}}"#,
+                canon_active.display()
+            ),
+        )
+        .unwrap();
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut proj_classes = BTreeMap::new();
+        proj_classes.insert(
+            ArtifactClass::BuildCache,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 24,
+                action: ClassAction::Quarantine,
+                keep_last: 0,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: Vec::new(),
+                pin_markers: Vec::new(),
+            },
+        );
+        let mut spice_classes = BTreeMap::new();
+        spice_classes.insert(
+            ArtifactClass::SimOutput,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 24,
+                action: ClassAction::Quarantine,
+                keep_last: 0,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: vec!["out-*".into()],
+                pin_markers: Vec::new(),
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "projects".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: projects_root.clone(),
+                kind: RootKind::Projects,
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: proj_classes,
+            },
+        );
+        roots.insert(
+            "spice".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: spice_root.clone(),
+                kind: RootKind::WorkerPool,
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: spice_classes,
+            },
+        );
+
+        let mut external_queues = BTreeMap::new();
+        external_queues.insert(
+            "local_fsq".into(),
+            ExternalQueueConfig {
+                kind: "fsq".into(),
+                host_alias: "test-host".into(),
+                jobs_dir: Some(fsq_jobs.clone()),
+                ssh_host: None,
+                remote_jobs_dir: None,
+                timing_status_cmd: vec!["true".into()],
+                protected_roots: vec!["spice".into()],
+                min_idle_hours_between_jobs: 72,
+                notify_thread_id: None,
+            },
+        );
+
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues,
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        assert!(!is_root_queue_protected(&policy, "projects"));
+        assert!(is_root_queue_protected(&policy, "spice"));
+
+        // 1. Normal scan (no timing lease): non-queue `projects` runs concurrently with `h_ext`,
+        //    queue-protected `spice` uses `&ext_queues`, canonical ordering & IDs preserved!
+        let (plan, timings) =
+            build_plan_with_profile_and_timings(&policy, crate::collectors::ScanProfile::Fast)
+                .unwrap();
+
+        assert!(plan.timing_lease_veto.is_none());
+        let root_names: Vec<&str> = plan.roots.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(root_names, vec!["projects", "spice"]);
+
+        let det_names: Vec<&str> = plan.detectors.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            det_names,
+            vec![
+                "t3_code",
+                "os_process",
+                "cooperative_leases",
+                "external_queue:local_fsq",
+                "fs_journal"
+            ]
+        );
+
+        assert_eq!(plan.candidates.len(), 3);
+        assert_eq!(plan.candidates[0].id, "cand_0001");
+        assert_eq!(plan.candidates[0].path, spice_active);
+        assert!(!plan.candidates[0].eligible);
+        assert_eq!(plan.candidates[0].required_idle_hours, 72);
+        assert!(
+            plan.candidates[0]
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("external_queue:local_fsq") && r.contains("job-001")),
+            "expected active job block on spice_active: {:?}",
+            plan.candidates[0].block_reasons
+        );
+
+        assert_eq!(plan.candidates[1].id, "cand_0002");
+        assert_eq!(plan.candidates[1].path, spice_idle);
+        assert!(plan.candidates[1].eligible);
+        assert_eq!(plan.candidates[1].required_idle_hours, 72);
+
+        assert_eq!(plan.candidates[2].id, "cand_0003");
+        assert_eq!(plan.candidates[2].path, proj_target);
+        assert!(plan.candidates[2].eligible);
+        assert_eq!(plan.candidates[2].required_idle_hours, 24);
+
+        assert!(timings.phases_ms.contains_key("detectors.ext_queues"));
+        assert!(timings.phases_ms.contains_key("roots.projects"));
+        assert!(timings.phases_ms.contains_key("roots.spice"));
+
+        // 2. Active timing lease in `leases.jsonl`: MUST veto BOTH queue-protected AND
+        //    non-queue roots identically!
+        let future_ts = (Utc::now() + chrono::Duration::hours(1)).timestamp() as f64;
+        std::fs::write(
+            fsq_state.join("leases.jsonl"),
+            format!(r#"{{"ev":"open","expires_at":{}}}"#, future_ts),
+        )
+        .unwrap();
+
+        let plan_vetoed =
+            build_plan_with_profile(&policy, crate::collectors::ScanProfile::Fast).unwrap();
+        assert!(
+            plan_vetoed
+                .timing_lease_veto
+                .as_deref()
+                .is_some_and(|s| s.contains("local_fsq"))
+        );
+        for cand in &plan_vetoed.candidates {
+            assert!(
+                !cand.eligible,
+                "timing lease must veto candidate {} in root {}",
+                cand.path.display(),
+                cand.root
+            );
+            assert!(
+                cand.block_reasons
+                    .iter()
+                    .any(|r| r.contains("timing lease active in queue 'local_fsq'")),
+                "missing timing lease block reason on {}: {:?}",
+                cand.path.display(),
+                cand.block_reasons
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,11 @@ const RADAR_REGENERABLE_CHILDREN: &[&str] = &[
     "cmake-build-debug",
 ];
 
-const RADAR_ZONE_CACHE_SCHEMA: u32 = 1;
+const RADAR_ZONE_CACHE_SCHEMA: u32 = 2;
+
+/// Minimum size (512 MiB) for sub-threshold directories held in the internal cluster pool
+/// so clusters of 1-4 GiB clones surface cleanly without polluting `RadarReport.entries`.
+const CLUSTER_POOL_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedRadarZone {
@@ -64,6 +68,8 @@ struct CachedRadarZone {
     cached_at: i64,
     summary: RadarZoneSummary,
     entries: Vec<RadarEntry>,
+    #[serde(default)]
+    cluster_pool: Vec<RadarEntry>,
 }
 
 fn build_zone_cache_key(
@@ -254,6 +260,7 @@ pub fn scan_radar_with_delta(
 
     let mut zone_summaries: Vec<RadarZoneSummary> = Vec::with_capacity(cfg.zones.len());
     let mut cached_entries: Vec<RadarEntry> = Vec::new();
+    let mut cached_cluster_pool: Vec<RadarEntry> = Vec::new();
     let mut work_items: Vec<(usize, String, PathBuf)> = Vec::new();
     let mut zones_to_cache: Vec<(usize, String, u64, i64, i64)> = Vec::new();
 
@@ -324,6 +331,10 @@ pub fn scan_radar_with_delta(
                 entry.t3_detail = tv.reason;
                 cached_entries.push(entry);
             }
+            for mut pool_entry in cached.cluster_pool {
+                pool_entry.idle_hours += elapsed_hours;
+                cached_cluster_pool.push(pool_entry);
+            }
             continue;
         }
 
@@ -354,7 +365,9 @@ pub fn scan_radar_with_delta(
         }
     }
 
-    let measure_one = |(summary_idx, zone_name, dir): &(usize, String, PathBuf)| -> Option<(usize, RadarEntry)> {
+    let pool_floor_bytes = min_bytes.min(CLUSTER_POOL_MIN_BYTES);
+
+    let measure_one = |(summary_idx, zone_name, dir): &(usize, String, PathBuf)| -> Option<(usize, bool, RadarEntry)> {
         let meta = std::fs::symlink_metadata(dir).ok()?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return None;
@@ -369,18 +382,12 @@ pub fn scan_radar_with_delta(
             delta,
         )
         .ok()?;
-        if stats.total_bytes < min_bytes {
+        if stats.total_bytes < pool_floor_bytes {
             return None;
         }
+        let is_above_min = stats.total_bytes >= min_bytes;
 
         let idle_hours = ((now_ts - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-        let tv = t3_snap.check_path(dir, false);
-        let t3_state = match tv.state {
-            ActivityState::Active => "active",
-            ActivityState::Idle => "idle",
-            ActivityState::Unknown => "unknown",
-        }
-        .to_string();
 
         let mut exts: Vec<(String, u64)> = stats.extension_bytes.into_iter().collect();
         exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -388,6 +395,40 @@ pub fn scan_radar_with_delta(
 
         let mut markers = stats.markers;
         markers.sort();
+
+        if !is_above_min {
+            // Sub-threshold cluster-pool entry (512 MiB <= size < min_bytes): zero extra stat/walk!
+            return Some((
+                *summary_idx,
+                false,
+                RadarEntry {
+                    id: String::new(),
+                    zone: zone_name.clone(),
+                    path: dir.clone(),
+                    sanitized_name: sanitize_basename(dir),
+                    size_bytes: stats.total_bytes,
+                    file_count: stats.file_count,
+                    idle_hours,
+                    is_git_repo: false,
+                    has_worktrees: false,
+                    has_cachedir_tag: false,
+                    t3_state: "idle".into(),
+                    t3_detail: String::new(),
+                    markers,
+                    top_extensions: exts,
+                    is_dated_backup: is_dated_backup_dir(dir),
+                    regenerable_hint_bytes: 0,
+                },
+            ));
+        }
+
+        let tv = t3_snap.check_path(dir, false);
+        let t3_state = match tv.state {
+            ActivityState::Active => "active",
+            ActivityState::Idle => "idle",
+            ActivityState::Unknown => "unknown",
+        }
+        .to_string();
 
         let is_git_repo = dir.join(".git").exists();
         let has_worktrees = dir.join(".codex-worktrees").is_dir()
@@ -425,6 +466,7 @@ pub fn scan_radar_with_delta(
 
         Some((
             *summary_idx,
+            true,
             RadarEntry {
                 id: String::new(),
                 zone: zone_name.clone(),
@@ -448,7 +490,7 @@ pub fn scan_radar_with_delta(
 
     // Measure in parallel via Rayon when multiple candidate dirs exist; for a single dir,
     // run on the caller thread so `jwalk` / recursive caching can use the full Rayon pool.
-    let measured: Vec<(usize, RadarEntry)> = if work_items.len() > 1 {
+    let measured: Vec<(usize, bool, RadarEntry)> = if work_items.len() > 1 {
         work_items.par_iter().filter_map(measure_one).collect()
     } else {
         work_items.iter().filter_map(measure_one).collect()
@@ -456,23 +498,35 @@ pub fn scan_radar_with_delta(
 
     let mut entries = Vec::with_capacity(cached_entries.len() + measured.len());
     entries.extend(cached_entries);
+    let mut cluster_pool = Vec::with_capacity(cached_cluster_pool.len());
+    cluster_pool.extend(cached_cluster_pool);
     let mut per_zone_measured: BTreeMap<usize, Vec<RadarEntry>> = BTreeMap::new();
-    for (summary_idx, entry) in measured {
-        let z = &mut zone_summaries[summary_idx];
-        z.total_unmanaged_bytes = z.total_unmanaged_bytes.saturating_add(entry.size_bytes);
-        z.item_count += 1;
-        per_zone_measured
-            .entry(summary_idx)
-            .or_default()
-            .push(entry.clone());
-        entries.push(entry);
+    let mut per_zone_pool: BTreeMap<usize, Vec<RadarEntry>> = BTreeMap::new();
+    for (summary_idx, is_above_min, entry) in measured {
+        if is_above_min {
+            let z = &mut zone_summaries[summary_idx];
+            z.total_unmanaged_bytes = z.total_unmanaged_bytes.saturating_add(entry.size_bytes);
+            z.item_count += 1;
+            per_zone_measured
+                .entry(summary_idx)
+                .or_default()
+                .push(entry.clone());
+            entries.push(entry);
+        } else {
+            per_zone_pool
+                .entry(summary_idx)
+                .or_default()
+                .push(entry.clone());
+            cluster_pool.push(entry);
+        }
     }
 
-    // Persist newly scanned zones into `dir_cache`'s KV store so subsequent delta-clean scans
-    // return the entire zone in <0.2ms with zero child readdir/stat syscalls.
+    // Persist newly scanned zones (including sub-threshold `cluster_pool`) into `dir_cache`'s
+    // KV store so subsequent delta-clean scans return the entire zone in <0.2ms with zero disk I/O.
     if let Some(dc) = dir_cache {
         for (summary_idx, key, zone_dev, top_mtime, top_ctime) in zones_to_cache {
             let zone_entries = per_zone_measured.remove(&summary_idx).unwrap_or_default();
+            let zone_pool = per_zone_pool.remove(&summary_idx).unwrap_or_default();
             let payload = CachedRadarZone {
                 schema: RADAR_ZONE_CACHE_SCHEMA,
                 zone_dev,
@@ -481,6 +535,7 @@ pub fn scan_radar_with_delta(
                 cached_at: now_ts,
                 summary: zone_summaries[summary_idx].clone(),
                 entries: zone_entries,
+                cluster_pool: zone_pool,
             };
             if let Ok(json) = serde_json::to_string(&payload) {
                 dc.put_kv(&key, json, now_ts);
@@ -499,7 +554,14 @@ pub fn scan_radar_with_delta(
         entry.id = format!("rad_{:04}", idx + 1);
     }
 
-    let clusters = build_radar_clusters(&entries);
+    let clusters = if cluster_pool.is_empty() {
+        build_radar_clusters(&entries)
+    } else {
+        let mut all_for_clustering = Vec::with_capacity(entries.len() + cluster_pool.len());
+        all_for_clustering.extend(entries.iter().cloned());
+        all_for_clustering.extend(cluster_pool);
+        build_radar_clusters(&all_for_clustering)
+    };
 
     RadarReport {
         enabled: true,
@@ -510,21 +572,58 @@ pub fn scan_radar_with_delta(
     }
 }
 
+fn path_overlaps_covered(path: &Path, covered_paths: &[PathBuf]) -> bool {
+    covered_paths.iter().any(|k| {
+        k != Path::new("/") && (path == k.as_path() || path.starts_with(k) || k.starts_with(path))
+    })
+}
+
+fn format_cluster_recommendation(
+    keep_latest: usize,
+    newest_member: &Path,
+    older_count: usize,
+    older_reclaimable_hint_bytes: u64,
+    parent_dir: &Path,
+) -> String {
+    let newest_name = newest_member
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| newest_member.display().to_string());
+    let older_gib = older_reclaimable_hint_bytes as f64 / (CLUSTER_GIB as f64);
+    format!(
+        "keep latest {} ({}); review/archive {} older sibling dir(s) (~{:.1} GiB) under {}",
+        keep_latest,
+        newest_name,
+        older_count,
+        older_gib,
+        parent_dir.display()
+    )
+}
+
 /// Strip any radar entries overlapping `covered_paths` (e.g. non-dedup collector paths discovered
 /// concurrently with `scan_radar_with_cache`), then recompute per-zone totals/item counts,
-/// assign deterministic `rad_0001..` IDs, and recompute sibling `clusters` purely in-memory.
+/// assign deterministic `rad_0001..` IDs, and filter/recompute sibling `clusters` purely in-memory
+/// while preserving sub-threshold clusters whose members are not covered.
 pub fn filter_radar_covered_paths(report: &mut RadarReport, covered_paths: &[PathBuf]) {
     if !report.enabled {
         return;
     }
 
+    let had_existing_clusters = !report.clusters.is_empty();
+    let entry_sizes: HashMap<PathBuf, u64> = if had_existing_clusters && !covered_paths.is_empty() {
+        report
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), e.size_bytes))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     if !covered_paths.is_empty() {
-        report.entries.retain(|entry| {
-            !covered_paths.iter().any(|k| {
-                k != Path::new("/")
-                    && (entry.path == *k || entry.path.starts_with(k) || k.starts_with(&entry.path))
-            })
-        });
+        report
+            .entries
+            .retain(|entry| !path_overlaps_covered(&entry.path, covered_paths));
 
         report.entries.sort_by(|a, b| {
             b.size_bytes
@@ -552,13 +651,127 @@ pub fn filter_radar_covered_paths(report: &mut RadarReport, covered_paths: &[Pat
         }
     }
 
-    report.clusters = build_radar_clusters(&report.entries);
+    if !had_existing_clusters {
+        report.clusters = build_radar_clusters(&report.entries);
+        return;
+    }
+
+    if covered_paths.is_empty() {
+        return;
+    }
+
+    let mut filtered_clusters = Vec::with_capacity(report.clusters.len());
+    for mut cluster in std::mem::take(&mut report.clusters) {
+        // Drop the entire cluster if a covered path equals or contains its `parent_dir`.
+        if covered_paths
+            .iter()
+            .any(|k| k != Path::new("/") && (cluster.parent_dir == *k || cluster.parent_dir.starts_with(k)))
+        {
+            continue;
+        }
+
+        let avg_member_bytes = cluster.total_bytes / (cluster.member_count.max(1) as u64);
+        let newest_covered = path_overlaps_covered(&cluster.newest_member, covered_paths);
+        let mut kept_older = Vec::with_capacity(cluster.older_members.len());
+        let mut dropped_older = Vec::new();
+        for m in cluster.older_members {
+            if path_overlaps_covered(&m, covered_paths) {
+                dropped_older.push(m);
+            } else {
+                kept_older.push(m);
+            }
+        }
+
+        if !newest_covered && dropped_older.is_empty() {
+            cluster.older_members = kept_older;
+            filtered_clusters.push(cluster);
+            continue;
+        }
+
+        let removed_count = usize::from(newest_covered) + dropped_older.len();
+        let new_member_count = cluster.member_count.saturating_sub(removed_count);
+        if new_member_count < 2 {
+            continue;
+        }
+
+        let mut removed_total_bytes = 0u64;
+        if newest_covered {
+            removed_total_bytes = removed_total_bytes.saturating_add(
+                entry_sizes
+                    .get(&cluster.newest_member)
+                    .copied()
+                    .unwrap_or(avg_member_bytes),
+            );
+        }
+        let mut removed_older_bytes = 0u64;
+        for d in &dropped_older {
+            let sz = entry_sizes.get(d).copied().unwrap_or(avg_member_bytes);
+            removed_total_bytes = removed_total_bytes.saturating_add(sz);
+            removed_older_bytes = removed_older_bytes.saturating_add(sz);
+        }
+
+        cluster.total_bytes = cluster.total_bytes.saturating_sub(removed_total_bytes);
+        cluster.older_reclaimable_hint_bytes = cluster
+            .older_reclaimable_hint_bytes
+            .saturating_sub(removed_older_bytes)
+            .min(cluster.total_bytes);
+
+        if newest_covered {
+            if kept_older.is_empty() {
+                continue;
+            }
+            let promoted = kept_older.remove(0);
+            let promoted_sz = entry_sizes
+                .get(&promoted)
+                .copied()
+                .unwrap_or(avg_member_bytes);
+            cluster.newest_member = promoted;
+            cluster.older_reclaimable_hint_bytes = cluster
+                .older_reclaimable_hint_bytes
+                .saturating_sub(promoted_sz);
+        }
+
+        if kept_older.is_empty() {
+            continue;
+        }
+        cluster.member_count = new_member_count;
+        cluster.keep_latest = if new_member_count >= 5 { 2 } else { 1 };
+        cluster.older_members = kept_older;
+        cluster.recommendation = format_cluster_recommendation(
+            cluster.keep_latest,
+            &cluster.newest_member,
+            cluster.older_members.len(),
+            cluster.older_reclaimable_hint_bytes,
+            &cluster.parent_dir,
+        );
+        filtered_clusters.push(cluster);
+    }
+
+    filtered_clusters.sort_by(|a, b| {
+        b.older_reclaimable_hint_bytes
+            .cmp(&a.older_reclaimable_hint_bytes)
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.parent_dir.cmp(&b.parent_dir))
+            .then_with(|| a.cluster_key.cmp(&b.cluster_key))
+    });
+    for (idx, cluster) in filtered_clusters.iter_mut().enumerate() {
+        cluster.id = format!("clu_{:04}", idx + 1);
+    }
+    report.clusters = filtered_clusters;
 }
 
 const CLUSTER_GIB: u64 = 1024 * 1024 * 1024;
 const CLUSTER_TWO_ENTRY_MIN_BYTES: u64 = 2 * CLUSTER_GIB;
 const CLUSTER_THREE_ENTRY_MIN_BYTES: u64 = CLUSTER_GIB;
+const CLUSTER_SUFFIX_MIN_BYTES: u64 = 2 * CLUSTER_GIB;
+const CLUSTER_STRUCTURAL_TWIN_MIN_BYTES: u64 = 3 * CLUSTER_GIB;
+const CLUSTER_STRUCTURAL_TWIN_MIN_IDLE_HOURS: f64 = 30.0 * 24.0;
 const CLUSTER_COW_DEDUP_MIN_BYTES: u64 = 2 * CLUSTER_GIB;
+
+const KNOWN_CLUSTER_SUFFIXES: &[&str] = &[
+    "-verify", "_verify", "-backup", "_backup", "-old", "_old", "-tmp", "_tmp", "-run", "_run",
+    "-test", "_test",
+];
 
 const COW_DEDUP_BINARY_EXTS: &[&str] = &[
     ".img",
@@ -757,18 +970,12 @@ fn finalize_radar_cluster(
         None
     };
 
-    let newest_name = newest_member
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| newest_member.display().to_string());
-    let older_gib = older_reclaimable_hint_bytes as f64 / (CLUSTER_GIB as f64);
-    let recommendation = format!(
-        "keep latest {} ({}); review/archive {} older sibling dir(s) (~{:.1} GiB) under {}",
+    let recommendation = format_cluster_recommendation(
         keep_latest,
-        newest_name,
+        &newest_member,
         older_members.len(),
-        older_gib,
-        parent_dir.display()
+        older_reclaimable_hint_bytes,
+        parent_dir,
     );
 
     RadarCluster {
@@ -965,6 +1172,112 @@ pub fn build_radar_clusters(entries: &[RadarEntry]) -> Vec<RadarCluster> {
                 chosen_members,
             ));
         }
+
+        // Mechanism (b): Exact suffix clustering among remaining unclustered siblings
+        // (e.g. `*-verify`, `*_backup`, `*-old`, `*-tmp`, `*-run`, `*-test`) when >= 3
+        // siblings in the same `(zone, parent_dir)` share that exact suffix and >= 2 GiB combined.
+        let mut by_suffix: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+        for (idx, entry) in siblings.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let Some(name) = entry.path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            for &sfx in KNOWN_CLUSTER_SUFFIXES {
+                if lower.len() > sfx.len() && lower.ends_with(sfx) {
+                    by_suffix.entry(sfx).or_default().push(idx);
+                    break;
+                }
+            }
+        }
+        for (sfx, idxs) in by_suffix {
+            if idxs.len() < 3 {
+                continue;
+            }
+            let total_bytes: u64 = idxs
+                .iter()
+                .fold(0u64, |acc, &i| acc.saturating_add(siblings[i].size_bytes));
+            if total_bytes < CLUSTER_SUFFIX_MIN_BYTES {
+                continue;
+            }
+            for &i in &idxs {
+                used[i] = true;
+            }
+            let chosen_members: Vec<&RadarEntry> = idxs.iter().map(|&i| siblings[i]).collect();
+            clusters.push(finalize_radar_cluster(
+                zone,
+                parent_dir,
+                format!("*{}", sfx),
+                chosen_members,
+            ));
+        }
+
+        // Mechanism (c): Structural twin fingerprint clustering among remaining unclustered
+        // cold siblings (`idle_hours >= 30d`, `size_bytes >= 512 MiB`) sharing
+        // `(top1_ext, top2_ext, idle_age_bucket_14d)` with compatible `file_count`
+        // (`0.25x..=4.0x` of median when median `>= 10`), `>= 3` members, and `>= 3 GiB` total.
+        let mut by_twin_sig: BTreeMap<(String, String, u64), Vec<usize>> = BTreeMap::new();
+        for (idx, entry) in siblings.iter().enumerate() {
+            if used[idx]
+                || entry.idle_hours < CLUSTER_STRUCTURAL_TWIN_MIN_IDLE_HOURS
+                || entry.size_bytes < CLUSTER_POOL_MIN_BYTES
+            {
+                continue;
+            }
+            let Some((top1_ext, top2_ext)) = structural_twin_top2_exts(entry) else {
+                continue;
+            };
+            let idle_age_bucket_14d = (entry.idle_hours / (14.0 * 24.0)).floor().max(0.0) as u64;
+            by_twin_sig
+                .entry((top1_ext, top2_ext, idle_age_bucket_14d))
+                .or_default()
+                .push(idx);
+        }
+        for ((top1_ext, top2_ext, _bucket), idxs) in by_twin_sig {
+            if idxs.len() < 3 {
+                continue;
+            }
+            let mut counts: Vec<u64> = idxs.iter().map(|&i| siblings[i].file_count).collect();
+            counts.sort_unstable();
+            let median_fc = if counts.len() % 2 == 1 {
+                counts[counts.len() / 2]
+            } else {
+                let lo = counts[counts.len() / 2 - 1];
+                let hi = counts[counts.len() / 2];
+                lo / 2 + hi / 2 + ((lo % 2 + hi % 2) / 2)
+            };
+            let filtered: Vec<usize> = if median_fc >= 10 {
+                idxs.into_iter()
+                    .filter(|&i| {
+                        let fc = siblings[i].file_count;
+                        fc.saturating_mul(4) >= median_fc && fc <= median_fc.saturating_mul(4)
+                    })
+                    .collect()
+            } else {
+                idxs
+            };
+            if filtered.len() < 3 {
+                continue;
+            }
+            let total_bytes: u64 = filtered
+                .iter()
+                .fold(0u64, |acc, &i| acc.saturating_add(siblings[i].size_bytes));
+            if total_bytes < CLUSTER_STRUCTURAL_TWIN_MIN_BYTES {
+                continue;
+            }
+            for &i in &filtered {
+                used[i] = true;
+            }
+            let chosen_members: Vec<&RadarEntry> = filtered.iter().map(|&i| siblings[i]).collect();
+            clusters.push(finalize_radar_cluster(
+                zone,
+                parent_dir,
+                format!("structural-twins({}+{})", top1_ext, top2_ext),
+                chosen_members,
+            ));
+        }
     }
 
     clusters.sort_by(|a, b| {
@@ -979,6 +1292,33 @@ pub fn build_radar_clusters(entries: &[RadarEntry]) -> Vec<RadarCluster> {
     }
 
     clusters
+}
+
+fn structural_twin_top2_exts(entry: &RadarEntry) -> Option<(String, String)> {
+    if entry.size_bytes == 0 {
+        return None;
+    }
+    let mut ranked: Vec<(String, u64)> = entry
+        .top_extensions
+        .iter()
+        .filter_map(|(ext, bytes)| {
+            let norm = ext.trim().to_ascii_lowercase();
+            if norm.is_empty() || norm == "(none)" || *bytes == 0 {
+                None
+            } else {
+                Some((norm, *bytes))
+            }
+        })
+        .collect();
+    if ranked.len() < 2 {
+        return None;
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top2_bytes = (ranked[0].1 as u128).saturating_add(ranked[1].1 as u128);
+    if top2_bytes.saturating_mul(100) < (entry.size_bytes as u128).saturating_mul(40) {
+        return None;
+    }
+    Some((ranked[0].0.clone(), ranked[1].0.clone()))
 }
 
 fn collect_zone_dirs(
@@ -1644,5 +1984,235 @@ mod tests {
         assert_eq!(report.clusters.len(), 4);
         assert_eq!(report.clusters[0].id, "clu_0001");
         assert_eq!(report.clusters[0].cluster_key, "gardenbus");
+    }
+
+    #[test]
+    fn radar_suffix_and_structural_twin_clusters_and_subthreshold_filter_preservation() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let mk_sub = |zone: &str,
+                      path: &str,
+                      size_bytes: u64,
+                      file_count: u64,
+                      idle_hours: f64,
+                      top_extensions: Vec<(&str, u64)>| {
+            let mut e = mk_entry("", zone, path, size_bytes);
+            e.file_count = file_count;
+            e.idle_hours = idle_hours;
+            e.top_extensions = top_extensions
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            e
+        };
+
+        // 1. Suffix cluster (`*-verify`): 3 sub-threshold 1 GiB dirs (>= 2 GiB total)
+        //    under a non-run-pool parent directory (`/srv/share/projects`).
+        let mut pool = vec![
+            mk_sub("share", "/srv/share/projects/alpha-verify", GIB, 40, 120.0, vec![]),
+            mk_sub("share", "/srv/share/projects/beta-verify", GIB, 45, 72.0, vec![]),
+            mk_sub("share", "/srv/share/projects/gamma-verify", GIB, 42, 12.0, vec![]),
+            // Only 2 `*_old` dirs -> MUST NOT cluster (< 3)
+            mk_sub("share", "/srv/share/projects/foo_old", 1500 * MIB, 30, 50.0, vec![]),
+            mk_sub("share", "/srv/share/projects/bar_old", 1500 * MIB, 30, 40.0, vec![]),
+        ];
+
+        // 2. Structural twin cluster: differently-named 1.2 GiB clones (`.pdf`/`.json`/`.vtt`, 144d idle)
+        //    plus one outlier with 10x file_count (MUST be excluded) and one recent 10d dir (MUST be excluded).
+        let twin_exts = vec![
+            (".pdf", 700 * MIB),
+            (".json", 350 * MIB),
+            (".vtt", 150 * MIB),
+        ];
+        for (name, fc, idle_days) in [
+            ("defects", 120, 144.0),
+            ("ladder", 125, 145.0),
+            ("corpus", 118, 143.0),
+            ("rebootfix", 130, 146.0),
+            ("hooks", 115, 142.0),
+            // Outlier file_count (2000 >> 4x median ~122) -> excluded!
+            ("outlier_files", 2000, 144.0),
+            // Recent (< 30d idle) -> excluded!
+            ("fresh_twin", 120, 10.0),
+            // Below 512 MiB floor -> excluded!
+        ] {
+            pool.push(mk_sub(
+                "share",
+                &format!("/srv/share/clones/{}", name),
+                1200 * MIB,
+                fc,
+                idle_days * 24.0,
+                twin_exts.clone(),
+            ));
+        }
+        pool.push(mk_sub(
+            "share",
+            "/srv/share/clones/tiny_twin",
+            256 * MIB,
+            120,
+            144.0 * 24.0,
+            vec![(".pdf", 150 * MIB), (".json", 80 * MIB)],
+        ));
+
+        let clusters = build_radar_clusters(&pool);
+        assert_eq!(clusters.len(), 2, "clusters: {:?}", clusters);
+
+        let twins = clusters
+            .iter()
+            .find(|c| c.cluster_key == "structural-twins(.pdf+.json)")
+            .expect("expected structural-twins(.pdf+.json) cluster");
+        assert_eq!(twins.member_count, 5);
+        assert_eq!(twins.keep_latest, 2);
+        assert_eq!(twins.newest_member, PathBuf::from("/srv/share/clones/hooks"));
+        assert!(!twins.older_members.contains(&PathBuf::from("/srv/share/clones/outlier_files")));
+        assert!(!twins.older_members.contains(&PathBuf::from("/srv/share/clones/fresh_twin")));
+        assert!(!twins.older_members.contains(&PathBuf::from("/srv/share/clones/tiny_twin")));
+
+        let verify = clusters
+            .iter()
+            .find(|c| c.cluster_key == "*-verify")
+            .expect("expected *-verify suffix cluster");
+        assert_eq!(verify.member_count, 3);
+        assert_eq!(verify.total_bytes, 3 * GIB);
+        assert_eq!(
+            verify.newest_member,
+            PathBuf::from("/srv/share/projects/gamma-verify")
+        );
+
+        // 3. `filter_radar_covered_paths` MUST preserve sub-threshold clusters even when
+        //    `report.entries` is empty, while pruning covered members and dropping <2-member clusters!
+        let mut report = RadarReport {
+            enabled: true,
+            min_size_gib: 5, // all members above were 1-1.2 GiB (< 5 GiB), so `entries` is empty!
+            zones: vec![RadarZoneSummary {
+                name: "share".into(),
+                path: PathBuf::from("/srv/share"),
+                total_unmanaged_bytes: 0,
+                item_count: 0,
+                skipped_reason: None,
+            }],
+            entries: Vec::new(),
+            clusters,
+        };
+
+        // Cover one older member of `structural-twins` (`defects`) and two members of `*-verify`
+        // (leaving only 1 member in `*-verify` -> dropped, while `structural-twins` drops 5 -> 4!).
+        filter_radar_covered_paths(
+            &mut report,
+            &[
+                PathBuf::from("/srv/share/clones/defects"),
+                PathBuf::from("/srv/share/projects/alpha-verify"),
+                PathBuf::from("/srv/share/projects/beta-verify"),
+            ],
+        );
+        assert_eq!(
+            report.clusters.len(),
+            1,
+            "sub-threshold structural-twins cluster must survive while 1-member *-verify is dropped: {:?}",
+            report.clusters
+        );
+        assert_eq!(report.clusters[0].id, "clu_0001");
+        assert_eq!(
+            report.clusters[0].cluster_key,
+            "structural-twins(.pdf+.json)"
+        );
+        assert_eq!(report.clusters[0].member_count, 4);
+        assert!(
+            !report.clusters[0]
+                .older_members
+                .contains(&PathBuf::from("/srv/share/clones/defects"))
+        );
+    }
+
+    #[test]
+    fn two_tier_radar_persists_subthreshold_cluster_pool_in_zone_cache() {
+        use crate::config::{Mode, Policy, QuarantineConfig, RadarZoneConfig, T3Config};
+        use tempfile::TempDir;
+
+        // Verify schema v2 `CachedRadarZone` round-trips `cluster_pool` cleanly and
+        // `scan_radar_with_delta` uses `CachedRadarZone` v2 on delta-clean warm hits!
+        let tmp = TempDir::new().unwrap();
+        let zone_root = tmp.path().join("share");
+        let work = zone_root.join("clones");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: RadarConfig {
+                enabled: true,
+                min_size_gib: 5,
+                zones: vec![RadarZoneConfig {
+                    name: "share".into(),
+                    path: zone_root.clone(),
+                    max_depth: 2,
+                    exclude: Vec::new(),
+                }],
+            },
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let now = Utc::now();
+        let cache = DirSizeCache::open(&policy.state_dir).unwrap();
+        let zone_meta = std::fs::symlink_metadata(&zone_root).unwrap();
+        let key = build_zone_cache_key(&policy.radar.zones[0], 5, &[]);
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let payload = CachedRadarZone {
+            schema: RADAR_ZONE_CACHE_SCHEMA,
+            zone_dev: zone_meta.dev(),
+            top_mtime: zone_meta.mtime(),
+            top_ctime: zone_meta.ctime(),
+            cached_at: now.timestamp(),
+            summary: RadarZoneSummary {
+                name: "share".into(),
+                path: zone_root.clone(),
+                total_unmanaged_bytes: 0,
+                item_count: 0,
+                skipped_reason: None,
+            },
+            entries: Vec::new(),
+            cluster_pool: vec![
+                mk_entry("", "share", "/srv/share/projects/a-verify", GIB),
+                mk_entry("", "share", "/srv/share/projects/b-verify", GIB),
+                mk_entry("", "share", "/srv/share/projects/c-verify", GIB),
+            ],
+        };
+        cache.put_kv(&key, serde_json::to_string(&payload).unwrap(), now.timestamp());
+
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let t3 = T3Snapshot::disabled();
+        let rep = scan_radar_with_delta(
+            &policy,
+            now + chrono::Duration::minutes(5),
+            &t3,
+            &[],
+            Some(&cache),
+            Some(&clean_delta),
+        );
+        assert!(
+            rep.entries.is_empty(),
+            "sub-threshold entries must not pollute RadarReport.entries"
+        );
+        assert_eq!(rep.clusters.len(), 1);
+        assert_eq!(rep.clusters[0].cluster_key, "*-verify");
+        assert_eq!(rep.clusters[0].member_count, 3);
     }
 }

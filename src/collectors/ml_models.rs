@@ -1,3 +1,4 @@
+use crate::collectors::file_index::{FLAG_ML_HF_BLOB, SharedFileIndex};
 use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::{CollectorAction, MlModelsCollectorConfig, Policy};
 use crate::fs::fsevents::FsChangeDelta;
@@ -86,6 +87,9 @@ const STANDARD_ML_CACHE_PREFIXES: &[&str] = &[
     "~/.cache/vllm",
 ];
 
+/// Schema version for `CachedRootScan` stored in `DirSizeCache` KV (`ml_models_root:*`).
+const ROOT_SCAN_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ModelFileMeta {
     path: PathBuf,
@@ -95,10 +99,14 @@ struct ModelFileMeta {
     mtime: i64,
     #[serde(default)]
     is_bundle: bool,
+    #[serde(default)]
+    is_blob: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedRootScan {
+    #[serde(default)]
+    schema: u32,
     dev: u64,
     top_mtime: i64,
     top_ctime: i64,
@@ -127,7 +135,20 @@ pub fn collect_with_delta(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
-    collect_with_delta_in_home(policy, None, now, dir_cache, delta, next_id)
+    collect_with_index(policy, now, dir_cache, delta, None, next_id)
+}
+
+/// Same as `collect_with_delta`, consuming a pre-built `SharedFileIndex` to eliminate
+/// redundant directory walks across `dedup`, `ml_models`, `sqlite_bloat`, and `redundant_archives`.
+pub fn collect_with_index(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    shared_index: Option<&SharedFileIndex>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_index_in_home(policy, None, now, dir_cache, delta, shared_index, next_id)
 }
 
 /// Hermetic variant resolving `~/` cache roots relative to `home_override` (for deterministic tests).
@@ -137,6 +158,19 @@ pub fn collect_with_delta_in_home(
     now: DateTime<Utc>,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_index_in_home(policy, home_override, now, dir_cache, delta, None, next_id)
+}
+
+/// Hermetic variant of `collect_with_index` resolving `~/` cache roots relative to `home_override`.
+pub fn collect_with_index_in_home(
+    policy: &Policy,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    shared_index: Option<&SharedFileIndex>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let cfg = &policy.collectors.ml_models;
@@ -153,6 +187,21 @@ pub fn collect_with_delta_in_home(
     let mut all_files: Vec<ModelFileMeta> = Vec::new();
 
     for root in &scan_roots {
+        if let Some(idx) = shared_index
+            && let Some(indexed) = idx.ml_models_for_root(root, min_bytes, cfg.max_depth)
+        {
+            root_cache_hits += 1;
+            all_files.extend(indexed.into_iter().map(|f| ModelFileMeta {
+                path: f.path,
+                dev: f.dev,
+                ino: f.ino,
+                size: f.size,
+                mtime: f.mtime,
+                is_bundle: f.is_dir,
+                is_blob: (f.flags & FLAG_ML_HF_BLOB) != 0,
+            }));
+            continue;
+        }
         let (files, was_hit) = scan_or_load_root(
             root,
             cfg,
@@ -277,11 +326,19 @@ pub fn collect_with_delta_in_home(
             } else {
                 "btrfs/xfs reflink (cp --reflink=always)"
             };
+            // Prefer a human-readable named model filename (e.g. `model.safetensors`) over a raw
+            // content-addressed HF/Ollama hex digest when displaying mixed duplicate groups.
+            let display_member = unique_physical
+                .iter()
+                .find(|f| !f.is_blob)
+                .copied()
+                .unwrap_or(canonical);
+            let display_name = sanitize_basename(&display_member.path);
             let label = format!(
                 "{}x {} duplicate ML weight: {} (reclaim ~{} via {} or shared HF cache)",
                 copies,
                 format_bytes(file_size),
-                sanitize_basename(&canonical.path),
+                display_name,
                 format_bytes(reclaimable_bytes),
                 cow_hint
             );
@@ -289,7 +346,7 @@ pub fn collect_with_delta_in_home(
             let mut block_reasons = vec![format!(
                 "report-only: {} identical copies of {} ({} each); consolidate into shared ~/.cache/huggingface or run zero-loss {}",
                 copies,
-                sanitize_basename(&canonical.path),
+                display_name,
                 format_bytes(file_size),
                 cow_hint
             )];
@@ -331,7 +388,13 @@ pub fn collect_with_delta_in_home(
         }
         let idle_hours = (idle_secs.max(0) as f64) / 3600.0;
         let idle_days = idle_secs.max(0) / 86_400;
-        let kind_note = if f.is_bundle { "CoreML bundle" } else { "ML model" };
+        let kind_note = if f.is_bundle {
+            "CoreML bundle"
+        } else if f.is_blob {
+            "ML model blob"
+        } else {
+            "ML model"
+        };
         items.push(CollectorItem {
             id: String::new(),
             collector: "ml_models".into(),
@@ -415,7 +478,7 @@ fn resolve_home_path(raw: &str, home_override: Option<&Path>) -> PathBuf {
     }
 }
 
-fn derive_scan_roots(
+pub(crate) fn derive_scan_roots(
     policy: &Policy,
     cfg: &MlModelsCollectorConfig,
     home_override: Option<&Path>,
@@ -489,7 +552,7 @@ fn is_inside_standard_cache(path: &Path, standard_prefixes: &[PathBuf]) -> bool 
     false
 }
 
-fn is_model_file_name(name: &str) -> bool {
+pub(crate) fn is_model_file_name(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
@@ -498,7 +561,40 @@ fn is_model_file_name(name: &str) -> bool {
         .any(|target| ext.eq_ignore_ascii_case(target))
 }
 
-fn is_mlmodelc_bundle_name(name: &str) -> bool {
+/// Returns `true` when `path`/`name` is an extensionless HuggingFace or Ollama
+/// content-addressed model weight blob:
+/// - `**/hub/blobs/**` with a 40..=64 char ASCII hex digest filename
+/// - `**/models--*/blobs/**` with a 40..=64 char ASCII hex digest filename
+/// - `**/blobs/sha256-<40..=64 hex>` (Ollama model blobs)
+pub(crate) fn is_ml_blob_file(path: &Path, name: &str) -> bool {
+    let is_ollama_hex = name.strip_prefix("sha256-").is_some_and(|hex| {
+        (40..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    let is_plain_hex = !is_ollama_hex
+        && (40..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_ollama_hex && !is_plain_hex {
+        return false;
+    }
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let comps: Vec<String> = parent
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+
+    if is_ollama_hex && comps.last().map(|s| s.as_str()) == Some("blobs") {
+        return true;
+    }
+
+    comps
+        .windows(2)
+        .any(|w| w[1] == "blobs" && (w[0] == "hub" || w[0].starts_with("models--")))
+}
+
+pub(crate) fn is_mlmodelc_bundle_name(name: &str) -> bool {
     name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".mlmodelc")
 }
 
@@ -536,6 +632,7 @@ fn scan_or_load_root(
         && let Some(dc) = dir_cache
         && let Some(raw) = dc.get_kv(&cache_key, ROOT_CACHE_CLEAN_TTL_SECS, now_ts)
         && let Ok(cached) = serde_json::from_str::<CachedRootScan>(&raw)
+        && cached.schema == ROOT_SCAN_SCHEMA_VERSION
         && cached.min_file_mib == cfg.min_file_mib
         && cached.max_depth == cfg.max_depth
     {
@@ -558,6 +655,7 @@ fn scan_or_load_root(
         && let Some(dc) = dir_cache
         && let Some(raw) = dc.get_kv(&cache_key, ROOT_CACHE_COLD_TTL_SECS, now_ts)
         && let Ok(cached) = serde_json::from_str::<CachedRootScan>(&raw)
+        && cached.schema == ROOT_SCAN_SCHEMA_VERSION
         && cached.dev == dev
         && cached.top_mtime == top_mtime
         && cached.top_ctime == top_ctime
@@ -583,6 +681,7 @@ fn scan_or_load_root(
 
     if let Some(dc) = dir_cache {
         let payload = CachedRootScan {
+            schema: ROOT_SCAN_SCHEMA_VERSION,
             dev,
             top_mtime,
             top_ctime,
@@ -638,7 +737,10 @@ fn walk_root_for_models(
                         }
                         match entry.file_type {
                             crate::fs::FastFileType::File => {
-                                if !is_model_file_name(&entry.name) {
+                                let p = dir.join(&entry.name);
+                                let is_named = is_model_file_name(&entry.name);
+                                let is_blob = !is_named && is_ml_blob_file(&p, &entry.name);
+                                if !is_named && !is_blob {
                                     continue;
                                 }
                                 if let Some(len) = entry.data_length
@@ -646,13 +748,15 @@ fn walk_root_for_models(
                                 {
                                     continue;
                                 }
-                                let p = dir.join(&entry.name);
                                 if is_hard_denied_path(&p) {
                                     continue;
                                 }
-                                if let Some(cand) =
-                                    inspect_model_regular_file(p, expected_dev, min_bytes)
-                                {
+                                if let Some(cand) = inspect_model_regular_file(
+                                    p,
+                                    expected_dev,
+                                    min_bytes,
+                                    is_blob,
+                                ) {
                                     out.push(cand);
                                 }
                             }
@@ -728,10 +832,14 @@ fn walk_root_for_models(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let p = entry.path();
                 if ft.is_file() {
-                    if !is_model_file_name(&name) || is_hard_denied_path(&p) {
+                    let is_named = is_model_file_name(&name);
+                    let is_blob = !is_named && is_ml_blob_file(&p, &name);
+                    if (!is_named && !is_blob) || is_hard_denied_path(&p) {
                         continue;
                     }
-                    if let Some(cand) = inspect_model_regular_file(p, expected_dev, min_bytes) {
+                    if let Some(cand) =
+                        inspect_model_regular_file(p, expected_dev, min_bytes, is_blob)
+                    {
                         out.push(cand);
                     }
                 } else if ft.is_dir() {
@@ -771,6 +879,7 @@ fn inspect_model_regular_file(
     path: PathBuf,
     expected_dev: u64,
     min_bytes: u64,
+    is_blob: bool,
 ) -> Option<ModelFileMeta> {
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
@@ -793,6 +902,7 @@ fn inspect_model_regular_file(
         size,
         mtime: meta.mtime(),
         is_bundle: false,
+        is_blob,
     })
 }
 
@@ -828,6 +938,7 @@ fn inspect_mlmodelc_bundle(
         size: stats.total_bytes,
         mtime: stats.newest_mtime_secs,
         is_bundle: true,
+        is_blob: false,
     })
 }
 
@@ -1248,5 +1359,169 @@ mod tests {
             "dirty delta must bypass cold root cache and discover new .PT model: {:?}",
             rep2.items
         );
+    }
+
+    #[test]
+    fn ml_models_detects_hf_and_ollama_extensionless_blobs_as_duplicates_and_scattered() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let share = tmp.path().join("srv_share");
+
+        // 1. Extensionless HF blob in `wsp1/hf/hub/blobs/64/<64-hex>` matching named `whisper-large-v3/model.safetensors`
+        let hf_blob_dir = share.join("wsp1/hf/hub/blobs/64");
+        let named_dir = share.join("whisper-large-v3");
+        // 2. Scattered standalone HF blob in `corpus-work/e3probe/hf/hub/blobs/41/<64-hex>` (idle 45d)
+        let scattered_hf_dir = share.join("corpus-work/e3probe/hf/hub/blobs/41");
+        // 3. Scattered HF `models--*/blobs/<40-hex>` (idle 45d)
+        let models_blob_dir = share.join("work/models--Qwen--Qwen3-ForcedAligner-0.6B/blobs");
+        // 4. Ollama `blobs/sha256-<64-hex>` inside `~/.ollama` (NOT scattered) AND a copy in `work/ollama/blobs/sha256-...` (duplicate!)
+        let ollama_std_blobs = home.join(".ollama/models/blobs");
+        let ollama_dup_blobs = share.join("work/ollama/blobs");
+        // 5. Noise files that MUST NOT be misclassified: non-hex inside `hub/blobs/` and hex outside `blobs/`
+        let random_dir = share.join("random_dir");
+
+        for d in [
+            &hf_blob_dir,
+            &named_dir,
+            &scattered_hf_dir,
+            &models_blob_dir,
+            &ollama_std_blobs,
+            &ollama_dup_blobs,
+            &random_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let now = Utc::now();
+        let old_ts = now.timestamp() - 45 * 86_400;
+
+        let whisper_bytes: Vec<u8> = (0..(1_300 * 1024))
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let hf_blob = hf_blob_dir
+            .join("64ab5cd60123456789abcdef0123456789abcdef0123456789abcdef01234567");
+        let whisper_named = named_dir.join("model.safetensors");
+        std::fs::write(&hf_blob, &whisper_bytes).unwrap();
+        std::fs::write(&whisper_named, &whisper_bytes).unwrap();
+
+        let scattered_hf = scattered_hf_dir
+            .join("41db91eb0123456789abcdef0123456789abcdef0123456789abcdef01234567");
+        std::fs::write(&scattered_hf, vec![0x31u8; 2_200 * 1024]).unwrap();
+        set_mtime_secs(&scattered_hf, old_ts);
+
+        let scattered_models_blob =
+            models_blob_dir.join("abcdef0123456789abcdef0123456789abcdef01");
+        std::fs::write(&scattered_models_blob, vec![0x32u8; 2_300 * 1024]).unwrap();
+        set_mtime_secs(&scattered_models_blob, old_ts);
+
+        let ollama_bytes: Vec<u8> = (0..(1_500 * 1024))
+            .map(|i| ((i * 17 + 11) % 241) as u8)
+            .collect();
+        let ollama_name =
+            "sha256-9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba";
+        let ollama_std = ollama_std_blobs.join(ollama_name);
+        let ollama_dup = ollama_dup_blobs.join(ollama_name);
+        std::fs::write(&ollama_std, &ollama_bytes).unwrap();
+        std::fs::write(&ollama_dup, &ollama_bytes).unwrap();
+        // Standalone Ollama blob inside `~/.ollama/models/blobs/` -> standard cache, NOT scattered!
+        let ollama_std_only = ollama_std_blobs
+            .join("sha256-1111111111111111111111111111111111111111111111111111111111111111");
+        std::fs::write(&ollama_std_only, vec![0x33u8; 2_400 * 1024]).unwrap();
+        set_mtime_secs(&ollama_std_only, old_ts);
+
+        // False-positive traps (must be ignored!)
+        let incomplete_blob = hf_blob_dir.join(
+            "64ab5cd60123456789abcdef0123456789abcdef0123456789abcdef01234567.incomplete",
+        );
+        let random_non_blob = hf_blob_dir.join("notes_not_hex");
+        let hex_outside_blobs = random_dir
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::write(&incomplete_blob, vec![0x44u8; 2_500 * 1024]).unwrap();
+        std::fs::write(&random_non_blob, vec![0x45u8; 2_500 * 1024]).unwrap();
+        std::fs::write(&hex_outside_blobs, vec![0x46u8; 2_500 * 1024]).unwrap();
+        set_mtime_secs(&incomplete_blob, old_ts);
+        set_mtime_secs(&random_non_blob, old_ts);
+        set_mtime_secs(&hex_outside_blobs, old_ts);
+
+        let policy = test_policy(
+            state_dir.clone(),
+            vec![share.clone(), ollama_std_blobs.clone()],
+        );
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+
+        // Test 1: via SharedFileIndex
+        let shared_idx = SharedFileIndex::build_in_home(&policy, Some(&home), now, Some(&cache), None);
+        let mut id1 = 1usize;
+        let rep_idx = collect_with_index_in_home(
+            &policy,
+            Some(&home),
+            now,
+            Some(&cache),
+            None,
+            Some(&shared_idx),
+            &mut id1,
+        );
+
+        // Test 2: standalone walk (without SharedFileIndex) -> MUST produce identical results!
+        let mut id2 = 1usize;
+        let rep_standalone = collect_with_delta_in_home(
+            &policy,
+            Some(&home),
+            now,
+            None,
+            None,
+            &mut id2,
+        );
+
+        for (label, rep) in [("indexed", &rep_idx), ("standalone", &rep_standalone)] {
+            assert!(rep.ok, "{} failed", label);
+            let dups: Vec<&CollectorItem> = rep
+                .items
+                .iter()
+                .filter(|i| i.kind == "ml_model_duplicate")
+                .collect();
+            let scattered: Vec<&CollectorItem> = rep
+                .items
+                .iter()
+                .filter(|i| i.kind == "ml_model_scattered")
+                .collect();
+            assert_eq!(
+                dups.len(),
+                2,
+                "{}: expected 2 duplicate groups (HF blob+safetensors AND Ollama blob dup), got {:?}",
+                label,
+                dups
+            );
+            assert!(
+                dups.iter().any(|d| d.label.contains("model.safetensors")),
+                "{}: expected HF blob + model.safetensors group, got {:?}",
+                label,
+                dups
+            );
+            assert!(
+                dups.iter().any(|d| d.label.contains("sha256-9876543210")),
+                "{}: expected Ollama sha256-* duplicate group, got {:?}",
+                label,
+                dups
+            );
+            assert_eq!(
+                scattered.len(),
+                2,
+                "{}: expected 2 scattered HF blobs outside standard cache, got {:?}",
+                label,
+                scattered
+            );
+            let scattered_paths: HashSet<&Path> = scattered
+                .iter()
+                .filter_map(|i| i.path.as_deref())
+                .collect();
+            assert!(scattered_paths.contains(scattered_hf.as_path()));
+            assert!(scattered_paths.contains(scattered_models_blob.as_path()));
+            assert!(!scattered_paths.contains(ollama_std_only.as_path()));
+            assert!(!scattered_paths.contains(incomplete_blob.as_path()));
+            assert!(!scattered_paths.contains(random_non_blob.as_path()));
+            assert!(!scattered_paths.contains(hex_outside_blobs.as_path()));
+        }
     }
 }

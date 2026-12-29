@@ -4,9 +4,8 @@ use crate::detectors::process::{ProcessSnapshot, is_uv_cache_locked, is_uv_mutat
 use crate::detectors::{ActivityState, canonical_or_raw, paths_overlap};
 use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
-    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS,
-    RADAR_DIR_CACHE_TTL_SECS, is_hard_denied_path, measure_directory_cached_with_delta,
-    sanitize_basename,
+    DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, RADAR_DIR_CACHE_TTL_SECS, is_hard_denied_path,
+    measure_directory_cached_with_delta, sanitize_basename,
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
@@ -14,6 +13,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+/// Stat-stability tier (10 minutes) for package cache directory measurements.
+/// Any write still invalidates immediately via `(dev, top_mtime, top_ctime)`, and
+/// `execute_collector_prune` always runs live pre-delete FD/mtime/process checks.
+const PKG_SCAN_STABLE_SECS: i64 = 600;
+
+/// Minimum size (50 MiB) for flagging leftover `.old`/`.bak` auto-updater binaries in `~/.local/bin`.
+const STALE_UPDATER_BINARY_MIN_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Inspect globally shared developer & AI tool caches.
 ///
@@ -1219,7 +1226,8 @@ fn collect_inner(
             matched_targets += 1;
         }
 
-        // Generic catch-all scanner for unlisted ~/.cache/* and ~/Library/Caches/* dirs.
+        // Generic catch-all scanner for unlisted ~/.cache/* and ~/Library/Caches/* dirs
+        // (including Squirrel.Mac `*.ShipIt`, `com.openai.codex`, and `swiftpm-testing-helper`).
         matched_targets += inspect_unlisted_caches(
             home_override,
             &mut seen_paths,
@@ -1230,6 +1238,9 @@ fn collect_inner(
             dir_cache,
             &mut items,
         );
+
+        // Stale `.old`/`.bak` auto-updater binaries in `~/.local/bin` (>= 50 MiB, report-only).
+        matched_targets += inspect_stale_local_bin_updaters(home_override, now, &mut items);
     }
 
     if scan_local_state {
@@ -1506,7 +1517,7 @@ fn inspect_cache_dir(
         &path,
         meta.dev(),
         now.timestamp(),
-        CACHE_DIR_STABLE_SECS,
+        PKG_SCAN_STABLE_SECS,
         DEFAULT_DIR_CACHE_TTL_SECS,
         dir_cache.delta,
     ) else {
@@ -1621,7 +1632,7 @@ fn inspect_shipit_updaters(
             p,
             meta.dev(),
             now.timestamp(),
-            CACHE_DIR_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -1702,7 +1713,7 @@ fn inspect_report_only_cache_dir(
         &path,
         meta.dev(),
         now.timestamp(),
-        RADAR_DIR_CACHE_STABLE_SECS,
+        PKG_SCAN_STABLE_SECS,
         RADAR_DIR_CACHE_TTL_SECS,
         dir_cache.delta,
     ) else {
@@ -1803,7 +1814,7 @@ fn inspect_untracked_xdg_caches(
             p,
             meta.dev(),
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -1946,7 +1957,7 @@ fn inspect_untracked_macos_library_caches(
             p,
             meta.dev(),
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2010,7 +2021,7 @@ fn inspect_abandoned_docker_installer(
         &path,
         meta.dev(),
         now.timestamp(),
-        RADAR_DIR_CACHE_STABLE_SECS,
+        PKG_SCAN_STABLE_SECS,
         RADAR_DIR_CACHE_TTL_SECS,
         dir_cache.delta,
     ) else {
@@ -2149,7 +2160,7 @@ fn inspect_macos_container_caches(
             caches_dir,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2377,6 +2388,7 @@ fn inspect_browser_profile_caches(
                 "~/Library/Caches/com.microsoft.edgemac",
                 "Microsoft Edge cache",
             ),
+            ("~/Library/Caches/Arc", "Arc browser cache"),
             (
                 "~/Library/Caches/company.thebrowser.Browser",
                 "Arc browser cache",
@@ -2486,7 +2498,7 @@ fn inspect_browser_profile_caches(
             p,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2570,7 +2582,7 @@ fn inspect_unlisted_caches(
         roots.push(("~/Library/Caches", mac, true));
     }
 
-    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(&str, PathBuf, bool)> = Vec::new();
     for (prefix, base, is_macos_lib) in roots {
         let Ok(entries) = std::fs::read_dir(&base) else {
             continue;
@@ -2591,20 +2603,20 @@ fn inspect_unlisted_caches(
                 && meta.is_dir()
                 && !meta.file_type().is_symlink()
             {
-                candidates.push((prefix, p));
+                candidates.push((prefix, p, is_macos_lib));
             }
         }
     }
     candidates.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let eval_one = |(prefix, p): &(&str, PathBuf)| -> Option<CollectorItem> {
+    let eval_one = |(prefix, p, is_macos_lib): &(&str, PathBuf, bool)| -> Option<CollectorItem> {
         let meta = std::fs::symlink_metadata(p).ok()?;
         let stats = measure_directory_cached_with_delta(
             dir_cache.cache,
             p,
             meta.dev(),
             now.timestamp(),
-            CACHE_DIR_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2613,6 +2625,95 @@ fn inspect_unlisted_caches(
             return None;
         }
         let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        let dir_name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        if *is_macos_lib {
+            if dir_name.ends_with(".ShipIt") {
+                return Some(CollectorItem {
+                    id: String::new(),
+                    collector: "package_caches".into(),
+                    kind: "electron_shipit_cache".into(),
+                    label: format!(
+                        "Electron/Squirrel auto-updater staging ({}) (report-only)",
+                        sanitize_basename(p)
+                    ),
+                    path: Some(p.clone()),
+                    size_bytes: stats.total_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: crate::config::CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: Squirrel.Mac/Electron auto-updater staging cache; safe to remove when app is not updating"
+                            .into(),
+                    ],
+                });
+            }
+            if dir_name == "com.openai.codex" {
+                return Some(CollectorItem {
+                    id: String::new(),
+                    collector: "package_caches".into(),
+                    kind: "codex_app_cache".into(),
+                    label: "OpenAI Codex app cache (~/Library/Caches/com.openai.codex) (report-only)"
+                        .into(),
+                    path: Some(p.clone()),
+                    size_bytes: stats.total_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: crate::config::CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: OpenAI Codex desktop app download/runtime cache; clear when Codex is closed"
+                            .into(),
+                    ],
+                });
+            }
+            if dir_name == "swiftpm-testing-helper" {
+                return Some(CollectorItem {
+                    id: String::new(),
+                    collector: "package_caches".into(),
+                    kind: "swiftpm_testing_cache".into(),
+                    label: "SwiftPM testing helper cache (~/Library/Caches/swiftpm-testing-helper) (report-only)"
+                        .into(),
+                    path: Some(p.clone()),
+                    size_bytes: stats.total_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: crate::config::CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: SwiftPM testing helper cache; safe to clear when swift/xcodebuild is idle"
+                            .into(),
+                    ],
+                });
+            }
+            if dir_name == "Arc" {
+                return Some(CollectorItem {
+                    id: String::new(),
+                    collector: "package_caches".into(),
+                    kind: "browser_profile_cache".into(),
+                    label: "Arc browser cache (~/Library/Caches/Arc) (report-only)".into(),
+                    path: Some(p.clone()),
+                    size_bytes: stats.total_bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: crate::config::CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: disposable browser cache subdir; clear via Arc settings or when Arc is closed"
+                            .into(),
+                    ],
+                });
+            }
+        }
+
         let has_cachedir_tag = stats.markers.iter().any(|m| m == "CACHEDIR.TAG")
             || p.join("CACHEDIR.TAG").is_file();
 
@@ -2689,6 +2790,84 @@ fn inspect_unlisted_caches(
     count
 }
 
+/// Scan immediate regular files in `~/.local/bin` matching `*.old` or `*.bak` `>= 50 MiB`
+/// (catches leftover auto-updater binaries like `agy.<ts>.old`), strictly report-only.
+fn inspect_stale_local_bin_updaters(
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Some(bin_dir) = resolve_cache_path("~/.local/bin", home_override) else {
+        return 0;
+    };
+    let Ok(base_meta) = std::fs::symlink_metadata(&bin_dir) else {
+        return 0;
+    };
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(&bin_dir) else {
+        return 0;
+    };
+
+    let mut found: Vec<CollectorItem> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".old") && !lower.ends_with(".bak") {
+            continue;
+        }
+        let p = entry.path();
+        if is_hard_denied_path(&p) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let alloc = meta.blocks().saturating_mul(512);
+        let size_bytes = if alloc > 0 && alloc < meta.len() {
+            alloc
+        } else {
+            meta.len()
+        };
+        if size_bytes < STALE_UPDATER_BINARY_MIN_BYTES {
+            continue;
+        }
+        let idle_hours = ((now.timestamp() - meta.mtime()).max(0) as f64) / 3600.0;
+        found.push(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "stale_updater_binary".into(),
+            label: format!(
+                "Stale auto-updater binary ~/.local/bin/{} (report-only)",
+                sanitize_basename(&p)
+            ),
+            path: Some(p),
+            size_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: leftover .old/.bak binary from an auto-updater; verify active binary works and remove manually"
+                    .into(),
+            ],
+        });
+    }
+
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    let count = found.len();
+    out.extend(found);
+    count
+}
+
 /// Catch-all scanner for oversized (`>= 512 MiB`) immediate subdirectories of `~/.local/state/`,
 /// skipping `wsgc` and hard-denied paths. Strictly report-only.
 fn inspect_oversized_local_state(
@@ -2730,7 +2909,7 @@ fn inspect_oversized_local_state(
             p,
             meta.dev(),
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2857,7 +3036,7 @@ fn inspect_old_rustup_toolchains(
             p,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -2987,7 +3166,7 @@ fn inspect_homebrew_old_versions_report_only(
             path,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -3127,7 +3306,7 @@ fn inspect_homebrew_old_versions(
             path,
             *dev,
             now.timestamp(),
-            CACHE_DIR_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -3271,7 +3450,7 @@ fn measure_superseded_dirs(
             path,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -3980,7 +4159,7 @@ fn inspect_idle_conda_mamba_envs(
             env_dir,
             *dev,
             now.timestamp(),
-            RADAR_DIR_CACHE_STABLE_SECS,
+            PKG_SCAN_STABLE_SECS,
             RADAR_DIR_CACHE_TTL_SECS,
             dir_cache.delta,
         )
@@ -4188,7 +4367,7 @@ fn inspect_go_mod_download_cache(
         &path,
         meta.dev(),
         now.timestamp(),
-        RADAR_DIR_CACHE_STABLE_SECS,
+        PKG_SCAN_STABLE_SECS,
         RADAR_DIR_CACHE_TTL_SECS,
         dir_cache.delta,
     ) else {
@@ -5260,5 +5439,139 @@ mod tests {
                 .iter()
                 .any(|i| i.kind == "old_runtime_versions" || i.kind == "go_mod_download_cache")
         );
+    }
+
+    #[test]
+    fn detector_5_surfaces_shipit_named_app_caches_stale_local_bin_and_uses_10m_stability() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let state_dir = tmp.path().join("state");
+        let now = Utc::now();
+        // 15 minutes idle (900s >= 600s PKG_SCAN_STABLE_SECS, < 24h CACHE_DIR_STABLE_SECS)
+        let idle_15m_ts = (now - chrono::Duration::minutes(15)).timestamp();
+
+        let make_sparse = |rel: &str, size_mib: u64, mtime: i64| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(size_mib * 1024 * 1024).unwrap();
+            set_mtime_secs(&p, mtime);
+            set_mtime_secs(p.parent().unwrap(), mtime);
+        };
+
+        // 1. Squirrel.Mac *.ShipIt cache
+        make_sparse("Library/Caches/com.t3code.app.ShipIt/update.zip", 5, idle_15m_ts);
+        // 2. Named macOS app caches: Arc, com.openai.codex, swiftpm-testing-helper
+        make_sparse("Library/Caches/Arc/cache.bin", 4, idle_15m_ts);
+        make_sparse("Library/Caches/com.openai.codex/runtime.bin", 6, idle_15m_ts);
+        make_sparse("Library/Caches/swiftpm-testing-helper/test.bin", 3, idle_15m_ts);
+        // 3. Stale .old/.bak binaries in ~/.local/bin (>= 50 MiB reported; < 50 MiB or normal skipped!)
+        make_sparse(".local/bin/agy.1798182821512017400.old", 80, idle_15m_ts);
+        make_sparse(".local/bin/cli.bak", 60, idle_15m_ts);
+        make_sparse(".local/bin/small.old", 10, idle_15m_ts);
+        make_sparse(".local/bin/agy", 80, idle_15m_ts);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        // Legacy host policy without explicit shipit_updaters/arc_cache/codex_app_cache/swiftpm targets:
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec![],
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(
+            &cfg,
+            home,
+            now,
+            &idle_proc_snap(),
+            Some(&cache),
+            &mut next_id,
+        );
+        assert!(rep.ok);
+
+        // Verify exact kinds, labels, strictly report-only invariants, and ZERO double-counting in `unlisted_cache`!
+        let shipit = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "electron_shipit_cache")
+            .expect("missing electron_shipit_cache");
+        assert!(shipit.label.contains("Electron/Squirrel auto-updater staging (com.t3code.app.ShipIt) (report-only)"));
+        assert!(!shipit.eligible);
+        assert_eq!(shipit.action, CollectorAction::Report);
+        assert!(matches!(shipit.prune_op, CollectorPruneOp::None));
+
+        let arc = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "browser_profile_cache" && i.path.as_ref().is_some_and(|p| p.ends_with("Library/Caches/Arc")))
+            .expect("missing Arc browser_profile_cache");
+        assert!(!arc.eligible);
+        assert_eq!(arc.action, CollectorAction::Report);
+
+        let codex = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "codex_app_cache")
+            .expect("missing codex_app_cache");
+        assert!(!codex.eligible);
+        assert_eq!(codex.action, CollectorAction::Report);
+        assert!(matches!(codex.prune_op, CollectorPruneOp::None));
+
+        let swiftpm = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "swiftpm_testing_cache")
+            .expect("missing swiftpm_testing_cache");
+        assert!(!swiftpm.eligible);
+        assert_eq!(swiftpm.action, CollectorAction::Report);
+        assert!(matches!(swiftpm.prune_op, CollectorPruneOp::None));
+
+        // NONE of those 4 should be double-counted as `unlisted_cache`!
+        assert!(
+            !rep.items.iter().any(|i| i.kind == "unlisted_cache"),
+            "named/ShipIt caches must never double-count as unlisted_cache: {:?}",
+            rep.items
+        );
+
+        // Exactly 2 stale updater binaries (>= 50 MiB .old & .bak ONLY)!
+        let stale_bins: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "stale_updater_binary")
+            .collect();
+        assert_eq!(stale_bins.len(), 2, "got stale_bins: {:?}", stale_bins);
+        assert!(stale_bins.iter().any(|i| i.label.contains("agy.1798182821512017400.old")));
+        assert!(stale_bins.iter().any(|i| i.label.contains("cli.bak")));
+        for b in &stale_bins {
+            assert!(!b.eligible);
+            assert_eq!(b.action, CollectorAction::Report);
+            assert!(matches!(b.prune_op, CollectorPruneOp::None));
+            assert_eq!(b.reclaimable_bytes, 0);
+        }
+
+        // Speedup #5 verification: even WITHOUT FsChangeDelta, a second scan 15 minutes after mtime
+        // hits DirSizeCache for ALL 4 cache dirs thanks to PKG_SCAN_STABLE_SECS (600s)!
+        let (hits_before, misses_before) = cache.stats();
+        let mut next_id2 = 1;
+        let rep_warm = collect_with_cache_in_home(
+            &cfg,
+            home,
+            now + chrono::Duration::seconds(30),
+            &idle_proc_snap(),
+            Some(&cache),
+            &mut next_id2,
+        );
+        let (hits_after, misses_after) = cache.stats();
+        assert_eq!(rep_warm.items.len(), rep.items.len());
+        assert_eq!(
+            hits_after - hits_before,
+            4,
+            "all 4 dirs idle 15m (>= 10m PKG_SCAN_STABLE_SECS) must hit DirSizeCache without delta"
+        );
+        assert_eq!(misses_after, misses_before);
     }
 }

@@ -46,14 +46,14 @@ impl ProcessSnapshot {
         let (tmux_paths, docker_mounts, running_comms, (proc_ok, proc_paths, proc_path_comms)) =
             std::thread::scope(|s| {
                 let h_docker = s.spawn(collect_container_bind_mounts);
-                let (ok, user_pid_dirs, mut running_comms) = scan_linux_proc_entries(true);
+                let (ok, user_pids, mut running_comms) = scan_linux_proc_entries(true);
                 if !ok {
                     running_comms = collect_running_process_names();
                 }
                 let h_tmux =
                     should_query_tmux(&running_comms).then(|| s.spawn(collect_tmux_pane_paths));
                 let proc_paths = if ok {
-                    collect_linux_user_pid_paths(&user_pid_dirs)
+                    collect_linux_user_pid_paths(&user_pids)
                 } else {
                     Vec::new()
                 };
@@ -921,96 +921,281 @@ pub fn is_uv_mutator_active() -> bool {
     }
 }
 
-/// Single-pass `/proc` scan on Linux: checks `meta.uid()` FIRST so root/other-UID
-/// processes ONLY read `/proc/<pid>/comm` (for `running_comms`) and skip `/proc/<pid>/cwd`,
-/// `/proc/<pid>/fd`, and `/proc/<pid>/exe` (eliminating hundreds of `EACCES` syscalls).
+/// Zero-allocation filter for Linux `/proc/<pid>/{cwd,exe,fd/*}` symlink targets.
+/// Immediately rejects non-path targets (`socket:[...]`, `pipe:[...]`, `anon_inode:[...]`,
+/// `memfd:...`) whose first byte is not `b'/'`, root `/`, and standard non-workspace system
+/// prefixes BEFORE allocating a `PathBuf` or `OsString`.
+#[cfg(any(target_os = "linux", test))]
+fn is_interesting_linux_proc_target(raw: &[u8]) -> bool {
+    if raw.first().copied() != Some(b'/') || raw == b"/" {
+        return false;
+    }
+    const SKIP_PREFIXES: &[&[u8]] = &[
+        b"/dev/",
+        b"/proc/",
+        b"/sys/",
+        b"/nix/store/",
+        b"/usr/",
+        b"/lib/",
+        b"/lib64/",
+        b"/etc/",
+    ];
+    !SKIP_PREFIXES.iter().any(|p| raw.starts_with(p))
+        && raw != b"/dev"
+        && raw != b"/proc"
+        && raw != b"/sys"
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ascii_pid(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(val)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_proc_subpath(buf: &mut [u8; 128], pid: u32, suffix: &[u8]) -> usize {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(&mut cur, "/proc/{}", pid);
+    let _ = cur.write_all(suffix);
+    let _ = cur.write_all(&[0]);
+    cur.position() as usize
+}
+
+/// Read a symlink via `libc::readlink` directly into a caller-supplied stack `[u8; 4096]`
+/// buffer, allocating a `PathBuf` ONLY when the raw target passes `is_interesting_linux_proc_target`.
+#[cfg(any(target_os = "linux", test))]
+fn readlink_filtered_stack(cpath: &[u8], link_buf: &mut [u8; 4096]) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    debug_assert!(cpath.last() == Some(&0));
+    let n = unsafe {
+        libc::readlink(
+            cpath.as_ptr().cast::<libc::c_char>(),
+            link_buf.as_mut_ptr().cast::<libc::c_char>(),
+            link_buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let len = (n as usize).min(link_buf.len());
+    let slice = &link_buf[..len];
+    if !is_interesting_linux_proc_target(slice) {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(slice)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct DirGuard(*mut libc::DIR);
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+/// Scan a directory of symlinks (e.g. `/proc/<pid>/fd`) with `libc::opendir`, `libc::readdir`,
+/// and `libc::readlink` into a stack `[u8; 4096]` buffer, performing zero heap allocations for
+/// `socket:`, `pipe:`, `anon_inode:`, `memfd:`, and non-workspace system paths.
+#[cfg(any(target_os = "linux", test))]
+fn scan_fd_dir_symlinks(dir_cpath: &[u8], link_buf: &mut [u8; 4096], out: &mut Vec<PathBuf>) {
+    use std::ffi::CStr;
+
+    let dirp = unsafe { libc::opendir(dir_cpath.as_ptr().cast::<libc::c_char>()) };
+    if dirp.is_null() {
+        return;
+    }
+    let _guard = DirGuard(dirp);
+
+    let dir_bytes = dir_cpath.strip_suffix(&[0]).unwrap_or(dir_cpath);
+    let mut entry_path = [0u8; 512];
+    if dir_bytes.len() + 2 >= entry_path.len() {
+        return;
+    }
+    entry_path[..dir_bytes.len()].copy_from_slice(dir_bytes);
+    entry_path[dir_bytes.len()] = b'/';
+    let prefix_len = dir_bytes.len() + 1;
+
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+        if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let total = prefix_len + name_bytes.len() + 1;
+        if total > entry_path.len() {
+            continue;
+        }
+        entry_path[prefix_len..prefix_len + name_bytes.len()].copy_from_slice(name_bytes);
+        entry_path[prefix_len + name_bytes.len()] = 0;
+        if let Some(p) = readlink_filtered_stack(&entry_path[..total], link_buf) {
+            out.push(p);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn scan_linux_proc_entries(collect_comms: bool) -> (bool, Vec<PathBuf>, HashSet<String>) {
-    use std::os::unix::fs::MetadataExt;
+fn read_linux_proc_comm(pid: u32) -> Option<String> {
+    let mut path_buf = [0u8; 128];
+    let _ = format_proc_subpath(&mut path_buf, pid, b"/comm");
+    let fd = unsafe {
+        libc::open(
+            path_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    unsafe {
+        libc::close(fd);
+    }
+    if n <= 0 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// Parallel `/proc` PID discovery on Linux: enumerates numeric PIDs first, then inspects
+/// `stat(2)` UID ownership and `/proc/<pid>/comm` in parallel via Rayon so root/other-UID
+/// processes ONLY contribute to `running_comms` and skip `/proc/<pid>/{cwd,exe,fd}`
+/// (eliminating hundreds of `EACCES` syscalls).
+#[cfg(target_os = "linux")]
+fn scan_linux_proc_entries(collect_comms: bool) -> (bool, Vec<u32>, HashSet<String>) {
+    use jwalk::rayon::prelude::*;
+    use std::os::unix::ffi::OsStrExt;
 
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return (false, Vec::new(), HashSet::new());
     };
-    let my_uid = unsafe { libc::geteuid() };
-    let mut user_pid_dirs = Vec::new();
-    let mut running_comms = HashSet::new();
-
+    let mut all_pids: Vec<u32> = Vec::with_capacity(256);
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let pid_dir = entry.path();
-        let Ok(meta) = std::fs::metadata(&pid_dir) else {
-            continue;
-        };
-        if collect_comms
-            && let Ok(raw_comm) = std::fs::read_to_string(pid_dir.join("comm"))
-        {
-            let trimmed = raw_comm.trim();
-            if !trimmed.is_empty() {
-                running_comms.insert(trimmed.to_ascii_lowercase());
-            }
-        }
-        if meta.uid() == my_uid {
-            user_pid_dirs.push(pid_dir);
+        if let Some(pid) = parse_ascii_pid(entry.file_name().as_bytes()) {
+            all_pids.push(pid);
         }
     }
 
-    (true, user_pid_dirs, running_comms)
+    let my_uid = unsafe { libc::geteuid() };
+    let inspect_meta = |pid: u32| -> (Option<u32>, Option<String>) {
+        let mut path_buf = [0u8; 128];
+        let _ = format_proc_subpath(&mut path_buf, pid, b"");
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(path_buf.as_ptr().cast::<libc::c_char>(), &mut st) } != 0 {
+            return (None, None);
+        }
+        let comm = if collect_comms {
+            read_linux_proc_comm(pid)
+        } else {
+            None
+        };
+        let user_pid = (st.st_uid == my_uid).then_some(pid);
+        (user_pid, comm)
+    };
+
+    let results: Vec<(Option<u32>, Option<String>)> = if all_pids.len() > 16 {
+        all_pids.par_iter().copied().map(inspect_meta).collect()
+    } else {
+        all_pids.iter().copied().map(inspect_meta).collect()
+    };
+
+    let mut user_pids = Vec::new();
+    let mut running_comms = HashSet::new();
+    for (user_pid, comm) in results {
+        if let Some(p) = user_pid {
+            user_pids.push(p);
+        }
+        if let Some(c) = comm {
+            running_comms.insert(c);
+        }
+    }
+    user_pids.sort_unstable();
+    (true, user_pids, running_comms)
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_linux_pid_dir(pid_dir: &Path) -> Vec<PathBuf> {
+fn inspect_linux_pid(pid: u32, link_buf: &mut [u8; 4096]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd")) {
+    let mut path_buf = [0u8; 128];
+
+    // 1. /proc/<pid>/cwd
+    let n = format_proc_subpath(&mut path_buf, pid, b"/cwd");
+    if let Some(cwd) = readlink_filtered_stack(&path_buf[..n], link_buf) {
         out.push(cwd);
     }
-    if let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) {
-        for fd in fds.flatten() {
-            if let Ok(target) = std::fs::read_link(fd.path())
-                && target.is_absolute()
-            {
-                out.push(target);
-            }
-        }
+
+    // 2. /proc/<pid>/exe
+    let n = format_proc_subpath(&mut path_buf, pid, b"/exe");
+    if let Some(exe) = readlink_filtered_stack(&path_buf[..n], link_buf) {
+        out.push(exe);
     }
+
+    // 3. /proc/<pid>/fd/*
+    let n = format_proc_subpath(&mut path_buf, pid, b"/fd");
+    scan_fd_dir_symlinks(&path_buf[..n], link_buf, &mut out);
+
     out
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_user_pid_paths(user_pid_dirs: &[PathBuf]) -> Vec<PathBuf> {
+fn collect_linux_user_pid_paths(user_pids: &[u32]) -> Vec<PathBuf> {
     use jwalk::rayon::prelude::*;
 
-    let per_pid: Vec<Vec<PathBuf>> = if user_pid_dirs.len() > 16 {
-        user_pid_dirs
+    let per_pid: Vec<Vec<PathBuf>> = if user_pids.len() > 4 {
+        user_pids
             .par_iter()
-            .map(|p| inspect_linux_pid_dir(p))
+            .copied()
+            .map_init(|| [0u8; 4096], |link_buf, pid| inspect_linux_pid(pid, link_buf))
             .collect()
     } else {
-        user_pid_dirs
+        let mut link_buf = [0u8; 4096];
+        user_pids
             .iter()
-            .map(|p| inspect_linux_pid_dir(p))
+            .copied()
+            .map(|pid| inspect_linux_pid(pid, &mut link_buf))
             .collect()
     };
 
-    let mut set = HashSet::new();
-    for paths in per_pid {
-        for p in paths {
-            set.insert(p);
-        }
-    }
-    set.into_iter().collect()
+    let mut paths: Vec<PathBuf> = per_pid.into_iter().flatten().collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 #[cfg(target_os = "linux")]
 fn collect_linux_proc_paths() -> (bool, Vec<PathBuf>) {
-    let (ok, user_pid_dirs, _) = scan_linux_proc_entries(false);
+    let (ok, user_pids, _) = scan_linux_proc_entries(false);
     if !ok {
         return (false, Vec::new());
     }
-    (true, collect_linux_user_pid_paths(&user_pid_dirs))
+    (true, collect_linux_user_pid_paths(&user_pids))
 }
 
 fn is_tmux_running_comm(running_comms: &HashSet<String>) -> bool {
@@ -1053,11 +1238,14 @@ fn collect_tmux_pane_paths() -> Vec<PathBuf> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    let mut out: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| canonical_or_raw(Path::new(l.trim())))
-        .collect()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn has_docker_socket() -> bool {
@@ -1137,11 +1325,10 @@ fn collect_container_bind_mounts() -> Vec<PathBuf> {
         (docker_mounts, podman_mounts)
     });
 
-    let mut mounts = HashSet::new();
-    for m in docker_mounts.into_iter().chain(podman_mounts) {
-        mounts.insert(m);
-    }
-    mounts.into_iter().collect()
+    let mut mounts: Vec<PathBuf> = docker_mounts.into_iter().chain(podman_mounts).collect();
+    mounts.sort();
+    mounts.dedup();
+    mounts
 }
 
 fn collect_running_process_names() -> HashSet<String> {
@@ -1321,5 +1508,72 @@ mod tests {
         assert!(is_tmux_running_comm(&HashSet::from([
             "tmux: server".to_string()
         ])));
+    }
+
+    #[test]
+    fn linux_proc_zero_alloc_readlink_skips_non_files_and_system_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        // Pure target filter checks.
+        assert!(!is_interesting_linux_proc_target(b""));
+        assert!(!is_interesting_linux_proc_target(b"/"));
+        assert!(!is_interesting_linux_proc_target(b"socket:[123456]"));
+        assert!(!is_interesting_linux_proc_target(b"pipe:[654321]"));
+        assert!(!is_interesting_linux_proc_target(b"anon_inode:[eventpoll]"));
+        assert!(!is_interesting_linux_proc_target(b"memfd:wayland-cursor"));
+        assert!(!is_interesting_linux_proc_target(b"/dev/null"));
+        assert!(!is_interesting_linux_proc_target(b"/dev/pts/3"));
+        assert!(!is_interesting_linux_proc_target(b"/proc/1234/fd/5"));
+        assert!(!is_interesting_linux_proc_target(b"/sys/fs/cgroup/user.slice"));
+        assert!(!is_interesting_linux_proc_target(b"/nix/store/abc-glibc/lib/libc.so.6"));
+        assert!(!is_interesting_linux_proc_target(b"/usr/bin/env"));
+        assert!(!is_interesting_linux_proc_target(b"/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(!is_interesting_linux_proc_target(b"/lib64/ld-linux-x86-64.so.2"));
+        assert!(!is_interesting_linux_proc_target(b"/etc/ld.so.cache"));
+
+        // Workspace, tmp, share, and Nix build sandboxes MUST pass!
+        assert!(is_interesting_linux_proc_target(b"/home/moritz/dev/proj/target/debug/app"));
+        assert!(is_interesting_linux_proc_target(b"/srv/share/corpus/wave.vcd"));
+        assert!(is_interesting_linux_proc_target(b"/tmp/pytest-run/file.txt"));
+        assert!(is_interesting_linux_proc_target(b"/nix/var/nix/builds/nix-123/src"));
+
+        assert_eq!(parse_ascii_pid(b"12345"), Some(12345));
+        assert_eq!(parse_ascii_pid(b"self"), None);
+        assert_eq!(parse_ascii_pid(b""), None);
+
+        let mut pbuf = [0u8; 128];
+        let n = format_proc_subpath(&mut pbuf, 4242, b"/fd");
+        assert_eq!(&pbuf[..n], b"/proc/4242/fd\0");
+
+        // Exercise real POSIX opendir/readdir + libc::readlink stack-buffer path on a mock fd dir!
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fd_dir = tmp.path().join("fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        symlink("socket:[99999]", fd_dir.join("0")).unwrap();
+        symlink("pipe:[88888]", fd_dir.join("1")).unwrap();
+        symlink("anon_inode:[eventfd]", fd_dir.join("2")).unwrap();
+        symlink("memfd:test", fd_dir.join("3")).unwrap();
+        symlink("/dev/null", fd_dir.join("4")).unwrap();
+        symlink("/nix/store/abc-foo/bin/bar", fd_dir.join("5")).unwrap();
+        symlink("/usr/lib/libfoo.so", fd_dir.join("6")).unwrap();
+        symlink("/lib64/ld.so", fd_dir.join("7")).unwrap();
+        symlink("/etc/passwd", fd_dir.join("8")).unwrap();
+        symlink("/home/dev/project/target/out.o", fd_dir.join("9")).unwrap();
+        symlink("/srv/share/sim/run.log", fd_dir.join("10")).unwrap();
+
+        let mut dir_cpath = fd_dir.as_os_str().as_bytes().to_vec();
+        dir_cpath.push(0);
+        let mut link_buf = [0u8; 4096];
+        let mut found = Vec::new();
+        scan_fd_dir_symlinks(&dir_cpath, &mut link_buf, &mut found);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("/home/dev/project/target/out.o"),
+                PathBuf::from("/srv/share/sim/run.log"),
+            ]
+        );
     }
 }
