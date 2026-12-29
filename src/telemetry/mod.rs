@@ -221,6 +221,41 @@ pub fn render_prometheus(policy: &Policy, plan: &Plan) -> String {
             "wsgc_provenance_pending_nudges {}\n",
             p.nudges.len()
         ));
+
+        out.push_str(
+            "# HELP wsgc_volume_burn_bytes_per_hour Rolling disk free-space burn rate in bytes per hour.\n",
+        );
+        out.push_str("# TYPE wsgc_volume_burn_bytes_per_hour gauge\n");
+        out.push_str(&format!(
+            "wsgc_volume_burn_bytes_per_hour {:.0}\n",
+            p.volume_burn_bytes_per_hour.max(0.0)
+        ));
+
+        if let Some(htf) = p.projected_hours_to_full {
+            out.push_str(
+                "# HELP wsgc_projected_hours_to_full Projected hours until disk exhaustion at the rolling burn rate.\n",
+            );
+            out.push_str("# TYPE wsgc_projected_hours_to_full gauge\n");
+            out.push_str(&format!("wsgc_projected_hours_to_full {:.2}\n", htf.max(0.0)));
+        }
+
+        out.push_str(
+            "# HELP wsgc_provenance_file_storms Number of directories triggering file-count storm alerts.\n",
+        );
+        out.push_str("# TYPE wsgc_provenance_file_storms gauge\n");
+        out.push_str(&format!(
+            "wsgc_provenance_file_storms {}\n",
+            p.file_storms.len()
+        ));
+
+        out.push_str(
+            "# HELP wsgc_live_writer_alerts Number of live heavy disk-writing process trees traced to agents.\n",
+        );
+        out.push_str("# TYPE wsgc_live_writer_alerts gauge\n");
+        out.push_str(&format!(
+            "wsgc_live_writer_alerts {}\n",
+            p.live_writers.len()
+        ));
     }
 
     out

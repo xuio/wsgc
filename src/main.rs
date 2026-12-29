@@ -72,6 +72,11 @@ enum Commands {
         #[command(subcommand)]
         action: HooksCmd,
     },
+    /// Fast (<1s, zero disk walk) runaway-writer watchdog: traces live heavy disk writers back to the responsible agent/thread
+    WatchWriters {
+        #[arg(long)]
+        json: bool,
+    },
     /// Explain every safety verdict and block reason for a candidate, collector, or radar ID
     Explain {
         candidate_id: String,
@@ -309,6 +314,45 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                         Ok(ExitCode::SUCCESS)
                     }
                 },
+                Commands::WatchWriters { json } => {
+                    let rep = provenance::watch_live_writers(&policy)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        let eta = rep
+                            .projected_hours_to_full
+                            .map(|h| format!("{:.1}h to full at {}/h", h, explain::format_bytes(rep.volume_burn_bytes_per_hour as u64)))
+                            .unwrap_or_else(|| "steady".into());
+                        println!(
+                            "wsgc watch-writers on {} (free={}, burn={})",
+                            rep.host,
+                            explain::format_bytes(rep.min_free_bytes),
+                            eta
+                        );
+                        if rep.live_writers.is_empty() {
+                            println!("  No runaway live disk writers detected above threshold.");
+                        } else {
+                            for lw in &rep.live_writers {
+                                println!(
+                                    "  +{:>9} ({}/h)  agent={:<15}  thread={}  chain=[{}]  {}",
+                                    explain::format_bytes(lw.delta_write_bytes),
+                                    explain::format_bytes(lw.write_bytes_per_hour as u64),
+                                    lw.agent,
+                                    lw.thread_id.as_deref().unwrap_or("-"),
+                                    lw.ancestor_chain.join("<-"),
+                                    lw.target_path.display()
+                                );
+                            }
+                        }
+                        if !rep.nudges.is_empty() {
+                            println!("  Evaluated Nudges ({}):", rep.nudges.len());
+                            for n in &rep.nudges {
+                                println!("    [{}|{}] {}", n.status, n.urgency, n.message);
+                            }
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
                 Commands::SelfTag {
                     path,
                     reason,

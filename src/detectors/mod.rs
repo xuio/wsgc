@@ -3,6 +3,7 @@ pub mod git;
 pub mod lease;
 pub mod process;
 pub mod t3;
+pub mod writers;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

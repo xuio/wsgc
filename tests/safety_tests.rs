@@ -370,6 +370,7 @@ fn external_fsq_queue_protects_active_job_dirs_and_fails_closed_when_missing() {
             timing_status_cmd: Vec::new(),
             protected_roots: vec!["spice".into()],
             min_idle_hours_between_jobs: 48,
+            notify_thread_id: None,
         },
     );
 
@@ -998,4 +999,51 @@ fn hooks_status_and_snippets_are_read_only() {
     assert!(snippets.contains("WSGC_HOOK_DISABLE"));
     assert!(snippets.contains("hook-check --cwd"));
     assert!(snippets.contains("self-tag --path"));
+}
+
+#[test]
+fn file_count_storm_triggers_targeted_high_urgency_nudge() {
+    let tmp = TempDir::new().unwrap();
+    let ai_proj = tmp.path().join("projects/sim-repo");
+    let ai_target = ai_proj.join(".codex-worktrees/storm-lane/target");
+    std::fs::create_dir_all(&ai_target).unwrap();
+    std::fs::write(
+        ai_proj.join(".codex-worktrees/storm-lane/Cargo.toml"),
+        "[package]\nname = \"storm\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ai_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(ai_target.join("init.bin"), b"0").unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.provenance.enabled = true;
+    policy.provenance.file_storm_delta = 15; // Low threshold for fast unit test
+    policy.provenance.growth_alert_mib = 500;
+    policy.provenance.thread_soft_quota_gib = 100;
+    policy.provenance.nudge_mode = wsgc::config::NudgeMode::DryRun;
+
+    // Baseline scan
+    let p1 = build_plan(&policy).unwrap();
+    assert!(p1.provenance.file_storms.is_empty());
+
+    // Create 25 tiny files (negligible bytes, huge file count!) -> MUST fire file_count_storm!
+    for i in 0..25 {
+        std::fs::write(ai_target.join(format!("tiny_{:03}.tmp", i)), b"x").unwrap();
+    }
+    let p2 = build_plan(&policy).unwrap();
+    assert_eq!(p2.provenance.file_storms.len(), 1);
+    assert!(p2.provenance.file_storms[0].delta_files >= 25);
+    assert_eq!(p2.provenance.nudges.len(), 1);
+    assert_eq!(p2.provenance.nudges[0].trigger, "file_count_storm");
+    assert_eq!(p2.provenance.nudges[0].urgency, "high");
+    assert!(p2.provenance.nudges[0].dry_run);
+    assert_eq!(p2.provenance.nudges[0].agent.as_deref(), Some("codex"));
+
+    let prom = render_prometheus(&policy, &p2);
+    assert!(prom.contains("wsgc_provenance_file_storms 1"));
+    assert!(prom.contains("wsgc_volume_burn_bytes_per_hour"));
 }

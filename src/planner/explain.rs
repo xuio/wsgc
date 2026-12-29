@@ -150,6 +150,17 @@ pub fn render_plan_summary(plan: &Plan) -> String {
             format_bytes(p.settled_leftover_bytes),
             format_bytes(p.agent_tagged_bytes)
         ));
+        if p.volume_burn_bytes_per_hour > 0.0 {
+            let eta = p
+                .projected_hours_to_full
+                .map(|h| format!("{:.1}h to full", h))
+                .unwrap_or_else(|| "n/a".into());
+            out.push_str(&format!(
+                "  volume_burn_rate: {}/h ({})\n",
+                format_bytes(p.volume_burn_bytes_per_hour as u64),
+                eta
+            ));
+        }
         if !p.growth_spikes.is_empty() {
             out.push_str(&format!("  Growth Spikes ({}):\n", p.growth_spikes.len()));
             for g in p.growth_spikes.iter().take(10) {
@@ -162,12 +173,38 @@ pub fn render_plan_summary(plan: &Plan) -> String {
                 ));
             }
         }
+        if !p.file_storms.is_empty() {
+            out.push_str(&format!("  File-Count Storms ({}):\n", p.file_storms.len()));
+            for fs in p.file_storms.iter().take(10) {
+                out.push_str(&format!(
+                    "    +{:>7} files ({:>7} total)  {:14}  {}\n",
+                    fs.delta_files.max(0),
+                    fs.latest_files,
+                    fs.agent.as_deref().unwrap_or("-"),
+                    fs.path.display()
+                ));
+            }
+        }
+        if !p.live_writers.is_empty() {
+            out.push_str(&format!("  Traced Live Heavy Writers ({}):\n", p.live_writers.len()));
+            for lw in p.live_writers.iter().take(10) {
+                out.push_str(&format!(
+                    "    +{:>9} ({}/h)  agent={:<15}  chain=[{}]  {}\n",
+                    format_bytes(lw.delta_write_bytes),
+                    format_bytes(lw.write_bytes_per_hour as u64),
+                    lw.agent,
+                    lw.ancestor_chain.join("<-"),
+                    lw.target_path.display()
+                ));
+            }
+        }
         if !p.nudges.is_empty() {
             out.push_str(&format!("  Agent Nudges ({}):\n", p.nudges.len()));
             for n in p.nudges.iter().take(10) {
                 out.push_str(&format!(
-                    "    [{}] {:18}  {:>10}  agent={:<14}  {}\n",
+                    "    [{}|{}] {:24}  {:>10}  agent={:<14}  {}\n",
                     n.status,
+                    n.urgency,
                     n.trigger,
                     format_bytes(n.size_bytes),
                     n.agent.as_deref().unwrap_or("-"),

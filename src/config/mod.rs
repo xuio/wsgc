@@ -537,6 +537,18 @@ pub struct ProvenanceConfig {
     pub nudge_mode: NudgeMode,
     #[serde(default = "default_nudge_cooldown_hours")]
     pub nudge_cooldown_hours: u64,
+    /// Alert responsible agents when rolling volume burn rate projects exhaustion within this many hours.
+    #[serde(default = "default_exhaustion_alert_hours")]
+    pub exhaustion_alert_hours: f64,
+    /// Alert when a single directory gains >= this many new files between snapshots (file-count storm).
+    #[serde(default = "default_file_storm_delta")]
+    pub file_storm_delta: u64,
+    /// Alert when an AI/scratch directory accumulates >= this many total files (inode bomb).
+    #[serde(default = "default_file_storm_total")]
+    pub file_storm_total: u64,
+    /// Alert when a live process tree writes >= this many MiB between samples (`watch-writers` / `run`).
+    #[serde(default = "default_live_write_alert_mib")]
+    pub live_write_alert_mib: u64,
 }
 
 impl Default for ProvenanceConfig {
@@ -549,8 +561,28 @@ impl Default for ProvenanceConfig {
             settled_leftover_gib: default_settled_leftover_gib(),
             nudge_mode: NudgeMode::DryRun,
             nudge_cooldown_hours: default_nudge_cooldown_hours(),
+            exhaustion_alert_hours: default_exhaustion_alert_hours(),
+            file_storm_delta: default_file_storm_delta(),
+            file_storm_total: default_file_storm_total(),
+            live_write_alert_mib: default_live_write_alert_mib(),
         }
     }
+}
+
+fn default_exhaustion_alert_hours() -> f64 {
+    6.0
+}
+
+fn default_file_storm_delta() -> u64 {
+    5000
+}
+
+fn default_file_storm_total() -> u64 {
+    50000
+}
+
+fn default_live_write_alert_mib() -> u64 {
+    1024
 }
 
 fn default_max_snapshots() -> usize {
@@ -789,6 +821,10 @@ pub struct ExternalQueueConfig {
     pub protected_roots: Vec<String>,
     #[serde(default = "default_queue_idle")]
     pub min_idle_hours_between_jobs: u64,
+    /// Optional originating coordinator T3 thread ID for routing disk-exhaustion / runaway-write alerts
+    /// from remote queue jobs back to the owning thread (only used when `nudge_mode = "notify"`).
+    #[serde(default)]
+    pub notify_thread_id: Option<String>,
 }
 
 fn default_queue_idle() -> u64 {
