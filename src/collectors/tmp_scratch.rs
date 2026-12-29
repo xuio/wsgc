@@ -11,7 +11,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +49,10 @@ const TMP_CACHE_PRUNE_SECS: i64 = 7 * 86_400;
 
 /// Maximum cache TTL (6 hours) for kernel-clean whole-root snapshots in `tmp_root_snapshots`.
 const TMP_ROOT_SNAPSHOT_TTL_SECS: i64 = 6 * 3_600;
+
+/// Maximum number of dirty immediate children under a clean temp root before Fast Path A2
+/// falls back to the normal bulk scan.
+const TMP_PARTIAL_DELTA_MAX_DIRTY_CHILDREN: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct CachedTmpDirRow {
@@ -453,6 +457,202 @@ pub fn collect_with_delta(
     is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_inner(
+        cfg,
+        state_dir,
+        now,
+        t3_snap,
+        proc_snap,
+        is_subtree_clean,
+        None,
+        next_id,
+    )
+}
+
+/// Kernel-delta-aware temp/scratch collector accepting the full `FsChangeDelta`.
+///
+/// Enables all three delta fast paths:
+/// - **Fast path A (whole temp root clean)**: skips enumerating all temp entries completely.
+/// - **Fast path A2 (root dir itself clean, <=256 dirty immediate children)**: re-measures ONLY
+///   the dirty immediate children under `resolved_dir`, patches `tmp_root_snapshots`, and skips
+///   enumerating hundreds of thousands of clean siblings in `$TMPDIR`.
+/// - **Fast path B (root dir itself dirty)**: bulk-enumerates root and reuses cached clean subdirs.
+pub fn collect_with_fs_delta(
+    cfg: &TmpScratchCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    if let Some(d) = delta.filter(|d| d.available) {
+        let clean_fn = |p: &Path| d.is_subtree_clean(p) && !d.requires_meta_check_for(p);
+        collect_inner(
+            cfg,
+            state_dir,
+            now,
+            t3_snap,
+            proc_snap,
+            Some(&clean_fn),
+            Some(d),
+            next_id,
+        )
+    } else {
+        collect_inner(cfg, state_dir, now, t3_snap, proc_snap, None, None, next_id)
+    }
+}
+
+struct PartialDirtyChildOutcome {
+    path_key: String,
+    item: Option<CachedTmpRootItem>,
+    dir_upsert: Option<TmpDirUpsertRow>,
+    measured_dir: bool,
+}
+
+fn collect_dirty_immediate_children(
+    resolved_dir: &Path,
+    delta: &crate::fs::fsevents::FsChangeDelta,
+) -> Vec<PathBuf> {
+    let norm_root = crate::fs::fsevents::normalize_event_path(resolved_dir);
+    let mut seen: HashSet<std::ffi::OsString> = HashSet::new();
+    let mut children: Vec<PathBuf> = Vec::new();
+
+    for dp in delta
+        .dirty_dirs
+        .iter()
+        .chain(delta.must_rescan_subtrees.iter())
+    {
+        let norm_dp = crate::fs::fsevents::normalize_event_path(dp);
+        if let Ok(rel) = norm_dp.strip_prefix(&norm_root)
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
+            && seen.insert(first.to_os_string())
+        {
+            children.push(resolved_dir.join(first));
+        }
+    }
+
+    children.sort();
+    children
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cached_root_items(
+    cached_items: Vec<CachedTmpRootItem>,
+    tiny_idle_count: usize,
+    tiny_idle_bytes: u64,
+    dir: &Path,
+    resolved_dir: &Path,
+    expected_dev: u64,
+    min_bytes: u64,
+    my_uid: u32,
+    now_ts: i64,
+    cfg: &TmpScratchCollectorConfig,
+    excludes: &GlobSet,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    items: &mut Vec<CollectorItem>,
+) {
+    for entry in cached_items {
+        if entry.size_bytes < min_bytes {
+            continue;
+        }
+        let p = PathBuf::from(&entry.path);
+        if excludes.is_match(&entry.name) || is_hard_denied_path(&p) {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if m.file_type().is_symlink()
+            || m.dev() != expected_dev
+            || m.uid() != my_uid
+            || m.is_dir() != entry.is_dir
+        {
+            continue;
+        }
+
+        let idle_hours = ((now_ts - entry.newest_mtime).max(0) as f64) / 3600.0;
+        let mut blocks = Vec::new();
+        if idle_hours < cfg.idle_hours as f64 {
+            blocks.push(format!(
+                "idle {:.1}h < required {}h",
+                idle_hours, cfg.idle_hours
+            ));
+        }
+        let pv = proc_snap.check_path(&p);
+        if pv.state != ActivityState::Idle {
+            blocks.push(format!("os_process: {}", pv.reason));
+        }
+        let tv = t3_snap.check_path(&p, false);
+        if tv.state != ActivityState::Idle {
+            blocks.push(format!("t3_code: {}", tv.reason));
+        }
+
+        let eligible = blocks.is_empty();
+        items.push(CollectorItem {
+            id: String::new(),
+            collector: "tmp_scratch".into(),
+            kind: if entry.is_dir {
+                "tmp_dir".into()
+            } else {
+                "tmp_file".into()
+            },
+            label: format!(
+                "{}/{}",
+                short_tmp_prefix(dir),
+                sanitize_basename(Path::new(&entry.name))
+            ),
+            path: Some(p.clone()),
+            size_bytes: entry.size_bytes,
+            reclaimable_bytes: entry.size_bytes,
+            idle_hours: Some(idle_hours),
+            eligible,
+            action: cfg.action,
+            prune_op: CollectorPruneOp::RemoveDirChecked {
+                path: p,
+                expected_dev,
+            },
+            block_reasons: blocks,
+        });
+    }
+
+    if tiny_idle_count >= 10_000 {
+        items.push(CollectorItem {
+            id: String::new(),
+            collector: "tmp_scratch".into(),
+            kind: "tmp_inode_bloat".into(),
+            label: format!(
+                "{}: {} stale small entries (>{}h idle, inode bloat)",
+                short_tmp_prefix(dir),
+                tiny_idle_count,
+                cfg.idle_hours
+            ),
+            path: Some(resolved_dir.to_path_buf()),
+            size_bytes: tiny_idle_bytes,
+            reclaimable_bytes: tiny_idle_bytes,
+            idle_hours: Some(cfg.idle_hours as f64),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: bulk inode bloat; prune aged temp entries carefully".into(),
+            ],
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inner(
+    cfg: &TmpScratchCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let my_uid = unsafe { libc::geteuid() };
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let now_ts = now.timestamp();
@@ -485,6 +685,7 @@ pub fn collect_with_delta(
     let mut dir_cache_hits = 0usize;
     let mut dir_measured = 0usize;
     let mut root_delta_hits = 0usize;
+    let mut root_partial_delta_hits = 0usize;
     let mut delta_subdir_hits = 0usize;
 
     let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
@@ -530,95 +731,216 @@ pub fn collect_with_delta(
         {
             scanned_dirs += 1;
             root_delta_hits += 1;
-
-            for entry in cached_items {
-                if entry.size_bytes < min_bytes {
-                    continue;
-                }
-                let p = PathBuf::from(&entry.path);
-                if excludes.is_match(&entry.name) || is_hard_denied_path(&p) {
-                    continue;
-                }
-                let Ok(m) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if m.file_type().is_symlink()
-                    || m.dev() != expected_dev
-                    || m.uid() != my_uid
-                    || m.is_dir() != entry.is_dir
-                {
-                    continue;
-                }
-
-                let idle_hours = ((now_ts - entry.newest_mtime).max(0) as f64) / 3600.0;
-                let mut blocks = Vec::new();
-                if idle_hours < cfg.idle_hours as f64 {
-                    blocks.push(format!(
-                        "idle {:.1}h < required {}h",
-                        idle_hours, cfg.idle_hours
-                    ));
-                }
-                let pv = proc_snap.check_path(&p);
-                if pv.state != ActivityState::Idle {
-                    blocks.push(format!("os_process: {}", pv.reason));
-                }
-                let tv = t3_snap.check_path(&p, false);
-                if tv.state != ActivityState::Idle {
-                    blocks.push(format!("t3_code: {}", tv.reason));
-                }
-
-                let eligible = blocks.is_empty();
-                items.push(CollectorItem {
-                    id: String::new(),
-                    collector: "tmp_scratch".into(),
-                    kind: if entry.is_dir {
-                        "tmp_dir".into()
-                    } else {
-                        "tmp_file".into()
-                    },
-                    label: format!(
-                        "{}/{}",
-                        short_tmp_prefix(dir),
-                        sanitize_basename(Path::new(&entry.name))
-                    ),
-                    path: Some(p.clone()),
-                    size_bytes: entry.size_bytes,
-                    reclaimable_bytes: entry.size_bytes,
-                    idle_hours: Some(idle_hours),
-                    eligible,
-                    action: cfg.action,
-                    prune_op: CollectorPruneOp::RemoveDirChecked {
-                        path: p,
-                        expected_dev,
-                    },
-                    block_reasons: blocks,
-                });
-            }
-
-            if snap.tiny_idle_count >= 10_000 {
-                items.push(CollectorItem {
-                    id: String::new(),
-                    collector: "tmp_scratch".into(),
-                    kind: "tmp_inode_bloat".into(),
-                    label: format!(
-                        "{}: {} stale small entries (>{}h idle, inode bloat)",
-                        short_tmp_prefix(dir),
-                        snap.tiny_idle_count,
-                        cfg.idle_hours
-                    ),
-                    path: Some(resolved_dir.clone()),
-                    size_bytes: snap.tiny_idle_bytes,
-                    reclaimable_bytes: snap.tiny_idle_bytes,
-                    idle_hours: Some(cfg.idle_hours as f64),
-                    eligible: false,
-                    action: crate::config::CollectorAction::Report,
-                    prune_op: CollectorPruneOp::None,
-                    block_reasons: vec![
-                        "report-only: bulk inode bloat; prune aged temp entries carefully".into(),
-                    ],
-                });
-            }
+            emit_cached_root_items(
+                cached_items,
+                snap.tiny_idle_count,
+                snap.tiny_idle_bytes,
+                dir,
+                &resolved_dir,
+                expected_dev,
+                min_bytes,
+                my_uid,
+                now_ts,
+                cfg,
+                &excludes,
+                t3_snap,
+                proc_snap,
+                &mut items,
+            );
             continue;
+        }
+
+        // Fast path A2: root dir itself is clean (only specific child subdirs are dirty) ->
+        // re-measure ONLY those dirty immediate children (up to 256), patch `tmp_root_snapshots`,
+        // and skip enumerating potentially 200k+ clean siblings!
+        if let Some(d) = delta
+            && d.available
+            && !d.requires_meta_check_for(&resolved_dir)
+            && !d.is_subtree_clean(&resolved_dir)
+            && d.is_dir_itself_clean(&resolved_dir)
+            && let Some(ref cache) = tmp_cache
+            && let Some(root_key) = resolved_dir.to_str()
+            && let Some(snap) = cache.get_root_snapshot(root_key)
+            && is_tmp_root_snapshot_hit(&snap, expected_dev, min_bytes, cfg.idle_hours, now_ts)
+            && let Ok(cached_items) = serde_json::from_str::<Vec<CachedTmpRootItem>>(&snap.items_json)
+        {
+            let dirty_children = collect_dirty_immediate_children(&resolved_dir, d);
+            if !dirty_children.is_empty()
+                && dirty_children.len() <= TMP_PARTIAL_DELTA_MAX_DIRTY_CHILDREN
+                && dirty_children.iter().all(|p| p.to_str().is_some())
+            {
+                scanned_dirs += 1;
+                root_partial_delta_hits += 1;
+
+                let eval_dirty_child = |child_path: PathBuf| -> PartialDirtyChildOutcome {
+                    let path_key = child_path
+                        .to_str()
+                        .expect("verified UTF-8 path before partial delta")
+                        .to_string();
+                    let Some(name) = child_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                    else {
+                        return PartialDirtyChildOutcome {
+                            path_key,
+                            item: None,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        };
+                    };
+                    if excludes.is_match(&name) || is_hard_denied_path(&child_path) {
+                        return PartialDirtyChildOutcome {
+                            path_key,
+                            item: None,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        };
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                        return PartialDirtyChildOutcome {
+                            path_key,
+                            item: None,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        };
+                    };
+                    if meta.file_type().is_symlink()
+                        || meta.dev() != expected_dev
+                        || meta.uid() != my_uid
+                    {
+                        return PartialDirtyChildOutcome {
+                            path_key,
+                            item: None,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        };
+                    }
+                    if meta.is_dir() {
+                        let Ok(stats) = measure_directory_serial(&child_path, expected_dev) else {
+                            return PartialDirtyChildOutcome {
+                                path_key,
+                                item: None,
+                                dir_upsert: None,
+                                measured_dir: false,
+                            };
+                        };
+                        let dir_upsert = TmpDirUpsertRow {
+                            path: path_key.clone(),
+                            dev: expected_dev,
+                            top_mtime: meta.mtime(),
+                            top_ctime: meta.ctime(),
+                            size_bytes: stats.total_bytes,
+                            newest_mtime: stats.newest_mtime_secs,
+                        };
+                        let item = if stats.total_bytes >= min_bytes {
+                            Some(CachedTmpRootItem {
+                                path: path_key.clone(),
+                                name,
+                                is_dir: true,
+                                size_bytes: stats.total_bytes,
+                                newest_mtime: stats.newest_mtime_secs,
+                            })
+                        } else {
+                            None
+                        };
+                        PartialDirtyChildOutcome {
+                            path_key,
+                            item,
+                            dir_upsert: Some(dir_upsert),
+                            measured_dir: true,
+                        }
+                    } else if meta.is_file() {
+                        let alloc = meta.blocks().saturating_mul(512);
+                        let b = if alloc > 0 && alloc < meta.len() {
+                            alloc
+                        } else {
+                            meta.len()
+                        };
+                        let item = if b >= min_bytes {
+                            Some(CachedTmpRootItem {
+                                path: path_key.clone(),
+                                name,
+                                is_dir: false,
+                                size_bytes: b,
+                                newest_mtime: meta.mtime(),
+                            })
+                        } else {
+                            None
+                        };
+                        PartialDirtyChildOutcome {
+                            path_key,
+                            item,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        }
+                    } else {
+                        PartialDirtyChildOutcome {
+                            path_key,
+                            item: None,
+                            dir_upsert: None,
+                            measured_dir: false,
+                        }
+                    }
+                };
+
+                let outcomes: Vec<PartialDirtyChildOutcome> = if dirty_children.len() > 4 {
+                    dirty_children
+                        .into_par_iter()
+                        .map(eval_dirty_child)
+                        .collect()
+                } else {
+                    dirty_children.into_iter().map(eval_dirty_child).collect()
+                };
+
+                let mut patched_map: BTreeMap<String, CachedTmpRootItem> = cached_items
+                    .into_iter()
+                    .map(|it| (it.path.clone(), it))
+                    .collect();
+                for outcome in outcomes {
+                    if outcome.measured_dir {
+                        dir_measured += 1;
+                    }
+                    if let Some(upsert) = outcome.dir_upsert {
+                        all_upserts.push(upsert);
+                    }
+                    if let Some(item) = outcome.item {
+                        patched_map.insert(outcome.path_key, item);
+                    } else {
+                        patched_map.remove(&outcome.path_key);
+                    }
+                }
+
+                let patched_items: Vec<CachedTmpRootItem> = patched_map.into_values().collect();
+                if let Ok(items_json) = serde_json::to_string(&patched_items) {
+                    all_root_snapshots.push(TmpRootSnapshotUpsert {
+                        root_path: root_key.to_string(),
+                        dev: expected_dev,
+                        min_bytes,
+                        idle_hours: cfg.idle_hours,
+                        tiny_idle_count: snap.tiny_idle_count,
+                        tiny_idle_bytes: snap.tiny_idle_bytes,
+                        items_json,
+                    });
+                }
+
+                emit_cached_root_items(
+                    patched_items,
+                    snap.tiny_idle_count,
+                    snap.tiny_idle_bytes,
+                    dir,
+                    &resolved_dir,
+                    expected_dev,
+                    min_bytes,
+                    my_uid,
+                    now_ts,
+                    cfg,
+                    &excludes,
+                    t3_snap,
+                    proc_snap,
+                    &mut items,
+                );
+                continue;
+            }
         }
 
         // Preload cached subdir map before enumeration when kernel delta is available so
@@ -1043,15 +1365,16 @@ pub fn collect_with_delta(
         name: "tmp_scratch".into(),
         enabled: true,
         ok: true,
-        detail: if root_delta_hits > 0 || delta_subdir_hits > 0 {
+        detail: if root_delta_hits > 0 || root_partial_delta_hits > 0 || delta_subdir_hits > 0 {
             format!(
-                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={}, root_delta_hits={}, delta_subdir_hits={})",
+                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={}, root_delta_hits={}, root_partial_delta_hits={}, delta_subdir_hits={})",
                 scanned_dirs,
                 items.len(),
                 cfg.min_size_mib,
                 dir_cache_hits,
                 dir_measured,
                 root_delta_hits,
+                root_partial_delta_hits,
                 delta_subdir_hits,
             )
         } else {
@@ -1235,5 +1558,153 @@ mod tests {
         );
         assert_eq!(rep4.items.len(), 1);
         assert!(rep4.detail.contains("root_delta_hits=1"));
+    }
+
+    #[test]
+    fn tmp_scratch_fast_path_a2_patches_only_dirty_subdirs_and_updates_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        // Populate 100 clean small dirs + 1 existing large dir + 1 dirty_child initially tiny.
+        for i in 0..100usize {
+            let d = scratch.join(format!("clean_{:03}", i));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("tiny.txt"), b"ok").unwrap();
+        }
+        let existing_big = scratch.join("existing_big");
+        std::fs::create_dir_all(&existing_big).unwrap();
+        std::fs::write(existing_big.join("blob.bin"), vec![1u8; 1_500 * 1024]).unwrap();
+
+        let dirty_child = scratch.join("dirty_child");
+        let dirty_nested = dirty_child.join("nested");
+        std::fs::create_dir_all(&dirty_nested).unwrap();
+        std::fs::write(dirty_nested.join("small.txt"), b"init").unwrap();
+
+        let cfg = TmpScratchCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![scratch.clone()],
+            include_user_tmpdir: false,
+            idle_hours: 1,
+            min_size_mib: 1,
+            exclude: Vec::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let proc_snap = idle_proc_snap();
+        let now = Utc::now() + ChronoDuration::hours(2);
+
+        // Run 1: full scan seeds `tmp_root_snapshots` with ONLY `existing_big`.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_fs_delta(&cfg, Some(&state_dir), now, &t3, &proc_snap, None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 1);
+        let canon_root = std::fs::canonicalize(&scratch).unwrap();
+        let canon_existing_big = std::fs::canonicalize(&existing_big).unwrap();
+        let canon_dirty_child = std::fs::canonicalize(&dirty_child).unwrap();
+        assert_eq!(
+            rep1.items[0].path.as_deref(),
+            Some(canon_existing_big.as_path())
+        );
+
+        // Grow `dirty_child/nested` past `min_bytes` (1 MiB) and construct an `FsChangeDelta`
+        // where `root` is NOT subtree-clean (`dirty_ancestors` contains `root`), `root` IS
+        // dir-itself-clean, and `dirty_dirs` contains ONLY `root/dirty_child/nested`.
+        std::fs::write(dirty_nested.join("grown.bin"), vec![7u8; 1_400 * 1024]).unwrap();
+        let mut partial_delta = crate::fs::fsevents::FsChangeDelta {
+            available: true,
+            source: "test:partial".into(),
+            ..Default::default()
+        };
+        partial_delta.record_dirty_dir(&canon_root.join("dirty_child/nested"));
+        assert!(!partial_delta.is_subtree_clean(&canon_root));
+        assert!(partial_delta.is_dir_itself_clean(&canon_root));
+
+        // Run 2 (Fast Path A2): catches newly grown `dirty_child`, preserves `existing_big`,
+        // measures ONLY 1 dir (not the 100 clean dirs!), updates `tmp_root_snapshots`, and
+        // reports `root_partial_delta_hits=1`!
+        let mut id2 = 1usize;
+        let rep2 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(60),
+            &t3,
+            &proc_snap,
+            Some(&partial_delta),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert!(
+            rep2.detail.contains("root_partial_delta_hits=1"),
+            "expected Fast Path A2 root_partial_delta_hits=1, got: {}",
+            rep2.detail
+        );
+        assert!(
+            rep2.detail.contains("dir_measured=1"),
+            "expected only the 1 dirty child to be measured, got: {}",
+            rep2.detail
+        );
+        assert_eq!(rep2.items.len(), 2);
+        let paths2: HashSet<PathBuf> = rep2
+            .items
+            .iter()
+            .filter_map(|i| i.path.clone())
+            .collect();
+        assert!(paths2.contains(&canon_existing_big));
+        assert!(paths2.contains(&canon_dirty_child));
+
+        // Run 3 (Fast Path A): all-clean delta reads updated `tmp_root_snapshots` and proves
+        // `dirty_child` was persisted into the snapshot!
+        let clean_delta = crate::fs::fsevents::FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut id3 = 1usize;
+        let rep3 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(120),
+            &t3,
+            &proc_snap,
+            Some(&clean_delta),
+            &mut id3,
+        );
+        assert!(rep3.ok);
+        assert!(
+            rep3.detail.contains("root_delta_hits=1"),
+            "expected Fast Path A root_delta_hits=1, got: {}",
+            rep3.detail
+        );
+        assert_eq!(rep3.items.len(), 2);
+        let paths3: HashSet<PathBuf> = rep3
+            .items
+            .iter()
+            .filter_map(|i| i.path.clone())
+            .collect();
+        assert!(paths3.contains(&canon_existing_big));
+        assert!(paths3.contains(&canon_dirty_child));
+
+        // Run 4 (Fast Path A2 shrink): remove `grown.bin` inside `dirty_child/nested` ->
+        // `dirty_child` drops below `min_bytes` and is removed from emitted items & snapshot!
+        std::fs::remove_file(dirty_nested.join("grown.bin")).unwrap();
+        let mut id4 = 1usize;
+        let rep4 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(180),
+            &t3,
+            &proc_snap,
+            Some(&partial_delta),
+            &mut id4,
+        );
+        assert!(rep4.ok);
+        assert!(rep4.detail.contains("root_partial_delta_hits=1"));
+        assert_eq!(rep4.items.len(), 1);
+        assert_eq!(
+            rep4.items[0].path.as_deref(),
+            Some(canon_existing_big.as_path())
+        );
     }
 }

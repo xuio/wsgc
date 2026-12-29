@@ -10,9 +10,10 @@ use crate::fs::volume::{PressureTier, inspect_volume};
 use crate::planner::Plan;
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -165,7 +166,7 @@ pub fn record_and_analyze(
     }
 
     let db_path = policy.state_dir.join("provenance.sqlite");
-    let conn = open_db(&db_path)?;
+    let mut conn = open_db(&db_path)?;
 
     let observations = collect_observations(plan);
     let now_ts = now.timestamp();
@@ -184,39 +185,64 @@ pub fn record_and_analyze(
         .max()
         .unwrap_or(0);
 
+    // Batch ALL SQLite writes for this scan (snapshot, observations, provenance upserts,
+    // pruning, PID I/O samples, and nudge log entries) into ONE immediate transaction so
+    // 100+ upserts execute in a single SQLite commit.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| WsgcError::Config(format!("begin provenance transaction: {}", e)))?;
+
     // Find the previous snapshot timestamp so we can compute growth rate per hour.
-    let prev_snap_ts: Option<i64> = conn
-        .query_row(
-            "SELECT created_at FROM snapshots ORDER BY created_at DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
+    let prev_snap_ts: Option<i64> = tx
+        .prepare_cached("SELECT created_at FROM snapshots ORDER BY created_at DESC LIMIT 1")
+        .ok()
+        .and_then(|mut s| s.query_row([], |r| r.get(0)).ok());
     let elapsed_hours = prev_snap_ts
         .map(|t| ((now_ts - t).max(60) as f64) / 3600.0)
         .unwrap_or(0.0);
 
-    let _ = conn.execute("BEGIN IMMEDIATE", []);
-    conn.execute(
-        "INSERT OR REPLACE INTO snapshots (snapshot_id, created_at, host, free_bytes, pressure_tier) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![plan.plan_id, now_ts, host, min_free as i64, max_tier],
-    )
-    .map_err(|e| WsgcError::Config(format!("provenance snapshot insert failed: {}", e)))?;
+    {
+        let mut stmt_snap = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO snapshots (snapshot_id, created_at, host, free_bytes, pressure_tier) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| WsgcError::Config(format!("prepare provenance snapshot insert: {}", e)))?;
+        stmt_snap
+            .execute(params![plan.plan_id, now_ts, host, min_free as i64, max_tier])
+            .map_err(|e| WsgcError::Config(format!("provenance snapshot insert failed: {}", e)))?;
+    }
 
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(observations.len());
 
-    for obs in &observations {
-        let pstr = obs.path.to_string_lossy().into_owned();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO dir_observations (snapshot_id, path, source_kind, size_bytes, file_count) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![plan.plan_id, pstr, obs.source_kind, obs.size_bytes as i64, obs.file_count as i64],
-        );
-
-        let existing: Option<ExistingProvRow> = conn
-            .query_row(
+    {
+        let mut stmt_obs = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO dir_observations (snapshot_id, path, source_kind, size_bytes, file_count) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| WsgcError::Config(format!("prepare dir_observations insert: {}", e)))?;
+        let mut stmt_select_prov = tx
+            .prepare_cached(
                 "SELECT origin, agent, thread_id, first_seen_at, first_bytes, latest_bytes, peak_bytes, latest_files, agent_tagged_disposable, tag_reason FROM provenance WHERE path = ?1",
-                params![pstr],
-                |r| {
+            )
+            .map_err(|e| WsgcError::Config(format!("prepare provenance select: {}", e)))?;
+        let mut stmt_upsert_prov = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO provenance (path, origin, agent, thread_id, root_or_zone, first_seen_at, last_seen_at, first_bytes, prev_bytes, latest_bytes, peak_bytes, delta_bytes, growth_bytes_per_hour, prev_files, latest_files, delta_files, files_per_hour, settled_thread, agent_tagged_disposable, tag_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            )
+            .map_err(|e| WsgcError::Config(format!("prepare provenance upsert: {}", e)))?;
+
+        for obs in &observations {
+            let pstr = obs.path.to_string_lossy().into_owned();
+            let _ = stmt_obs.execute(params![
+                plan.plan_id,
+                pstr,
+                obs.source_kind,
+                obs.size_bytes as i64,
+                obs.file_count as i64
+            ]);
+
+            let existing: Option<ExistingProvRow> = stmt_select_prov
+                .query_row(params![pstr], |r| {
                     Ok(ExistingProvRow {
                         origin: r.get(0)?,
                         agent: r.get(1)?,
@@ -229,88 +255,86 @@ pub fn record_and_analyze(
                         tagged: r.get::<_, i64>(8)? != 0,
                         tag_reason: r.get(9)?,
                     })
-                },
-            )
-            .ok();
+                })
+                .ok();
 
-        let fresh_attr = attribute_path(&obs.path, &obs.source_kind, t3_snap, proc_snap, lease_store);
+            let fresh_attr =
+                attribute_path(&obs.path, &obs.source_kind, t3_snap, proc_snap, lease_store);
 
-        let (
-            origin,
-            agent,
-            thread_id,
-            first_seen_at,
-            first_bytes,
-            prev_bytes,
-            prev_peak,
-            prev_files,
-            tagged,
-            tag_reason,
-        ) = match existing {
-            Some(ex) => {
-                let ex_origin = ArtifactOrigin::parse(&ex.origin);
-                // Sticky AI provenance: once attributed to an AI agent, never downgrade to human/unknown.
-                let (orig, ag, tid) = if fresh_attr.origin == ArtifactOrigin::AiAgent {
-                    (
-                        ArtifactOrigin::AiAgent,
-                        fresh_attr.agent.or(ex.agent),
-                        fresh_attr.thread_id.or(ex.thread_id),
-                    )
-                } else if ex_origin == ArtifactOrigin::AiAgent {
-                    (ArtifactOrigin::AiAgent, ex.agent, ex.thread_id)
-                } else {
-                    (ArtifactOrigin::HumanOrUnknown, None, None)
-                };
-                (
-                    orig,
-                    ag,
-                    tid,
-                    ex.first_seen_at,
-                    ex.first_bytes,
-                    ex.latest_bytes,
-                    ex.peak_bytes,
-                    // Guard against schema-migration baseline: existing v0.4/v0.5 rows have latest_files=0.
-                    if ex.latest_files == 0 && ex.latest_bytes > 0 {
-                        obs.file_count
+            let (
+                origin,
+                agent,
+                thread_id,
+                first_seen_at,
+                first_bytes,
+                prev_bytes,
+                prev_peak,
+                prev_files,
+                tagged,
+                tag_reason,
+            ) = match existing {
+                Some(ex) => {
+                    let ex_origin = ArtifactOrigin::parse(&ex.origin);
+                    // Sticky AI provenance: once attributed to an AI agent, never downgrade to human/unknown.
+                    let (orig, ag, tid) = if fresh_attr.origin == ArtifactOrigin::AiAgent {
+                        (
+                            ArtifactOrigin::AiAgent,
+                            fresh_attr.agent.or(ex.agent),
+                            fresh_attr.thread_id.or(ex.thread_id),
+                        )
+                    } else if ex_origin == ArtifactOrigin::AiAgent {
+                        (ArtifactOrigin::AiAgent, ex.agent, ex.thread_id)
                     } else {
-                        ex.latest_files
-                    },
-                    ex.tagged,
-                    ex.tag_reason,
-                )
-            }
-            None => (
-                fresh_attr.origin,
-                fresh_attr.agent,
-                fresh_attr.thread_id,
-                now_ts,
-                obs.size_bytes,
-                obs.size_bytes,
-                obs.size_bytes,
-                obs.file_count,
-                false,
-                None,
-            ),
-        };
+                        (ArtifactOrigin::HumanOrUnknown, None, None)
+                    };
+                    (
+                        orig,
+                        ag,
+                        tid,
+                        ex.first_seen_at,
+                        ex.first_bytes,
+                        ex.latest_bytes,
+                        ex.peak_bytes,
+                        // Guard against schema-migration baseline: existing v0.4/v0.5 rows have latest_files=0.
+                        if ex.latest_files == 0 && ex.latest_bytes > 0 {
+                            obs.file_count
+                        } else {
+                            ex.latest_files
+                        },
+                        ex.tagged,
+                        ex.tag_reason,
+                    )
+                }
+                None => (
+                    fresh_attr.origin,
+                    fresh_attr.agent,
+                    fresh_attr.thread_id,
+                    now_ts,
+                    obs.size_bytes,
+                    obs.size_bytes,
+                    obs.size_bytes,
+                    obs.file_count,
+                    false,
+                    None,
+                ),
+            };
 
-        let delta_bytes = (obs.size_bytes as i64) - (prev_bytes as i64);
-        let growth_rate = if elapsed_hours > 0.0 && delta_bytes > 0 {
-            (delta_bytes as f64) / elapsed_hours
-        } else {
-            0.0
-        };
-        let delta_files = (obs.file_count as i64) - (prev_files as i64);
-        let files_rate = if elapsed_hours > 0.0 && delta_files > 0 {
-            (delta_files as f64) / elapsed_hours
-        } else {
-            0.0
-        };
-        let peak_bytes = prev_peak.max(obs.size_bytes);
-        let settled_thread = fresh_attr.settled_thread;
+            let delta_bytes = (obs.size_bytes as i64) - (prev_bytes as i64);
+            let growth_rate = if elapsed_hours > 0.0 && delta_bytes > 0 {
+                (delta_bytes as f64) / elapsed_hours
+            } else {
+                0.0
+            };
+            let delta_files = (obs.file_count as i64) - (prev_files as i64);
+            let files_rate = if elapsed_hours > 0.0 && delta_files > 0 {
+                (delta_files as f64) / elapsed_hours
+            } else {
+                0.0
+            };
+            let peak_bytes = prev_peak.max(obs.size_bytes);
+            let settled_thread = fresh_attr.settled_thread;
 
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO provenance (path, origin, agent, thread_id, root_or_zone, first_seen_at, last_seen_at, first_bytes, prev_bytes, latest_bytes, peak_bytes, delta_bytes, growth_bytes_per_hour, prev_files, latest_files, delta_files, files_per_hour, settled_thread, agent_tagged_disposable, tag_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
+            let _ = stmt_upsert_prov.execute(params![
                 pstr,
                 origin.as_str(),
                 agent,
@@ -331,48 +355,50 @@ pub fn record_and_analyze(
                 if settled_thread { 1 } else { 0 },
                 if tagged { 1 } else { 0 },
                 tag_reason,
-            ],
-        );
+            ]);
 
-        records.push(ProvenanceRecord {
-            path: obs.path.clone(),
-            origin,
-            agent,
-            thread_id,
-            root_or_zone: obs.root_or_zone.clone(),
-            first_seen_at,
-            last_seen_at: now_ts,
-            first_bytes,
-            prev_bytes,
-            latest_bytes: obs.size_bytes,
-            peak_bytes,
-            delta_bytes,
-            growth_bytes_per_hour: growth_rate,
-            prev_files,
-            latest_files: obs.file_count,
-            delta_files,
-            files_per_hour: files_rate,
-            settled_thread,
-            agent_tagged_disposable: tagged,
-            tag_reason,
-        });
+            records.push(ProvenanceRecord {
+                path: obs.path.clone(),
+                origin,
+                agent,
+                thread_id,
+                root_or_zone: obs.root_or_zone.clone(),
+                first_seen_at,
+                last_seen_at: now_ts,
+                first_bytes,
+                prev_bytes,
+                latest_bytes: obs.size_bytes,
+                peak_bytes,
+                delta_bytes,
+                growth_bytes_per_hour: growth_rate,
+                prev_files,
+                latest_files: obs.file_count,
+                delta_files,
+                files_per_hour: files_rate,
+                settled_thread,
+                agent_tagged_disposable: tagged,
+                tag_reason,
+            });
+        }
     }
 
     // Prune snapshots older than `cfg.max_snapshots` so provenance.sqlite stays tiny.
-    prune_old_snapshots(&conn, cfg.max_snapshots);
-    let _ = conn.execute("COMMIT", []);
-    let snapshot_count: usize = conn
-        .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get::<_, i64>(0))
+    prune_old_snapshots(&tx, cfg.max_snapshots);
+    let snapshot_count: usize = tx
+        .prepare_cached("SELECT COUNT(*) FROM snapshots")
+        .ok()
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)).ok())
         .unwrap_or(0)
         .max(0) as usize;
 
     // Rolling volume burn rate & projected time to exhaustion.
     let (volume_burn_bytes_per_hour, projected_hours_to_full) =
-        compute_volume_burn_rate(&conn, now_ts, min_free);
+        compute_volume_burn_rate(&tx, now_ts, min_free);
 
     // Live process-tree disk-writer tracing (exact PID -> ancestor agent -> T3 thread).
+    // Executed inside `tx` so all `pid_io_samples` upserts share the single SQLite commit.
     let live_writers = writers::sample_and_trace_writers(
-        &conn,
+        &tx,
         policy,
         t3_snap,
         now_ts,
@@ -438,11 +464,12 @@ pub fn record_and_analyze(
     });
     settled_leftovers.sort_by(|a, b| b.latest_bytes.cmp(&a.latest_bytes));
 
-    // Evaluate proactive, rate-limited agent nudges (dry-run by default!).
+    // Evaluate proactive, rate-limited agent nudges (dry-run by default!) inside the
+    // same transaction so `nudge_log` writes also share the single SQLite commit.
     let live_blocked_by_host = plan.ups_blocked || plan.timing_lease_veto.is_some();
     let critical_pressure = max_tier >= PressureTier::Critical.as_u8() as i64;
     let nudges = evaluate_nudges(
-        &conn,
+        &tx,
         policy,
         cfg,
         &records,
@@ -455,6 +482,9 @@ pub fn record_and_analyze(
         live_blocked_by_host,
         &host,
     );
+
+    tx.commit()
+        .map_err(|e| WsgcError::Config(format!("commit provenance transaction: {}", e)))?;
 
     // Persist active nudges JSON for ultra-fast `wsgc hook-check` lookups.
     write_active_nudges_json(&policy.state_dir, &nudges);
@@ -487,7 +517,7 @@ pub fn watch_live_writers(policy: &Policy) -> Result<WatchWritersReport> {
     let now_ts = now.timestamp();
     let host = hostname_short();
     let db_path = policy.state_dir.join("provenance.sqlite");
-    let conn = open_db(&db_path)?;
+    let mut conn = open_db(&db_path)?;
 
     let mut min_free = u64::MAX;
     let mut max_tier = 0i64;
@@ -503,12 +533,16 @@ pub fn watch_live_writers(policy: &Policy) -> Result<WatchWritersReport> {
         min_free = 0;
     }
 
-    let t3_snap = T3Snapshot::load(&policy.t3);
+    let t3_snap = T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir));
     let ups_blocked = policy.ups_sentinels.iter().any(|p| p.exists());
 
-    let (burn_rate, hours_to_full) = compute_volume_burn_rate(&conn, now_ts, min_free);
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| WsgcError::Config(format!("begin provenance writer transaction: {}", e)))?;
+
+    let (burn_rate, hours_to_full) = compute_volume_burn_rate(&tx, now_ts, min_free);
     let live_writers = writers::sample_and_trace_writers(
-        &conn,
+        &tx,
         policy,
         &t3_snap,
         now_ts,
@@ -516,7 +550,7 @@ pub fn watch_live_writers(policy: &Policy) -> Result<WatchWritersReport> {
     );
 
     let nudges = evaluate_nudges(
-        &conn,
+        &tx,
         policy,
         &policy.provenance,
         &[],
@@ -529,6 +563,9 @@ pub fn watch_live_writers(policy: &Policy) -> Result<WatchWritersReport> {
         ups_blocked,
         &host,
     );
+
+    tx.commit()
+        .map_err(|e| WsgcError::Config(format!("commit provenance writer transaction: {}", e)))?;
 
     if !nudges.is_empty() {
         // Merge live-writer nudges into active-nudges.json without clobbering scan nudges.
@@ -925,7 +962,7 @@ fn attribute_path(
 /// Compute rolling volume burn rate (bytes/hour) and projected hours until 0 bytes free
 /// across recent snapshots spanning at least 5 minutes (up to 4 hours).
 fn compute_volume_burn_rate(conn: &Connection, now_ts: i64, current_free_bytes: u64) -> (f64, Option<f64>) {
-    let mut stmt = match conn.prepare(
+    let mut stmt = match conn.prepare_cached(
         "SELECT created_at, free_bytes FROM snapshots WHERE created_at >= ?1 ORDER BY created_at ASC",
     ) {
         Ok(s) => s,
@@ -1072,15 +1109,21 @@ fn evaluate_nudges(
             normal_cooldown_secs
         };
         let recently_nudged: bool = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT COUNT(*) FROM nudge_log WHERE path = ?1 AND created_at > ?2 AND dry_run = ?3",
-                params![
-                    pstr,
-                    now_ts - cooldown,
-                    if cfg.nudge_mode == NudgeMode::DryRun { 1 } else { 0 }
-                ],
-                |row| row.get::<_, i64>(0),
             )
+            .ok()
+            .and_then(|mut s| {
+                s.query_row(
+                    params![
+                        pstr,
+                        now_ts - cooldown,
+                        if cfg.nudge_mode == NudgeMode::DryRun { 1 } else { 0 }
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            })
             .unwrap_or(0)
             > 0;
 
@@ -1149,15 +1192,21 @@ fn evaluate_nudges(
     for lw in live_writers {
         let pstr = lw.target_path.to_string_lossy().into_owned();
         let recently_nudged: bool = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT COUNT(*) FROM nudge_log WHERE path = ?1 AND created_at > ?2 AND dry_run = ?3",
-                params![
-                    pstr,
-                    now_ts - critical_cooldown_secs,
-                    if cfg.nudge_mode == NudgeMode::DryRun { 1 } else { 0 }
-                ],
-                |row| row.get::<_, i64>(0),
             )
+            .ok()
+            .and_then(|mut s| {
+                s.query_row(
+                    params![
+                        pstr,
+                        now_ts - critical_cooldown_secs,
+                        if cfg.nudge_mode == NudgeMode::DryRun { 1 } else { 0 }
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            })
             .unwrap_or(0)
             > 0;
 
@@ -1248,20 +1297,21 @@ fn dispatch_or_record_nudge(
         (false, "recorded_for_hook".to_string())
     };
 
-    if !recently_nudged {
-        let _ = conn.execute(
+    if !recently_nudged
+        && let Ok(mut stmt) = conn.prepare_cached(
             "INSERT INTO nudge_log (created_at, thread_id, path, channel, threshold_gib, dry_run, status, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                now_ts,
-                thread_id,
-                pstr,
-                if thread_id.is_some() { "t3_thread" } else { "hook" },
-                cfg.thread_soft_quota_gib as i64,
-                if dry_run { 1 } else { 0 },
-                status,
-                msg,
-            ],
-        );
+        )
+    {
+        let _ = stmt.execute(params![
+            now_ts,
+            thread_id,
+            pstr,
+            if thread_id.is_some() { "t3_thread" } else { "hook" },
+            cfg.thread_soft_quota_gib as i64,
+            if dry_run { 1 } else { 0 },
+            status,
+            msg,
+        ]);
     }
 
     (dry_run, status)
@@ -1399,27 +1449,50 @@ fn open_db(path: &Path) -> Result<Connection> {
     .map_err(|e| WsgcError::Config(format!("init provenance schema: {}", e)))?;
 
     // Safe additive schema migrations for existing v0.4/v0.5 provenance.sqlite databases.
-    for stmt in [
-        "ALTER TABLE provenance ADD COLUMN prev_files INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE provenance ADD COLUMN latest_files INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE provenance ADD COLUMN delta_files INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE provenance ADD COLUMN files_per_hour REAL NOT NULL DEFAULT 0.0",
+    let existing_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(provenance)")
+        .and_then(|mut s| {
+            let rows = s.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    for (col, stmt) in [
+        (
+            "prev_files",
+            "ALTER TABLE provenance ADD COLUMN prev_files INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "latest_files",
+            "ALTER TABLE provenance ADD COLUMN latest_files INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "delta_files",
+            "ALTER TABLE provenance ADD COLUMN delta_files INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "files_per_hour",
+            "ALTER TABLE provenance ADD COLUMN files_per_hour REAL NOT NULL DEFAULT 0.0",
+        ),
     ] {
-        let _ = conn.execute(stmt, []);
+        if !existing_cols.contains(col) {
+            let _ = conn.execute(stmt, []);
+        }
     }
     Ok(conn)
 }
 
 fn prune_old_snapshots(conn: &Connection, max_snapshots: usize) {
     let keep = max_snapshots.max(2) as i64;
-    let _ = conn.execute(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "DELETE FROM dir_observations WHERE snapshot_id NOT IN (SELECT snapshot_id FROM snapshots ORDER BY created_at DESC LIMIT ?1)",
-        params![keep],
-    );
-    let _ = conn.execute(
+    ) {
+        let _ = stmt.execute(params![keep]);
+    }
+    if let Ok(mut stmt) = conn.prepare_cached(
         "DELETE FROM snapshots WHERE snapshot_id NOT IN (SELECT snapshot_id FROM snapshots ORDER BY created_at DESC LIMIT ?1)",
-        params![keep],
-    );
+    ) {
+        let _ = stmt.execute(params![keep]);
+    }
 }
 
 fn write_active_nudges_json(state_dir: &Path, nudges: &[AgentNudge]) {
@@ -1434,10 +1507,167 @@ fn write_active_nudges_json(state_dir: &Path, nudges: &[AgentNudge]) {
 }
 
 fn hostname_short() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| {
-            run_cmd_with_timeout("hostname", &["-s"], Duration::from_secs(2))
-                .map(|o| o.stdout.trim().to_string())
-        })
-        .unwrap_or_else(|_| "unknown-host".into())
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_string();
+    }
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len() - 1) };
+    if rc == 0
+        && let Ok(cstr) = CStr::from_bytes_until_nul(&buf)
+        && let Ok(s) = cstr.to_str()
+    {
+        let short = s.split('.').next().unwrap_or(s).trim();
+        if !short.is_empty() {
+            return short.to_string();
+        }
+    }
+    run_cmd_with_timeout("hostname", &["-s"], Duration::from_secs(2))
+        .ok()
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown-host".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ArtifactClass, ClassAction, Mode, Policy, ProvenanceConfig, T3Config};
+    use crate::fs::{DirStats, FileIdentity};
+    use crate::fs::volume::VolumeStatus;
+    use crate::planner::Candidate;
+    use tempfile::TempDir;
+
+    fn make_test_plan(plan_id: &str, now: DateTime<Utc>, count: usize, size_bytes: u64) -> Plan {
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "root".into(),
+            VolumeStatus {
+                name: "root".into(),
+                mount_point: PathBuf::from("/"),
+                mounted: true,
+                uuid_matched: true,
+                detected_uuid: None,
+                dev: Some(1),
+                total_bytes: 500 * 1024 * 1024 * 1024,
+                available_bytes: 100 * 1024 * 1024 * 1024,
+                free_percent: 20.0,
+                pressure_tier: PressureTier::Normal,
+                snapshot_count: None,
+                reason: None,
+            },
+        );
+        let candidates = (0..count)
+            .map(|i| Candidate {
+                id: format!("cand_{:04}", i + 1),
+                root: "worktrees".into(),
+                volume: "root".into(),
+                path: PathBuf::from(format!("/tmp/fake/.t3/worktrees/proj/wt-{:04}", i)),
+                sanitized_name: format!("wt-{:04}", i),
+                class: ArtifactClass::WorktreeDehydrate,
+                identity: FileIdentity {
+                    dev: 1,
+                    ino: i as u64 + 1,
+                    mtime_secs: now.timestamp(),
+                },
+                stats: DirStats {
+                    total_bytes: size_bytes,
+                    file_count: 10,
+                    newest_mtime_secs: now.timestamp(),
+                    extension_bytes: BTreeMap::new(),
+                    markers: Vec::new(),
+                },
+                idle_hours: 1.0,
+                required_idle_hours: 24,
+                intended_action: ClassAction::Report,
+                eligible: false,
+                verdicts: Vec::new(),
+                block_reasons: Vec::new(),
+            })
+            .collect();
+
+        Plan {
+            schema: 1,
+            plan_id: plan_id.into(),
+            created_at: now,
+            mode: Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes,
+            roots: Vec::new(),
+            candidates,
+            collectors: Vec::new(),
+            radar: crate::radar::RadarReport::default(),
+            provenance: ProvenanceSummary::default(),
+        }
+    }
+
+    #[test]
+    fn record_and_analyze_batches_many_observations_in_single_transaction() {
+        let tmp = TempDir::new().unwrap();
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().to_path_buf(),
+            t3: T3Config {
+                enabled: false,
+                ..T3Config::default()
+            },
+            quarantine: Default::default(),
+            volumes: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: ProvenanceConfig {
+                enabled: true,
+                max_snapshots: 2,
+                growth_alert_mib: 512,
+                nudge_mode: NudgeMode::DryRun,
+                ..ProvenanceConfig::default()
+            },
+            unknown_large_mib: 512,
+        };
+
+        let t3_snap = T3Snapshot::disabled();
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let lease_store = LeaseStore::load(tmp.path());
+
+        let t1 = Utc::now() - chrono::Duration::hours(2);
+        let plan1 = make_test_plan("plan-1", t1, 150, 100 * 1024 * 1024);
+        let sum1 = record_and_analyze(&policy, &plan1, t1, &t3_snap, &proc_snap, &lease_store)
+            .expect("first record_and_analyze should succeed");
+        assert_eq!(sum1.snapshot_count, 1);
+        assert_eq!(sum1.ai_total_bytes, 150 * 100 * 1024 * 1024);
+
+        // Second scan grows all 150 dirs by +600 MiB -> triggers growth spikes & dry-run nudges!
+        let t2 = t1 + chrono::Duration::hours(1);
+        let plan2 = make_test_plan("plan-2", t2, 150, 700 * 1024 * 1024);
+        let sum2 = record_and_analyze(&policy, &plan2, t2, &t3_snap, &proc_snap, &lease_store)
+            .expect("second record_and_analyze should succeed");
+        assert_eq!(sum2.snapshot_count, 2);
+        assert_eq!(sum2.growth_spikes.len(), 150);
+        assert_eq!(sum2.nudges.len(), 150);
+
+        // Third scan verifies pruning keeps at most `max_snapshots` (= 2).
+        let t3 = t2 + chrono::Duration::hours(1);
+        let plan3 = make_test_plan("plan-3", t3, 150, 700 * 1024 * 1024);
+        let sum3 = record_and_analyze(&policy, &plan3, t3, &t3_snap, &proc_snap, &lease_store)
+            .expect("third record_and_analyze should succeed");
+        assert_eq!(sum3.snapshot_count, 2);
+
+        let stored = list_records(tmp.path(), Some(ArtifactOrigin::AiAgent)).unwrap();
+        assert_eq!(stored.len(), 150);
+    }
 }

@@ -7,12 +7,16 @@ use crate::fs::{
     DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
+const PODMAN_DF_CACHE_FILENAME: &str = "podman_df_cache.json";
+const PODMAN_DF_CACHE_TTL_SECS: i64 = 600;
+const ACTIVE_PODMAN_PROCS: &[&str] = &["podman", "buildah", "skopeo"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PodmanDfRow {
     #[serde(rename = "Type")]
     pub row_type: String,
@@ -24,6 +28,108 @@ pub struct PodmanDfRow {
     pub raw_size: u64,
     #[serde(rename = "RawReclaimable", default)]
     pub raw_reclaimable: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PodmanDfFingerprint {
+    storage_dir_mtime: Option<i64>,
+    images_json_mtime: Option<i64>,
+    containers_json_mtime: Option<i64>,
+    bolt_state_mtime: Option<i64>,
+    bolt_state_size: Option<u64>,
+    run_libpod_mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PodmanDfCache {
+    cached_at: i64,
+    fingerprint: PodmanDfFingerprint,
+    rows: Vec<PodmanDfRow>,
+}
+
+fn stat_mtime(path: &Path) -> Option<i64> {
+    std::fs::symlink_metadata(path).ok().map(|m| m.mtime())
+}
+
+fn stat_mtime_and_size(path: &Path) -> (Option<i64>, Option<u64>) {
+    std::fs::symlink_metadata(path)
+        .map(|m| (Some(m.mtime()), Some(m.len())))
+        .unwrap_or((None, None))
+}
+
+fn capture_podman_df_fingerprint_in(storage_dir: &Path, run_libpod_dir: &Path) -> PodmanDfFingerprint {
+    let (bolt_state_mtime, bolt_state_size) =
+        stat_mtime_and_size(&storage_dir.join("libpod/bolt_state.db"));
+    PodmanDfFingerprint {
+        storage_dir_mtime: stat_mtime(storage_dir),
+        images_json_mtime: stat_mtime(&storage_dir.join("overlay-images/images.json")),
+        containers_json_mtime: stat_mtime(&storage_dir.join("overlay-containers/containers.json")),
+        bolt_state_mtime,
+        bolt_state_size,
+        run_libpod_mtime: stat_mtime(run_libpod_dir),
+    }
+}
+
+fn capture_podman_df_fingerprint() -> PodmanDfFingerprint {
+    let storage_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("containers/storage"))
+        .unwrap_or_else(|| {
+            crate::config::expand_tilde(&PathBuf::from("~/.local/share/containers/storage"))
+        });
+    let uid = unsafe { libc::geteuid() };
+    let run_libpod_dir = PathBuf::from(format!("/run/user/{}/libpod", uid));
+    capture_podman_df_fingerprint_in(&storage_dir, &run_libpod_dir)
+}
+
+fn load_valid_podman_df_cache(
+    state_dir: &Path,
+    expected_fp: &PodmanDfFingerprint,
+    now_ts: i64,
+    bypass_active: bool,
+) -> Option<Vec<PodmanDfRow>> {
+    if bypass_active {
+        return None;
+    }
+    let cache_path = state_dir.join(PODMAN_DF_CACHE_FILENAME);
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let parsed: PodmanDfCache = serde_json::from_str(&raw).ok()?;
+    if parsed.fingerprint != *expected_fp {
+        return None;
+    }
+    let age = now_ts.checked_sub(parsed.cached_at)?;
+    if !(0..=PODMAN_DF_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    Some(parsed.rows)
+}
+
+fn save_podman_df_cache(
+    state_dir: &Path,
+    fingerprint: &PodmanDfFingerprint,
+    now_ts: i64,
+    rows: &[PodmanDfRow],
+) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let payload = PodmanDfCache {
+        cached_at: now_ts,
+        fingerprint: fingerprint.clone(),
+        rows: rows.to_vec(),
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let target = state_dir.join(PODMAN_DF_CACHE_FILENAME);
+    let tmp = state_dir.join(format!(
+        ".{}.tmp.{}",
+        PODMAN_DF_CACHE_FILENAME,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +159,21 @@ pub fn collect(
 /// Docker daemon socket existence before spawning `docker system df`.
 pub fn collect_with_cache(
     cfg: &ContainersCollectorConfig,
-    _proc_snap: &ProcessSnapshot,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_with_state_dir(cfg, None, proc_snap, dir_cache, now, next_id)
+}
+
+/// Same as `collect_with_cache`, additionally caching rootless `podman system df --format json`
+/// in `<state_dir>/podman_df_cache.json` (10m TTL, fingerprinted on rootless podman storage
+/// mtimes and bypassed whenever `podman`/`buildah`/`skopeo` is running).
+pub fn collect_with_state_dir(
+    cfg: &ContainersCollectorConfig,
+    state_dir: Option<&Path>,
+    proc_snap: &ProcessSnapshot,
     dir_cache: Option<&DirSizeCache>,
     now: DateTime<Utc>,
     next_id: &mut usize,
@@ -64,20 +184,22 @@ pub fn collect_with_cache(
 
     for engine in &cfg.engines {
         match engine.as_str() {
-            "podman" => match collect_podman(cfg, false, now, next_id) {
+            "podman" => match collect_podman(cfg, false, state_dir, proc_snap, now, next_id) {
                 Ok((mut found, msg)) => {
                     details.push(msg);
                     items.append(&mut found);
                 }
                 Err(msg) => details.push(msg),
             },
-            "podman_root_readonly" => match collect_podman(cfg, true, now, next_id) {
-                Ok((mut found, msg)) => {
-                    details.push(msg);
-                    items.append(&mut found);
+            "podman_root_readonly" => {
+                match collect_podman(cfg, true, state_dir, proc_snap, now, next_id) {
+                    Ok((mut found, msg)) => {
+                        details.push(msg);
+                        items.append(&mut found);
+                    }
+                    Err(msg) => details.push(msg),
                 }
-                Err(msg) => details.push(msg),
-            },
+            }
             "docker" => match collect_docker(cfg, dir_cache, now, next_id) {
                 Ok((mut found, msg)) => {
                     details.push(msg);
@@ -117,13 +239,22 @@ pub fn collect_with_cache(
 fn collect_podman(
     cfg: &ContainersCollectorConfig,
     via_sudo_readonly: bool,
+    state_dir: Option<&Path>,
+    proc_snap: &ProcessSnapshot,
     now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> std::result::Result<(Vec<CollectorItem>, String), String> {
-    let raw_json = if via_sudo_readonly {
+    let scope = if via_sudo_readonly {
+        "podman (root, read-only)"
+    } else {
+        "podman (rootless)"
+    };
+    let mut cache_hit = false;
+
+    let rows = if via_sudo_readonly {
         // Prefer pre-captured root-telemetry JSON file (works cleanly under `NoNewPrivileges = true`
         // without granting wsgc sudo!). Fall back to `sudo -n podman` only if no fresh file exists.
-        if let Some(ref p) = cfg.root_df_json_path
+        let raw_json = if let Some(ref p) = cfg.root_df_json_path
             && let Ok(meta) = std::fs::symlink_metadata(p)
             && meta.is_file()
             && !meta.file_type().is_symlink()
@@ -142,25 +273,36 @@ fn collect_podman(
                 return Err("podman(root) unavailable".into());
             }
             out.stdout
-        }
+        };
+        parse_podman_df_json(&raw_json)?
     } else {
-        let out = run_cmd_with_timeout(
-            "podman",
-            &["system", "df", "--format", "json"],
-            Duration::from_secs(20),
-        )?;
-        if !out.success {
-            return Err("podman unavailable".into());
+        let bypass_active = proc_snap.any_process_named(ACTIVE_PODMAN_PROCS);
+        let fp = state_dir.map(|_| capture_podman_df_fingerprint());
+        if let (Some(sd), Some(expected_fp)) = (state_dir, fp.as_ref())
+            && let Some(cached_rows) =
+                load_valid_podman_df_cache(sd, expected_fp, now.timestamp(), bypass_active)
+        {
+            cache_hit = true;
+            cached_rows
+        } else {
+            let out = run_cmd_with_timeout(
+                "podman",
+                &["system", "df", "--format", "json"],
+                Duration::from_secs(20),
+            )?;
+            if !out.success {
+                return Err("podman unavailable".into());
+            }
+            let parsed_rows = parse_podman_df_json(&out.stdout)?;
+            if let (Some(sd), Some(expected_fp)) = (state_dir, fp.as_ref())
+                && !bypass_active
+            {
+                save_podman_df_cache(sd, expected_fp, now.timestamp(), &parsed_rows);
+            }
+            parsed_rows
         }
-        out.stdout
     };
 
-    let rows = parse_podman_df_json(&raw_json)?;
-    let scope = if via_sudo_readonly {
-        "podman (root, read-only)"
-    } else {
-        "podman (rootless)"
-    };
     let mut items = Vec::new();
 
     for row in rows {
@@ -240,7 +382,12 @@ fn collect_podman(
         });
     }
 
-    Ok((items, format!("{}: ok", scope)))
+    let detail = if cache_hit {
+        format!("{}: ok (cache=hit)", scope)
+    } else {
+        format!("{}: ok", scope)
+    };
+    Ok((items, detail))
 }
 
 fn has_docker_socket() -> bool {
@@ -560,5 +707,86 @@ mod tests {
         std::fs::create_dir_all(&orb_dir).unwrap();
         std::fs::write(orb_dir.join("docker.sock"), b"").unwrap();
         assert!(has_docker_socket_in(None, Some(&fake_home), &[&sys_sock]));
+    }
+
+    #[test]
+    fn podman_df_cache_hits_invalidates_on_mtime_and_bypasses_active_procs() {
+        use std::collections::HashSet;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let storage_dir = tmp.path().join("storage");
+        let run_libpod = tmp.path().join("run_libpod");
+        std::fs::create_dir_all(storage_dir.join("overlay-images")).unwrap();
+        std::fs::create_dir_all(storage_dir.join("overlay-containers")).unwrap();
+        std::fs::create_dir_all(storage_dir.join("libpod")).unwrap();
+        std::fs::create_dir_all(&run_libpod).unwrap();
+
+        let images_json = storage_dir.join("overlay-images/images.json");
+        let containers_json = storage_dir.join("overlay-containers/containers.json");
+        let bolt_db = storage_dir.join("libpod/bolt_state.db");
+        std::fs::write(&images_json, b"[]").unwrap();
+        std::fs::write(&containers_json, b"[]").unwrap();
+        std::fs::write(&bolt_db, b"bolt-v1").unwrap();
+
+        let fp0 = capture_podman_df_fingerprint_in(&storage_dir, &run_libpod);
+        let rows = vec![PodmanDfRow {
+            row_type: "Images".into(),
+            total: 4,
+            active: 1,
+            raw_size: 4_000_000_000,
+            raw_reclaimable: 2_500_000_000,
+        }];
+        let t0 = 1_800_000_000i64;
+        save_podman_df_cache(&state_dir, &fp0, t0, &rows);
+
+        // 1. Idle host within 600s TTL -> cache hit!
+        let idle_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "idle".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let hit = load_valid_podman_df_cache(
+            &state_dir,
+            &fp0,
+            t0 + 300,
+            idle_snap.any_process_named(ACTIVE_PODMAN_PROCS),
+        );
+        assert_eq!(hit.as_ref(), Some(&rows));
+
+        // 2. Expired TTL (> 600s) -> miss!
+        assert!(load_valid_podman_df_cache(&state_dir, &fp0, t0 + 601, false).is_none());
+
+        // 3. Active `podman` / `buildah` / `skopeo` process -> bypass (miss)!
+        for proc_name in ACTIVE_PODMAN_PROCS {
+            let mut comms = HashSet::new();
+            comms.insert((*proc_name).to_string());
+            let busy_snap = ProcessSnapshot {
+                running_comms: comms,
+                ..idle_snap.clone()
+            };
+            assert!(busy_snap.any_process_named(ACTIVE_PODMAN_PROCS));
+            assert!(
+                load_valid_podman_df_cache(
+                    &state_dir,
+                    &fp0,
+                    t0 + 10,
+                    busy_snap.any_process_named(ACTIVE_PODMAN_PROCS),
+                )
+                .is_none(),
+                "expected active {} to bypass podman df cache",
+                proc_name
+            );
+        }
+
+        // 4. Mutation to bolt_state.db or images.json invalidates fingerprint -> miss!
+        std::fs::write(&bolt_db, b"bolt-v2-updated-payload").unwrap();
+        let fp1 = capture_podman_df_fingerprint_in(&storage_dir, &run_libpod);
+        assert_ne!(fp0, fp1);
+        assert!(load_valid_podman_df_cache(&state_dir, &fp1, t0 + 10, false).is_none());
     }
 }

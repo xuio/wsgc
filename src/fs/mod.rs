@@ -860,6 +860,7 @@ pub fn measure_directory_cached_with_delta(
     // (Symlinks are never cached in `dir_sizes`, so uncached/symlink paths always fall through.)
     if let (Some(c), Some(d)) = (cache, active_delta)
         && d.is_subtree_clean(path)
+        && !d.requires_meta_check_for(path)
         && path.parent().is_none_or(|p| d.is_dir_itself_clean(p))
     {
         let path_key = path.to_string_lossy();
@@ -1248,6 +1249,8 @@ pub struct FastDirEntry {
     /// On APFS, `Some(0)` guarantees an empty directory without any `open()`/`lstat()`/`readdir()`.
     pub dir_entry_count: Option<u32>,
     /// True if this directory is a filesystem mountpoint or automount trigger.
+    /// Defaults to `false` because `fast_list_dir_entries` omits `ATTR_DIR_MOUNTSTATUS`
+    /// (callers detect cross-mount boundaries via `ATTR_CMN_DEVID` at zero vnode cost).
     pub is_mountpoint: bool,
     /// Physical allocated bytes on disk for regular files (`ATTR_FILE_ALLOCSIZE`).
     pub alloc_size: Option<u64>,
@@ -1257,11 +1260,14 @@ pub struct FastDirEntry {
 
 /// High-throughput flat directory listing on macOS using `getattrlistbulk(2)`.
 ///
-/// Fetches name, device ID, object type, mtime, owner UID, file ID (inode),
-/// directory entry count (`ATTR_DIR_ENTRYCOUNT`), mountpoint status, and file
-/// allocated/logical sizes in bulk 64 KiB batches — eliminating per-entry `lstat()`
-/// and `open()`/`readdir()` calls on empty directories (e.g. hundreds of thousands of
-/// empty `.tmp*` dirs in `$TMPDIR`).
+/// Fetches name, device ID, object type, mtime, ctime, owner UID, file ID (inode),
+/// directory entry count (`ATTR_DIR_ENTRYCOUNT`), and file allocated/logical sizes
+/// in bulk 64 KiB batches — eliminating per-entry `lstat()` and `open()`/`readdir()`
+/// calls on empty directories (e.g. hundreds of thousands of empty `.tmp*` dirs in
+/// `$TMPDIR`). Intentionally omits `ATTR_DIR_MOUNTSTATUS` (which forces XNU to
+/// instantiate full vnodes and inspect the mount table for every directory, causing
+/// an ~8x slowdown on large APFS directories); `ATTR_CMN_DEVID` already detects
+/// cross-mount boundaries at zero cost.
 ///
 /// Never follows symlinks (opens `dir` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`,
 /// and `getattrlistbulk` always returns link metadata for symlinks).
@@ -1318,7 +1324,10 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
         | libc::ATTR_CMN_OWNERID
         | libc::ATTR_CMN_FILEID
         | ATTR_CMN_ERROR;
-    attr_list.dirattr = libc::ATTR_DIR_ENTRYCOUNT | libc::ATTR_DIR_MOUNTSTATUS;
+    // Intentionally omit `ATTR_DIR_MOUNTSTATUS`: requesting it forces XNU to instantiate
+    // full vnodes and check the mount table for every directory (~8x slowdown on large
+    // APFS directories). `ATTR_CMN_DEVID` already detects cross-mount boundaries at zero cost.
+    attr_list.dirattr = libc::ATTR_DIR_ENTRYCOUNT;
     attr_list.fileattr = libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 
     let mut buf = vec![0u8; INITIAL_BUF_SIZE];
@@ -2404,6 +2413,13 @@ mod tests {
                 "ATTR_CMN_MODTIME mismatch for {}",
                 fe.name
             );
+            assert_eq!(
+                fe.dev,
+                Some(meta.dev()),
+                "ATTR_CMN_DEVID mismatch for {}",
+                fe.name
+            );
+            assert!(!fe.is_mountpoint);
         }
     }
 

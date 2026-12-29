@@ -110,7 +110,7 @@ pub fn build_plan_with_profile(
     // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
     let (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta) =
         std::thread::scope(|s| {
-            let h_t3 = s.spawn(|| T3Snapshot::load(&policy.t3));
+            let h_t3 = s.spawn(|| T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)));
             let h_proc = s.spawn(ProcessSnapshot::capture);
             let h_ext = s.spawn(|| ExternalQueuesSnapshot::load_all(&policy.external_queues));
             let h_vols = s.spawn(|| -> Result<BTreeMap<String, VolumeStatus>> {
@@ -133,7 +133,7 @@ pub fn build_plan_with_profile(
 
             let t3_snap = h_t3
                 .join()
-                .unwrap_or_else(|_| T3Snapshot::load(&policy.t3));
+                .unwrap_or_else(|_| T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)));
             let proc_snap = h_proc.join().unwrap_or_else(|_| ProcessSnapshot::capture());
             let ext_queues = h_ext
                 .join()

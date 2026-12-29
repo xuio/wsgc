@@ -130,7 +130,11 @@ pub fn collect_all_with_profile_and_delta(
 ) -> Vec<CollectorReport> {
     let run_cold = profile == ScanProfile::Full;
     let active_delta = delta.filter(|d| d.available);
-    let clean_fn = |p: &Path| active_delta.map(|d| d.is_subtree_clean(p)).unwrap_or(false);
+    let clean_fn = |p: &Path| {
+        active_delta
+            .map(|d| d.is_subtree_clean(p) && !d.requires_meta_check_for(p))
+            .unwrap_or(false)
+    };
     let clean_opt: Option<&(dyn Fn(&Path) -> bool + Sync)> =
         active_delta.map(|_| &clean_fn as &(dyn Fn(&Path) -> bool + Sync));
 
@@ -150,8 +154,9 @@ pub fn collect_all_with_profile_and_delta(
         let h_containers = policy.collectors.containers.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                containers::collect_with_cache(
+                containers::collect_with_state_dir(
                     &policy.collectors.containers,
+                    Some(&policy.state_dir),
                     proc_snap,
                     dir_cache,
                     now,
@@ -194,13 +199,13 @@ pub fn collect_all_with_profile_and_delta(
         let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                tmp_scratch::collect_with_delta(
+                tmp_scratch::collect_with_fs_delta(
                     &policy.collectors.tmp_scratch,
                     Some(&policy.state_dir),
                     now,
                     t3_snap,
                     proc_snap,
-                    clean_opt,
+                    active_delta,
                     &mut local_id,
                 )
             })
@@ -208,7 +213,14 @@ pub fn collect_all_with_profile_and_delta(
         let h_vm = (run_cold && policy.collectors.vm_storage.enabled).then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                vm_storage::collect(&policy.collectors.vm_storage, now, proc_snap, &mut local_id)
+                vm_storage::collect_with_delta(
+                    &policy.collectors.vm_storage,
+                    now,
+                    proc_snap,
+                    dir_cache,
+                    active_delta,
+                    &mut local_id,
+                )
             })
         });
         let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
@@ -227,13 +239,26 @@ pub fn collect_all_with_profile_and_delta(
         let h_junk = (run_cold && policy.collectors.system_junk.enabled).then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                system_junk::collect(&policy.collectors.system_junk, now, &mut local_id)
+                system_junk::collect_with_delta(
+                    &policy.collectors.system_junk,
+                    Some(&policy.state_dir),
+                    now,
+                    dir_cache,
+                    active_delta,
+                    &mut local_id,
+                )
             })
         });
         let h_fs_health = policy.collectors.fs_health.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                fs_health::collect(&policy.collectors.fs_health, now, &mut local_id)
+                fs_health::collect_with_state_dir(
+                    &policy.collectors.fs_health,
+                    Some(&policy.state_dir),
+                    now,
+                    proc_snap,
+                    &mut local_id,
+                )
             })
         });
 

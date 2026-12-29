@@ -141,9 +141,89 @@ pub fn statvfs_bytes(path: &Path) -> Result<(u64, u64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
+pub fn macos_volume_uuid(mount_point: &Path) -> Option<String> {
+    #[repr(C, align(8))]
+    struct VolUuidBuf {
+        length: u32,
+        uuid: [u8; 16],
+        _pad: [u8; 44],
+    }
+
+    const _: () = assert!(std::mem::size_of::<VolUuidBuf>() == 64);
+
+    let cpath = CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+    let mut attr_list: libc::attrlist = unsafe { std::mem::zeroed() };
+    attr_list.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attr_list.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+
+    let mut buf: VolUuidBuf = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::getattrlist(
+            cpath.as_ptr(),
+            (&mut attr_list as *mut libc::attrlist).cast(),
+            (&mut buf as *mut VolUuidBuf).cast(),
+            std::mem::size_of::<VolUuidBuf>(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if rc != 0 || (buf.length as usize) < 20 {
+        return None;
+    }
+    if buf.uuid.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(format_uuid_upper(&buf.uuid))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_uuid_upper(u: &[u8; 16]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+        u[4],
+        u[5],
+        u[6],
+        u[7],
+        u[8],
+        u[9],
+        u[10],
+        u[11],
+        u[12],
+        u[13],
+        u[14],
+        u[15]
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_diskutil_plist_volume_uuid(plist: &str) -> Option<String> {
+    let mut saw_key = false;
+    for line in plist.lines() {
+        let trimmed = line.trim();
+        if saw_key {
+            if let Some(rest) = trimmed.strip_prefix("<string>")
+                && let Some(uuid) = rest.strip_suffix("</string>")
+            {
+                let uuid = uuid.trim();
+                if !uuid.is_empty() {
+                    return Some(uuid.to_string());
+                }
+            }
+            saw_key = false;
+        } else if trimmed == "<key>VolumeUUID</key>" {
+            saw_key = true;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn diskutil_volume_uuid(mount_point: &Path) -> Option<String> {
     let out = Command::new("diskutil")
-        .arg("info")
+        .args(["info", "-plist"])
         .arg(mount_point)
         .output()
         .ok()?;
@@ -151,15 +231,15 @@ fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("Volume UUID:") {
-            let uuid = rest.trim();
-            if !uuid.is_empty() {
-                return Some(uuid.to_string());
-            }
-        }
+    parse_diskutil_plist_volume_uuid(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
+    if let Some(uuid) = macos_volume_uuid(mount_point) {
+        return Some(uuid);
     }
-    None
+    diskutil_volume_uuid(mount_point)
 }
 
 #[cfg(target_os = "linux")]
@@ -207,4 +287,63 @@ fn count_local_snapshots(_mount_point: &Path) -> Option<usize> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn count_local_snapshots(_mount_point: &Path) -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_uuid_uppercase_and_parses_diskutil_plist() {
+        let raw = [
+            0x03, 0x16, 0xde, 0xf8, 0x0b, 0x03, 0x41, 0x16, 0xbd, 0x8b, 0x60, 0x8e, 0xf3, 0x61,
+            0xe0, 0x36,
+        ];
+        assert_eq!(
+            format_uuid_upper(&raw),
+            "0316DEF8-0B03-4116-BD8B-608EF361E036"
+        );
+
+        let sample_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>VolumeName</key>
+	<string>Macintosh HD</string>
+	<key>VolumeUUID</key>
+	<string>0316DEF8-0B03-4116-BD8B-608EF361E036</string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            parse_diskutil_plist_volume_uuid(sample_plist).as_deref(),
+            Some("0316DEF8-0B03-4116-BD8B-608EF361E036")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_getattrlist_volume_uuid_matches_diskutil_plist_root() {
+        let native_uuid = macos_volume_uuid(Path::new("/"))
+            .expect("macos_volume_uuid(\"/\") should return Some(uuid)");
+        assert_eq!(native_uuid.len(), 36);
+        assert_eq!(native_uuid, native_uuid.to_ascii_uppercase());
+
+        let out = Command::new("diskutil")
+            .args(["info", "-plist", "/"])
+            .output()
+            .expect("diskutil info -plist / should execute");
+        assert!(out.status.success(), "diskutil info -plist / failed");
+        let plist = String::from_utf8_lossy(&out.stdout);
+        let diskutil_uuid = parse_diskutil_plist_volume_uuid(&plist)
+            .expect("diskutil info -plist / should contain VolumeUUID");
+
+        assert!(
+            native_uuid.eq_ignore_ascii_case(&diskutil_uuid),
+            "native getattrlist UUID {} != diskutil VolumeUUID {}",
+            native_uuid,
+            diskutil_uuid
+        );
+
+        let (total, _avail) = statvfs_bytes(Path::new("/")).expect("statvfs / should succeed");
+        assert!(total > 0);
+    }
 }

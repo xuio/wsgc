@@ -2,6 +2,7 @@ use crate::collectors::{
     CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id, run_cmd_with_timeout,
 };
 use crate::config::CollectorAction;
+use crate::detectors::process::ProcessSnapshot;
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,57 @@ use std::time::Duration;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_BTRFS_JSON_AGE_SECS: i64 = 6 * 3600;
+const TMUTIL_CACHE_FILENAME: &str = "fs_health_tmutil_cache.json";
+const TMUTIL_CACHE_TTL_SECS: i64 = 300;
+const TMUTIL_CACHE_BYPASS_PROCS: &[&str] = &["backupd", "tmutil"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TmutilSnapshotCache {
+    cached_at: i64,
+    snapshots: Vec<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn load_cached_tmutil_snapshots(
+    state_dir: &Path,
+    now_ts: i64,
+    bypass_active: bool,
+) -> Option<Vec<String>> {
+    if bypass_active {
+        return None;
+    }
+    let cache_path = state_dir.join(TMUTIL_CACHE_FILENAME);
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let parsed: TmutilSnapshotCache = serde_json::from_str(&raw).ok()?;
+    let age = now_ts.checked_sub(parsed.cached_at)?;
+    if !(0..=TMUTIL_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    Some(parsed.snapshots)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn save_cached_tmutil_snapshots(state_dir: &Path, now_ts: i64, snapshots: &[String]) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let payload = TmutilSnapshotCache {
+        cached_at: now_ts,
+        snapshots: snapshots.to_vec(),
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let target = state_dir.join(TMUTIL_CACHE_FILENAME);
+    let tmp = state_dir.join(format!(
+        ".{}.tmp.{}",
+        TMUTIL_CACHE_FILENAME,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsHealthCollectorConfig {
@@ -85,6 +137,29 @@ pub fn collect(
     now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_impl(cfg, None, now, None, next_id)
+}
+
+/// Same as `collect`, additionally caching macOS `tmutil listlocalsnapshots /` output in
+/// `<state_dir>/fs_health_tmutil_cache.json` (5m TTL, bypassed whenever `backupd` or `tmutil`
+/// is running).
+pub fn collect_with_state_dir(
+    cfg: &FsHealthCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_impl(cfg, state_dir, now, Some(proc_snap), next_id)
+}
+
+fn collect_impl(
+    cfg: &FsHealthCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: Option<&ProcessSnapshot>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let mut items = Vec::new();
     let mut details = Vec::new();
     let mut ok = true;
@@ -135,48 +210,73 @@ pub fn collect(
 
     // 2. macOS APFS local snapshots (`tmutil listlocalsnapshots /`).
     if cfg!(target_os = "macos") && cfg.check_apfs_snapshots {
-        let tmutil_bin = if Path::new("/usr/bin/tmutil").is_file() {
-            "/usr/bin/tmutil"
+        let bypass_active = proc_snap
+            .map(|ps| ps.any_process_named(TMUTIL_CACHE_BYPASS_PROCS))
+            .unwrap_or(false);
+        let cached_snaps = state_dir
+            .and_then(|sd| load_cached_tmutil_snapshots(sd, now.timestamp(), bypass_active));
+
+        let snaps_res: Option<(Vec<String>, bool)> = if let Some(snaps) = cached_snaps {
+            Some((snaps, true))
         } else {
-            "tmutil"
-        };
-        match run_cmd_with_timeout(
-            tmutil_bin,
-            &["listlocalsnapshots", "/"],
-            Duration::from_secs(10),
-        ) {
-            Ok(out) if out.success => {
-                let snaps = parse_tmutil_local_snapshots(&out.stdout);
-                details.push(format!("apfs_local_snapshots={}", snaps.len()));
-                for snap in snaps {
-                    let date_arg = extract_tm_snapshot_date(&snap).unwrap_or(snap.as_str());
-                    items.push(CollectorItem {
-                        id: next_collector_id(next_id),
-                        collector: "fs_health".into(),
-                        kind: "apfs_local_snapshot".into(),
-                        label: format!(
-                            "APFS local snapshot {} (run `tmutil deletelocalsnapshots {}` if freed disk space is not showing up)",
-                            snap, date_arg
-                        ),
-                        path: Some(PathBuf::from("/")),
-                        size_bytes: 0,
-                        reclaimable_bytes: 0,
-                        idle_hours: None,
-                        eligible: false,
-                        action: CollectorAction::Report,
-                        prune_op: CollectorPruneOp::None,
-                        block_reasons: vec![format!(
-                            "report-only: APFS local snapshot may pin freed space; run `tmutil deletelocalsnapshots {}` explicitly if needed",
-                            date_arg
-                        )],
-                    });
+            let tmutil_bin = if Path::new("/usr/bin/tmutil").is_file() {
+                "/usr/bin/tmutil"
+            } else {
+                "tmutil"
+            };
+            match run_cmd_with_timeout(
+                tmutil_bin,
+                &["listlocalsnapshots", "/"],
+                Duration::from_secs(10),
+            ) {
+                Ok(out) if out.success => {
+                    let snaps = parse_tmutil_local_snapshots(&out.stdout);
+                    if let Some(sd) = state_dir
+                        && !bypass_active
+                    {
+                        save_cached_tmutil_snapshots(sd, now.timestamp(), &snaps);
+                    }
+                    Some((snaps, false))
+                }
+                Ok(out) => {
+                    details.push(format!("tmutil_err={}", out.stderr.trim()));
+                    None
+                }
+                Err(err) => {
+                    details.push(format!("tmutil_err={}", err));
+                    None
                 }
             }
-            Ok(out) => {
-                details.push(format!("tmutil_err={}", out.stderr.trim()));
+        };
+
+        if let Some((snaps, from_cache)) = snaps_res {
+            if from_cache {
+                details.push(format!("apfs_local_snapshots={} (cache=hit)", snaps.len()));
+            } else {
+                details.push(format!("apfs_local_snapshots={}", snaps.len()));
             }
-            Err(err) => {
-                details.push(format!("tmutil_err={}", err));
+            for snap in snaps {
+                let date_arg = extract_tm_snapshot_date(&snap).unwrap_or(snap.as_str());
+                items.push(CollectorItem {
+                    id: next_collector_id(next_id),
+                    collector: "fs_health".into(),
+                    kind: "apfs_local_snapshot".into(),
+                    label: format!(
+                        "APFS local snapshot {} (run `tmutil deletelocalsnapshots {}` if freed disk space is not showing up)",
+                        snap, date_arg
+                    ),
+                    path: Some(PathBuf::from("/")),
+                    size_bytes: 0,
+                    reclaimable_bytes: 0,
+                    idle_hours: None,
+                    eligible: false,
+                    action: CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![format!(
+                        "report-only: APFS local snapshot may pin freed space; run `tmutil deletelocalsnapshots {}` explicitly if needed",
+                        date_arg
+                    )],
+                });
             }
         }
     }
@@ -491,5 +591,49 @@ com.apple.TimeMachine.2026-12-29-093015.local
         let rep_sym = collect(&sym_cfg, now, &mut next_id);
         assert!(rep_sym.items.is_empty());
         assert!(rep_sym.detail.contains("refused"));
+    }
+
+    #[test]
+    fn tmutil_snapshot_cache_hits_expires_and_bypasses_active_backupd_or_tmutil() {
+        use std::collections::HashSet;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        let snaps = vec!["com.apple.TimeMachine.2026-12-29-120000.local".to_string()];
+        let t0 = 1_800_000_000i64;
+        save_cached_tmutil_snapshots(state_dir, t0, &snaps);
+
+        // Hit within 300s TTL when idle.
+        assert_eq!(
+            load_cached_tmutil_snapshots(state_dir, t0 + 150, false),
+            Some(snaps.clone())
+        );
+
+        // Miss after TTL (> 300s).
+        assert!(load_cached_tmutil_snapshots(state_dir, t0 + 301, false).is_none());
+
+        // Bypassed whenever `backupd` or `tmutil` is active in ProcessSnapshot.
+        for proc_name in TMUTIL_CACHE_BYPASS_PROCS {
+            let mut comms = HashSet::new();
+            comms.insert((*proc_name).to_string());
+            let snap = ProcessSnapshot {
+                healthy: true,
+                detail: "busy".into(),
+                tmux_paths: Vec::new(),
+                docker_mounts: Vec::new(),
+                proc_active_paths: Vec::new(),
+                proc_path_comms: Vec::new(),
+                running_comms: comms,
+            };
+            assert!(snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS));
+            assert!(
+                load_cached_tmutil_snapshots(
+                    state_dir,
+                    t0 + 10,
+                    snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS),
+                )
+                .is_none()
+            );
+        }
     }
 }

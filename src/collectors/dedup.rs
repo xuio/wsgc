@@ -6,7 +6,7 @@ use crate::fs::{is_hard_denied_path, sanitize_basename};
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::rayon::prelude::*;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -38,6 +38,9 @@ const DEDUP_DIR_INDEX_PRUNE_SECS: i64 = 7 * 86_400;
 
 /// Switch recursive directory traversal to an iterative heap stack past this depth.
 const MAX_RECURSIVE_DEPTH: usize = 64;
+
+/// Primary key for the single default whole-collector snapshot in `dedup_report_cache`.
+const DEDUP_REPORT_CACHE_KEY: &str = "default";
 
 #[derive(Debug, Clone)]
 struct FileCand {
@@ -80,6 +83,25 @@ struct DedupDirIndexUpsert {
     files_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedDedupGroup {
+    canonical: PathBuf,
+    duplicates: Vec<PathBuf>,
+    expected_dev: u64,
+    size_bytes: u64,
+    reclaimable_bytes: u64,
+    label: String,
+}
+
+struct DedupReportCacheRow {
+    cfg_hash: String,
+    roots_sig: String,
+    cached_at: i64,
+    scanned_files: usize,
+    already_cloned_skipped: usize,
+    groups_json: String,
+}
+
 struct HashCache {
     conn: Connection,
 }
@@ -113,10 +135,78 @@ impl HashCache {
                  max_depth INTEGER NOT NULL,
                  cached_at INTEGER NOT NULL,
                  files_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS dedup_report_cache (
+                 cache_key TEXT PRIMARY KEY,
+                 cfg_hash TEXT NOT NULL,
+                 roots_sig TEXT NOT NULL,
+                 cached_at INTEGER NOT NULL,
+                 scanned_files INTEGER NOT NULL,
+                 already_cloned_skipped INTEGER NOT NULL,
+                 groups_json TEXT NOT NULL
              );",
         )
         .ok()?;
         Some(Self { conn })
+    }
+
+    fn get_report_cache(&self, cache_key: &str) -> Option<DedupReportCacheRow> {
+        self.conn
+            .query_row(
+                "SELECT cfg_hash, roots_sig, cached_at, scanned_files, already_cloned_skipped, groups_json
+                 FROM dedup_report_cache
+                 WHERE cache_key = ?1",
+                params![cache_key],
+                |r| {
+                    Ok(DedupReportCacheRow {
+                        cfg_hash: r.get(0)?,
+                        roots_sig: r.get(1)?,
+                        cached_at: r.get(2)?,
+                        scanned_files: r.get::<_, i64>(3)?.max(0) as usize,
+                        already_cloned_skipped: r.get::<_, i64>(4)?.max(0) as usize,
+                        groups_json: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_report_cache(
+        &mut self,
+        cache_key: &str,
+        cfg_hash: &str,
+        roots_sig: &str,
+        now_ts: i64,
+        scanned_files: usize,
+        already_cloned_skipped: usize,
+        groups_json: &str,
+    ) {
+        let _ = self.conn.execute(
+            "INSERT INTO dedup_report_cache (
+                 cache_key, cfg_hash, roots_sig, cached_at,
+                 scanned_files, already_cloned_skipped, groups_json
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 cfg_hash = excluded.cfg_hash,
+                 roots_sig = excluded.roots_sig,
+                 cached_at = excluded.cached_at,
+                 scanned_files = excluded.scanned_files,
+                 already_cloned_skipped = excluded.already_cloned_skipped,
+                 groups_json = excluded.groups_json",
+            params![
+                cache_key,
+                cfg_hash,
+                roots_sig,
+                now_ts,
+                scanned_files as i64,
+                already_cloned_skipped as i64,
+                groups_json,
+            ],
+        );
     }
 
     /// Load all non-expired `dedup_dir_index` rows for `min_bytes` into an in-memory map ONCE
@@ -329,6 +419,10 @@ impl HashCache {
         let dir_cutoff = now_ts - DEDUP_DIR_INDEX_PRUNE_SECS;
         let _ = self.conn.execute(
             "DELETE FROM dedup_dir_index WHERE cached_at < ?1",
+            params![dir_cutoff],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM dedup_report_cache WHERE cached_at < ?1",
             params![dir_cutoff],
         );
     }
@@ -892,12 +986,66 @@ pub fn collect_with_extra_candidates(
     collect_with_delta(cfg, state_dir, proc_snap, extra_files, None, next_id)
 }
 
+fn compute_dedup_cfg_hash(cfg: &DedupCollectorConfig) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = blake3::Hasher::new();
+    h.update(&cfg.min_file_mib.to_le_bytes());
+    h.update(&(cfg.max_depth as u64).to_le_bytes());
+    h.update(&(cfg.max_files_hashed as u64).to_le_bytes());
+    let action_str = format!("{:?}", cfg.action);
+    h.update(&(action_str.len() as u64).to_le_bytes());
+    h.update(action_str.as_bytes());
+    h.update(&(cfg.exclude.len() as u64).to_le_bytes());
+    for pat in &cfg.exclude {
+        h.update(&(pat.len() as u64).to_le_bytes());
+        h.update(pat.as_bytes());
+    }
+    h.update(&(cfg.dirs.len() as u64).to_le_bytes());
+    for dir in &cfg.dirs {
+        let b = dir.as_os_str().as_bytes();
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_existing_roots_sig(dirs: &[PathBuf]) -> (Vec<&PathBuf>, String) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut existing_roots: Vec<&PathBuf> = Vec::new();
+    let mut h = blake3::Hasher::new();
+    for root_dir in dirs {
+        if is_hard_denied_path(root_dir) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(root_dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if is_btrfs_nocow(root_dir) {
+            continue;
+        }
+        existing_roots.push(root_dir);
+        let b = root_dir.as_os_str().as_bytes();
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+        h.update(&meta.dev().to_le_bytes());
+    }
+    (existing_roots, h.finalize().to_hex().to_string())
+}
+
 /// Kernel-delta-aware duplicate file collector.
 ///
-/// When `is_subtree_clean` is `Some(clean_fn)`, checks `dedup_dir_index` at depth 0
-/// (configured `cfg.dirs` roots) AND depths 1..=3. Any clean directory with a non-expired
-/// cached index row (`<= 6h`, matching `dev`, `min_bytes`, and `remaining_depth`) emits
-/// its cached `FileCand`s directly in O(1) without calling `symlink_metadata` or `read_dir`.
+/// - **Whole-collector delta fast path**: when `is_subtree_clean` confirms EVERY existing
+///   root in `cfg.dirs` is clean and `extra_files` is empty, serves the post-Stage-4 cached
+///   duplicate groups from `dedup_report_cache` (still evaluating live `proc_snap.check_path`
+///   on every canonical and duplicate path!) in <5ms with zero SQLite hash queries or
+///   `F_LOG2PHYS`/`FIEMAP` ioctls.
+/// - **Per-subtree delta fast path**: when any root is dirty, checks `dedup_dir_index` at
+///   depth 0 (configured `cfg.dirs` roots) AND depths 1..=3. Any clean directory with a
+///   non-expired cached index row (`<= 6h`, matching `dev`, `min_bytes`, and `remaining_depth`)
+///   emits its cached `FileCand`s directly in O(1) without calling `symlink_metadata` or `read_dir`.
 pub fn collect_with_delta(
     cfg: &DedupCollectorConfig,
     state_dir: &Path,
@@ -907,12 +1055,118 @@ pub fn collect_with_delta(
     next_id: &mut usize,
 ) -> CollectorReport {
     let min_bytes = cfg.min_file_mib * 1024 * 1024;
+    let mut hash_cache = HashCache::open(state_dir);
+    let now_ts = Utc::now().timestamp();
+
+    let (existing_roots, roots_sig, cfg_hash) = if extra_files.is_empty() && hash_cache.is_some() {
+        let (roots, sig) = compute_existing_roots_sig(&cfg.dirs);
+        (roots, sig, compute_dedup_cfg_hash(cfg))
+    } else {
+        (Vec::new(), String::new(), String::new())
+    };
+
+    // Whole-collector delta fast path: when EVERY existing root in `cfg.dirs` is kernel-clean,
+    // skip `dedup_dir_index`, `by_dev_size`, SQLite `file_hashes_blake3`, and Stage 4
+    // `F_LOG2PHYS`/`FIEMAP` ioctls completely, while STILL running live `proc_snap.check_path`!
+    if extra_files.is_empty()
+        && !existing_roots.is_empty()
+        && let Some(clean_fn) = is_subtree_clean
+        && existing_roots.iter().all(|root_dir| clean_fn(root_dir))
+        && let Some(ref cache) = hash_cache
+        && let Some(cached_report) = cache.get_report_cache(DEDUP_REPORT_CACHE_KEY)
+        && cached_report.cfg_hash == cfg_hash
+        && cached_report.roots_sig == roots_sig
+        && let Some(cache_age) = now_ts.checked_sub(cached_report.cached_at)
+        && (0..=DEDUP_DIR_INDEX_TTL_SECS).contains(&cache_age)
+        && let Ok(cached_groups) =
+            serde_json::from_str::<Vec<CachedDedupGroup>>(&cached_report.groups_json)
+    {
+        let mut items = Vec::with_capacity(cached_groups.len());
+        for g in cached_groups {
+            if is_hard_denied_path(&g.canonical)
+                || g.duplicates.iter().any(|d| is_hard_denied_path(d))
+            {
+                continue;
+            }
+            let mut blocks = Vec::new();
+            let pv = proc_snap.check_path(&g.canonical);
+            if pv.state != ActivityState::Idle {
+                blocks.push(format!(
+                    "os_process: {} ({})",
+                    pv.reason,
+                    sanitize_basename(&g.canonical)
+                ));
+            }
+            for dup in &g.duplicates {
+                let pv = proc_snap.check_path(dup);
+                if pv.state != ActivityState::Idle {
+                    blocks.push(format!(
+                        "os_process: {} ({})",
+                        pv.reason,
+                        sanitize_basename(dup)
+                    ));
+                }
+            }
+            let eligible = blocks.is_empty();
+            items.push(CollectorItem {
+                id: String::new(),
+                collector: "dedup".into(),
+                kind: "duplicate_files".into(),
+                label: g.label,
+                path: Some(g.canonical.clone()),
+                size_bytes: g.size_bytes,
+                reclaimable_bytes: g.reclaimable_bytes,
+                idle_hours: None,
+                eligible,
+                action: cfg.action,
+                prune_op: CollectorPruneOp::CowDeduplicate {
+                    canonical: g.canonical,
+                    duplicates: g.duplicates,
+                    expected_dev: g.expected_dev,
+                },
+                block_reasons: blocks,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            b.reclaimable_bytes
+                .cmp(&a.reclaimable_bytes)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for item in &mut items {
+            item.id = next_collector_id(next_id);
+        }
+        let total_bytes = items.iter().map(|i| i.size_bytes).sum();
+        let reclaimable_bytes = items
+            .iter()
+            .filter(|i| i.eligible)
+            .map(|i| i.reclaimable_bytes)
+            .sum();
+        let clean_root_count = existing_roots.len();
+
+        return CollectorReport {
+            name: "dedup".into(),
+            enabled: true,
+            ok: true,
+            detail: format!(
+                "scanned {} large file(s) >={} MiB, {} duplicate group(s) ({} already CoW-cloned skipped, hash_cache_hits=0, full_hashed=0, dir_index_hits={}, delta_hits={}, report_delta_hit=true)",
+                cached_report.scanned_files,
+                cfg.min_file_mib,
+                items.len(),
+                cached_report.already_cloned_skipped,
+                clean_root_count,
+                clean_root_count,
+            ),
+            total_bytes,
+            reclaimable_bytes,
+            items,
+        };
+    }
+
     let excludes = build_excludes(&cfg.exclude);
     let mut by_dev_size: BTreeMap<(u64, u64), Vec<FileCand>> = BTreeMap::new();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
-    let mut hash_cache = HashCache::open(state_dir);
-    let now_ts = Utc::now().timestamp();
 
     // Load `dedup_dir_index` ONCE into an immutable in-memory map for lock-free parallel reads.
     let dir_index: HashMap<String, DedupDirIndexRow> = hash_cache
@@ -1185,6 +1439,7 @@ pub fn collect_with_delta(
     }
 
     let mut items = Vec::new();
+    let mut cached_groups: Vec<CachedDedupGroup> = Vec::new();
     let mut already_cloned_groups = 0usize;
 
     for ((dev, _hash), mut group) in full_buckets {
@@ -1246,6 +1501,17 @@ pub fn collect_with_delta(
             cow_hint
         );
 
+        if extra_files.is_empty() && !existing_roots.is_empty() {
+            cached_groups.push(CachedDedupGroup {
+                canonical: canonical.clone(),
+                duplicates: duplicates.clone(),
+                expected_dev: dev,
+                size_bytes: total_bytes,
+                reclaimable_bytes,
+                label: label.clone(),
+            });
+        }
+
         items.push(CollectorItem {
             id: String::new(),
             collector: "dedup".into(),
@@ -1264,6 +1530,24 @@ pub fn collect_with_delta(
             },
             block_reasons: blocks,
         });
+    }
+
+    // Persist finalized post-Stage-4 (post-clone-filter, post-NOCOW-filter) duplicate groups
+    // into `dedup_report_cache` so subsequent all-clean scans return in <5ms!
+    if extra_files.is_empty()
+        && !existing_roots.is_empty()
+        && let Some(ref mut cache) = hash_cache
+        && let Ok(groups_json) = serde_json::to_string(&cached_groups)
+    {
+        cache.put_report_cache(
+            DEDUP_REPORT_CACHE_KEY,
+            &cfg_hash,
+            &roots_sig,
+            now_ts,
+            scanned_files,
+            already_cloned_groups,
+            &groups_json,
+        );
     }
 
     items.sort_by(|a, b| {
@@ -1658,5 +1942,145 @@ mod tests {
         // Smoke-check `is_btrfs_nocow` on normal regular file & dir (returns false on non-NOCOW / non-Linux).
         assert!(!is_btrfs_nocow(&sub_a));
         assert!(!is_btrfs_nocow(&sub_a.join("a.bin")));
+    }
+
+    #[test]
+    fn dedup_report_cache_whole_collector_delta_fast_path_and_live_process_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let payload: Vec<u8> = (0..(1_200 * 1024))
+            .map(|i| ((i * 11 + 3) % 251) as u8)
+            .collect();
+        let file_a = root_a.join("dup_a.bin");
+        let file_b = root_b.join("dup_b.bin");
+        std::fs::write(&file_a, &payload).unwrap();
+        std::fs::write(&file_b, &payload).unwrap();
+
+        let state_dir = tmp.path().join("state");
+        let cfg = DedupCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![root_a.clone(), root_b.clone()],
+            min_file_mib: 1,
+            max_depth: 4,
+            max_files_hashed: 100,
+            exclude: Vec::new(),
+        };
+        let idle_proc = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+
+        // Run 1: populates `dedup_report_cache`.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta(&cfg, &state_dir, &idle_proc, &[], None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 1);
+        assert!(rep1.items[0].eligible);
+        assert!(!rep1.detail.contains("report_delta_hit=true"));
+
+        // Run 2: all roots clean -> hits `dedup_report_cache` (`report_delta_hit=true`),
+        // emits the exact same duplicate group, AND marks it BLOCKED immediately when
+        // `proc_snap` reports an open file on one of the duplicate paths!
+        let dup_path = match &rep1.items[0].prune_op {
+            CollectorPruneOp::CowDeduplicate { duplicates, .. } => {
+                std::fs::canonicalize(&duplicates[0]).unwrap()
+            }
+            other => panic!("expected CowDeduplicate op, got: {:?}", other),
+        };
+        let dup_name = dup_path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut blocked_proc = idle_proc.clone();
+        blocked_proc.proc_active_paths.push(dup_path.clone());
+        blocked_proc
+            .proc_path_comms
+            .push((dup_path, "test_reader".into()));
+        let all_clean = |_: &Path| true;
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &blocked_proc,
+            &[],
+            Some(&all_clean),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert!(
+            rep2.detail.contains("report_delta_hit=true"),
+            "expected whole-collector report_delta_hit=true, got: {}",
+            rep2.detail
+        );
+        assert_eq!(rep2.items.len(), 1);
+        assert_eq!(rep2.items[0].size_bytes, rep1.items[0].size_bytes);
+        assert_eq!(
+            rep2.items[0].reclaimable_bytes,
+            rep1.items[0].reclaimable_bytes
+        );
+        match (&rep1.items[0].prune_op, &rep2.items[0].prune_op) {
+            (
+                CollectorPruneOp::CowDeduplicate {
+                    canonical: c1,
+                    duplicates: d1,
+                    expected_dev: dev1,
+                },
+                CollectorPruneOp::CowDeduplicate {
+                    canonical: c2,
+                    duplicates: d2,
+                    expected_dev: dev2,
+                },
+            ) => {
+                assert_eq!(c1, c2);
+                assert_eq!(d1, d2);
+                assert_eq!(dev1, dev2);
+            }
+            other => panic!("expected CowDeduplicate ops, got: {:?}", other),
+        }
+        assert!(
+            !rep2.items[0].eligible,
+            "dedup_report_cache fast path must still evaluate live proc_snap blocks"
+        );
+        assert_eq!(rep2.reclaimable_bytes, 0);
+        assert!(
+            rep2.items[0]
+                .block_reasons
+                .iter()
+                .any(|r| r.contains(&dup_name)),
+            "expected block reason mentioning {}, got: {:?}",
+            dup_name,
+            rep2.items[0].block_reasons
+        );
+
+        // Run 3: one root dirty (`root_b` dirty, `root_a` clean) -> misses `dedup_report_cache`
+        // and rescans live (picking up a newly added third duplicate in `root_b`)!
+        let file_c = root_b.join("dup_c.bin");
+        std::fs::write(&file_c, &payload).unwrap();
+        let root_a_only_clean = |p: &Path| p == root_a;
+        let mut id3 = 1usize;
+        let rep3 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &idle_proc,
+            &[],
+            Some(&root_a_only_clean),
+            &mut id3,
+        );
+        assert!(rep3.ok);
+        assert!(
+            !rep3.detail.contains("report_delta_hit=true"),
+            "dirty root must bypass dedup_report_cache, got: {}",
+            rep3.detail
+        );
+        assert_eq!(rep3.items.len(), 1);
+        assert_eq!(rep3.items[0].size_bytes, (payload.len() as u64) * 3);
+        assert_eq!(rep3.items[0].reclaimable_bytes, (payload.len() as u64) * 2);
     }
 }

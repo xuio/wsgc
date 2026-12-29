@@ -1,6 +1,6 @@
 use crate::fs::DirSizeCache;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -25,6 +25,9 @@ pub const MACOS_FSEVENTS_BOOKMARK_KEY: &str = "macos:fsevents";
 /// SQLite `fs_bookmarks.key` for Linux fanotify journal.
 pub const LINUX_FANOTIFY_BOOKMARK_KEY: &str = "linux:fanotify";
 
+/// SQLite `fs_bookmarks.key` for persisted Linux Btrfs subvolume generations.
+pub const LINUX_FANOTIFY_BTRFS_GENS_BOOKMARK_KEY: &str = "linux:fanotify:btrfs_gens";
+
 /// Kernel-proven filesystem change delta captured since the previous persisted `FsBookmark`.
 #[derive(Debug, Clone, Default)]
 pub struct FsChangeDelta {
@@ -33,7 +36,10 @@ pub struct FsChangeDelta {
     pub dirty_dirs: HashSet<PathBuf>,
     pub dirty_ancestors: HashSet<PathBuf>,
     pub must_rescan_subtrees: HashSet<PathBuf>,
+    pub fd_write_only_mounts: Vec<PathBuf>,
+    pub clean_btrfs_subvols: HashSet<PathBuf>,
     pub next_bookmark: Option<FsBookmark>,
+    pub extra_bookmarks: Vec<FsBookmark>,
     pub event_count: usize,
 }
 
@@ -147,6 +153,69 @@ impl FsChangeDelta {
         }
         true
     }
+
+    /// Returns `true` ONLY when `self.available` AND `path` falls under an `fd_write_only`
+    /// mount (which captures writes/close-writes but not pure unlink/rename events) AND is
+    /// NOT covered by an unchanged Btrfs subvolume in `clean_btrfs_subvols` (resolved using
+    /// the longest matching mount/subvolume prefix).
+    ///
+    /// On macOS `FSEvents` and Linux `fid_full`, `fd_write_only_mounts` is empty so this
+    /// always returns `false`.
+    pub fn requires_meta_check_for(&self, path: &Path) -> bool {
+        if !self.available || self.fd_write_only_mounts.is_empty() {
+            return false;
+        }
+        let norm = normalize_event_path(path);
+
+        let best_fd_mount = self
+            .fd_write_only_mounts
+            .iter()
+            .map(|m| normalize_event_path(m))
+            .filter(|m| norm.starts_with(m))
+            .max_by_key(|m| m.as_os_str().len());
+
+        let Some(fd_mount) = best_fd_mount else {
+            return false;
+        };
+
+        let best_clean_subvol = self
+            .clean_btrfs_subvols
+            .iter()
+            .map(|s| normalize_event_path(s))
+            .filter(|s| norm.starts_with(s))
+            .max_by_key(|s| s.as_os_str().len());
+
+        !matches!(
+            best_clean_subvol,
+            Some(clean_sv) if clean_sv.as_os_str().len() >= fd_mount.as_os_str().len()
+        )
+    }
+
+    /// Return deduplicated, sorted immediate child paths strictly inside `parent` that
+    /// contain at least one entry in `dirty_dirs` or `must_rescan_subtrees`.
+    pub fn dirty_children_of(&self, parent: &Path) -> Vec<PathBuf> {
+        let norm = normalize_event_path(parent);
+        if norm.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut children: HashSet<PathBuf> = HashSet::new();
+        for p in self
+            .dirty_dirs
+            .iter()
+            .chain(self.must_rescan_subtrees.iter())
+        {
+            let p_norm = normalize_event_path(p);
+            if p_norm != norm
+                && let Ok(rel) = p_norm.strip_prefix(&norm)
+                && let Some(first_comp) = rel.components().next()
+            {
+                children.insert(norm.join(first_comp));
+            }
+        }
+        let mut out: Vec<PathBuf> = children.into_iter().collect();
+        out.sort();
+        out
+    }
 }
 
 /// Capture the kernel filesystem change delta since the last saved `FsBookmark`.
@@ -186,22 +255,31 @@ pub fn capture_fs_delta(
     }
 }
 
-/// Persist `delta.next_bookmark` into `dir_cache.sqlite` AFTER a scan finishes.
+/// Persist `delta.next_bookmark` and any `delta.extra_bookmarks` into `dir_cache.sqlite`
+/// AFTER a scan finishes.
 pub fn commit_fs_bookmark(dir_cache: Option<&DirSizeCache>, delta: &FsChangeDelta) {
-    if let (Some(cache), Some(bm)) = (dir_cache, delta.next_bookmark.as_ref()) {
-        cache.put_fs_bookmark(bm);
+    if let Some(cache) = dir_cache {
+        if let Some(bm) = delta.next_bookmark.as_ref() {
+            cache.put_fs_bookmark(bm);
+        }
+        for extra in &delta.extra_bookmarks {
+            cache.put_fs_bookmark(extra);
+        }
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct FanotifyJournal {
     boot_id: String,
-    #[allow(dead_code)]
     mount_point: String,
+    #[serde(default)]
+    mode: String,
     overflow_epoch: u64,
     seq: u64,
     min_seq: u64,
     updated_at: i64,
+    #[serde(default)]
+    btrfs_subvol_gens: BTreeMap<String, u64>,
     events: Vec<FanotifyEvent>,
 }
 
@@ -295,6 +373,21 @@ pub(crate) fn capture_linux_fanotify_delta(
         };
     }
 
+    let extra_bookmarks: Vec<FsBookmark> = if journal.btrfs_subvol_gens.is_empty() {
+        Vec::new()
+    } else {
+        let gens_json =
+            serde_json::to_string(&journal.btrfs_subvol_gens).unwrap_or_else(|_| "{}".into());
+        vec![FsBookmark {
+            key: LINUX_FANOTIFY_BTRFS_GENS_BOOKMARK_KEY.into(),
+            volume_uuid_or_boot_id: gens_json,
+            cursor: journal.seq,
+            overflow_epoch: journal.overflow_epoch,
+            updated_at: now_ts,
+            full_reconcile_at: now_ts,
+        }]
+    };
+
     let reconcile_bm = FsBookmark {
         key: LINUX_FANOTIFY_BOOKMARK_KEY.into(),
         volume_uuid_or_boot_id: journal.boot_id.clone(),
@@ -309,6 +402,7 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (initial bookmark)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     };
@@ -318,6 +412,7 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (boot_id changed)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
@@ -326,6 +421,7 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (overflow_epoch changed)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
@@ -334,6 +430,7 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (seq regressed)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
@@ -344,6 +441,7 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (periodic full reconcile)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
@@ -357,11 +455,48 @@ pub(crate) fn capture_linux_fanotify_delta(
         full_reconcile_at: saved.full_reconcile_at,
     };
 
+    let is_fd_write_only = journal.mode == "fd_write_only";
+    let (fd_write_only_mounts, clean_btrfs_subvols) = if is_fd_write_only {
+        let mut mounts_set: HashSet<PathBuf> = HashSet::new();
+        if !journal.mount_point.is_empty() {
+            mounts_set.insert(normalize_event_path(Path::new(&journal.mount_point)));
+        }
+        for mount_str in journal.btrfs_subvol_gens.keys() {
+            if !mount_str.is_empty() {
+                mounts_set.insert(normalize_event_path(Path::new(mount_str)));
+            }
+        }
+        let mut mounts: Vec<PathBuf> = mounts_set.into_iter().collect();
+        mounts.sort();
+
+        let prev_gens: BTreeMap<String, u64> = dir_cache
+            .and_then(|c| c.get_fs_bookmark(LINUX_FANOTIFY_BTRFS_GENS_BOOKMARK_KEY))
+            .and_then(|bm| serde_json::from_str(&bm.volume_uuid_or_boot_id).ok())
+            .unwrap_or_default();
+
+        let mut clean_subvols = HashSet::new();
+        for (mount_str, &cur_gen) in &journal.btrfs_subvol_gens {
+            if cur_gen > 0 && prev_gens.get(mount_str) == Some(&cur_gen) {
+                clean_subvols.insert(normalize_event_path(Path::new(mount_str)));
+            }
+        }
+        (mounts, clean_subvols)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+
     if journal.seq == saved.cursor {
         return FsChangeDelta {
             available: true,
-            source: "linux:fanotify (0 events)".into(),
+            source: if is_fd_write_only {
+                "linux:fanotify:fd_write_only (0 events)".into()
+            } else {
+                "linux:fanotify (0 events)".into()
+            },
+            fd_write_only_mounts,
+            clean_btrfs_subvols,
             next_bookmark: Some(next_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
@@ -372,14 +507,22 @@ pub(crate) fn capture_linux_fanotify_delta(
             available: false,
             source: "linux:fanotify (ring wrapped)".into(),
             next_bookmark: Some(reconcile_bm),
+            extra_bookmarks,
             ..Default::default()
         };
     }
 
     let mut delta = FsChangeDelta {
         available: true,
-        source: "linux:fanotify".into(),
+        source: if is_fd_write_only {
+            "linux:fanotify:fd_write_only".into()
+        } else {
+            "linux:fanotify".into()
+        },
+        fd_write_only_mounts,
+        clean_btrfs_subvols,
         next_bookmark: Some(next_bm),
+        extra_bookmarks,
         ..Default::default()
     };
     for ev in &journal.events {
@@ -1168,6 +1311,130 @@ mod tests {
         let d_sym = capture_linux_fanotify_delta(Some(&cache), Some(&link_path), future_now);
         assert!(!d_sym.available);
         assert!(d_sym.source.contains("symlink"));
+    }
+
+    #[test]
+    fn dirty_children_of_extracts_deduped_sorted_immediate_children() {
+        let mut delta = FsChangeDelta {
+            available: true,
+            ..Default::default()
+        };
+        delta.record_dirty_dir(Path::new("/scratch"));
+        delta.record_dirty_dir(Path::new("/scratch/build-b/sub/deep"));
+        delta.record_dirty_dir(Path::new("/scratch/build-b/other"));
+        delta.record_dirty_dir(Path::new("/scratch/build-a"));
+        delta.record_must_rescan_subtree(Path::new("/scratch/build-c/nested"));
+        delta.record_dirty_dir(Path::new("/scratch2/unrelated"));
+
+        let children = delta.dirty_children_of(Path::new("/scratch/"));
+        assert_eq!(
+            children,
+            vec![
+                PathBuf::from("/scratch/build-a"),
+                PathBuf::from("/scratch/build-b"),
+                PathBuf::from("/scratch/build-c"),
+            ]
+        );
+        assert!(delta.dirty_children_of(Path::new("/other")).is_empty());
+    }
+
+    #[test]
+    fn fd_write_only_btrfs_subvol_gens_tracks_clean_and_changed_subvols_by_longest_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let journal_path = tmp.path().join("dirty-dirs.json");
+        let now_ts = Utc::now().timestamp();
+
+        let write_journal = |body: &serde_json::Value| {
+            std::fs::write(&journal_path, body.to_string()).unwrap();
+        };
+
+        // Initial run: saves both main fanotify bookmark and btrfs_subvol_gens bookmark.
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-btrfs-1",
+            "mount_point": "/",
+            "mode": "fd_write_only",
+            "overflow_epoch": 0,
+            "seq": 10,
+            "min_seq": 1,
+            "updated_at": now_ts,
+            "btrfs_subvol_gens": {
+                "/": 1000,
+                "/srv/share": 500,
+                "/var/lib/ads": 200
+            },
+            "events": []
+        }));
+        let d0 = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts);
+        assert!(!d0.available);
+        assert_eq!(d0.extra_bookmarks.len(), 1);
+        assert_eq!(d0.extra_bookmarks[0].key, LINUX_FANOTIFY_BTRFS_GENS_BOOKMARK_KEY);
+        commit_fs_bookmark(Some(&cache), &d0);
+
+        // Next scan: `/` generation changed (1000 -> 1001), while `/srv/share` (500) and
+        // `/var/lib/ads` (200) are UNCHANGED!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-btrfs-1",
+            "mount_point": "/",
+            "mode": "fd_write_only",
+            "overflow_epoch": 0,
+            "seq": 11,
+            "min_seq": 10,
+            "updated_at": now_ts + 10,
+            "btrfs_subvol_gens": {
+                "/": 1001,
+                "/srv/share": 500,
+                "/var/lib/ads": 200
+            },
+            "events": [
+                { "seq": 11, "dir": "/home/operator/active" }
+            ]
+        }));
+        let d1 = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 10);
+        assert!(d1.available);
+        assert!(d1.requires_meta_check_for(Path::new("/")));
+        assert!(d1.requires_meta_check_for(Path::new("/home/operator/proj")));
+        assert!(!d1.requires_meta_check_for(Path::new("/srv/share")));
+        assert!(!d1.requires_meta_check_for(Path::new("/srv/share/models/llm")));
+        assert!(!d1.requires_meta_check_for(Path::new("/var/lib/ads/cache")));
+        // Prefix collision check: `/srv/share2` is under `/`, NOT `/srv/share`!
+        assert!(d1.requires_meta_check_for(Path::new("/srv/share2/foo")));
+        commit_fs_bookmark(Some(&cache), &d1);
+
+        // Reverse case: `/` is UNCHANGED (1001 == 1001), while `/srv/share` CHANGED (500 -> 501)!
+        // Longest matching prefix must return `true` for `/srv/share/*` and `false` for `/home/*`!
+        write_journal(&serde_json::json!({
+            "boot_id": "boot-btrfs-1",
+            "mount_point": "/",
+            "mode": "fd_write_only",
+            "overflow_epoch": 0,
+            "seq": 11,
+            "min_seq": 10,
+            "updated_at": now_ts + 20,
+            "btrfs_subvol_gens": {
+                "/": 1001,
+                "/srv/share": 501,
+                "/var/lib/ads": 200
+            },
+            "events": []
+        }));
+        let d2 = capture_linux_fanotify_delta(Some(&cache), Some(&journal_path), now_ts + 20);
+        assert!(d2.available);
+        assert!(!d2.requires_meta_check_for(Path::new("/")));
+        assert!(!d2.requires_meta_check_for(Path::new("/home/operator/proj")));
+        assert!(d2.requires_meta_check_for(Path::new("/srv/share")));
+        assert!(d2.requires_meta_check_for(Path::new("/srv/share/models/llm")));
+        assert!(!d2.requires_meta_check_for(Path::new("/var/lib/ads/cache")));
+
+        // On `fid_full` mode, `requires_meta_check_for` is always `false`.
+        let fid_delta = FsChangeDelta {
+            available: true,
+            source: "linux:fanotify".into(),
+            ..Default::default()
+        };
+        assert!(!fid_delta.requires_meta_check_for(Path::new("/")));
+        assert!(!fid_delta.requires_meta_check_for(Path::new("/srv/share")));
     }
 
     #[cfg(target_os = "macos")]

@@ -36,19 +36,34 @@ const XCODE_CACHE_BYPASS_PROCS: &[&str] = &[
 /// Cache TTL (30 minutes) for parsed `xcrun simctl` runtime & device JSON output.
 const XCODE_SIMCTL_CACHE_TTL_SECS: i64 = 30 * 60;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct XcodeCacheMtimes {
     devices_mtime: Option<i64>,
     volumes_mtime: Option<i64>,
     images_mtime: Option<i64>,
-    derived_data_mtime: Option<i64>,
+    #[serde(default)]
+    xcode_app_mtime: Option<i64>,
+    #[serde(default)]
+    xcode_select_mtime: Option<i64>,
+    #[serde(default)]
+    dev_dir_mtime: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct XcodeSimctlCache {
     cached_at: i64,
     mtimes: XcodeCacheMtimes,
+    #[serde(default = "default_true")]
+    simctl_available: bool,
+    #[serde(default)]
+    unavailable_reason: Option<String>,
+    #[serde(default)]
     runtimes: Vec<SimRuntimeEntry>,
+    #[serde(default)]
     devices: SimDevicesResponse,
 }
 
@@ -74,7 +89,7 @@ pub struct SimRuntimeEntry {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SimDevicesResponse {
     #[serde(default)]
     devices: BTreeMap<String, Vec<SimDeviceEntry>>,
@@ -108,9 +123,9 @@ fn capture_xcode_cache_mtimes() -> XcodeCacheMtimes {
         ))),
         volumes_mtime: path_mtime(Path::new("/Library/Developer/CoreSimulator/Volumes")),
         images_mtime: path_mtime(Path::new("/Library/Developer/CoreSimulator/Images")),
-        derived_data_mtime: path_mtime(&crate::config::expand_tilde(&PathBuf::from(
-            "~/Library/Developer/Xcode/DerivedData",
-        ))),
+        xcode_app_mtime: path_mtime(Path::new("/Applications/Xcode.app")),
+        xcode_select_mtime: path_mtime(Path::new("/var/db/xcode_select_link")),
+        dev_dir_mtime: path_mtime(Path::new("/Library/Developer")),
     }
 }
 
@@ -136,23 +151,11 @@ fn load_valid_simctl_cache(
     Some(parsed)
 }
 
-fn save_simctl_cache(
-    state_dir: &Path,
-    mtimes: &XcodeCacheMtimes,
-    now_ts: i64,
-    runtimes: &[SimRuntimeEntry],
-    devices: &SimDevicesResponse,
-) {
+fn write_simctl_cache(state_dir: &Path, payload: &XcodeSimctlCache) {
     if std::fs::create_dir_all(state_dir).is_err() {
         return;
     }
-    let payload = XcodeSimctlCache {
-        cached_at: now_ts,
-        mtimes: mtimes.clone(),
-        runtimes: runtimes.to_vec(),
-        devices: devices.clone(),
-    };
-    let Ok(json) = serde_json::to_string(&payload) else {
+    let Ok(json) = serde_json::to_string(payload) else {
         return;
     };
     let target = state_dir.join("xcode_simctl_cache.json");
@@ -163,6 +166,54 @@ fn save_simctl_cache(
     if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+fn save_simctl_cache(
+    state_dir: &Path,
+    mtimes: &XcodeCacheMtimes,
+    now_ts: i64,
+    runtimes: &[SimRuntimeEntry],
+    devices: &SimDevicesResponse,
+) {
+    write_simctl_cache(
+        state_dir,
+        &XcodeSimctlCache {
+            cached_at: now_ts,
+            mtimes: mtimes.clone(),
+            simctl_available: true,
+            unavailable_reason: None,
+            runtimes: runtimes.to_vec(),
+            devices: devices.clone(),
+        },
+    );
+}
+
+fn save_simctl_unavailable_cache(
+    state_dir: &Path,
+    mtimes: &XcodeCacheMtimes,
+    now_ts: i64,
+    reason: &str,
+) {
+    write_simctl_cache(
+        state_dir,
+        &XcodeSimctlCache {
+            cached_at: now_ts,
+            mtimes: mtimes.clone(),
+            simctl_available: false,
+            unavailable_reason: Some(reason.to_string()),
+            runtimes: Vec::new(),
+            devices: SimDevicesResponse::default(),
+        },
+    );
+}
+
+fn is_simctl_missing_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unable to find utility")
+        || lower.contains("not a developer tool")
+        || lower.contains("invalid active developer path")
+        || lower.contains("requires xcode")
+        || lower.contains("no developer tools")
 }
 
 pub fn collect(
@@ -229,8 +280,20 @@ pub fn collect_with_delta(
 
         let (runtimes_opt, devices_opt) = if let Some(hit) = cached {
             details.push("simctl_cache=hit".into());
-            (Some(hit.runtimes), Some(hit.devices))
+            if hit.simctl_available {
+                (Some(hit.runtimes), Some(hit.devices))
+            } else {
+                let reason = hit
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("not installed");
+                details.push(format!("simctl runtimes unavailable ({})", reason));
+                (None, None)
+            }
         } else {
+            let mut simctl_missing_reason: Option<String> = None;
+            let mut runtime_exit_err_reason: Option<String> = None;
+
             let rts = match run_cmd_with_timeout(
                 "/usr/bin/xcrun",
                 &["simctl", "runtime", "list", "-j"],
@@ -246,10 +309,20 @@ pub fn collect_with_delta(
                 },
                 Ok(out) => {
                     // On hosts without Xcode / CoreSimulator installed, xcrun exits non-zero cleanly.
-                    details.push(format!(
-                        "simctl runtimes unavailable ({})",
-                        out.stderr.lines().next().unwrap_or("not installed")
-                    ));
+                    let reason = out
+                        .stderr
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("not installed")
+                        .to_string();
+                    details.push(format!("simctl runtimes unavailable ({})", reason));
+                    if is_simctl_missing_stderr(&out.stderr) {
+                        simctl_missing_reason = Some(reason);
+                    } else {
+                        runtime_exit_err_reason = Some(reason);
+                    }
                     None
                 }
                 Err(e) => {
@@ -258,19 +331,33 @@ pub fn collect_with_delta(
                 }
             };
 
-            let devs = run_cmd_with_timeout(
-                "/usr/bin/xcrun",
-                &["simctl", "list", "devices", "-j"],
-                Duration::from_secs(20),
-            )
-            .ok()
-            .filter(|out| out.success)
-            .and_then(|out| serde_json::from_str::<SimDevicesResponse>(&out.stdout).ok());
+            let (devs, devices_exited_nonzero) = if simctl_missing_reason.is_some() {
+                (None, true)
+            } else {
+                match run_cmd_with_timeout(
+                    "/usr/bin/xcrun",
+                    &["simctl", "list", "devices", "-j"],
+                    Duration::from_secs(20),
+                ) {
+                    Ok(out) if out.success => (
+                        serde_json::from_str::<SimDevicesResponse>(&out.stdout).ok(),
+                        false,
+                    ),
+                    Ok(_) => (None, true),
+                    Err(_) => (None, false),
+                }
+            };
 
-            if let (Some(sd), Some(mtimes), Some(r), Some(d)) =
-                (state_dir, current_mtimes.as_ref(), rts.as_ref(), devs.as_ref())
-            {
-                save_simctl_cache(sd, mtimes, now_ts, r, d);
+            if let (Some(sd), Some(mtimes)) = (state_dir, current_mtimes.as_ref()) {
+                if let (Some(r), Some(d)) = (rts.as_ref(), devs.as_ref()) {
+                    save_simctl_cache(sd, mtimes, now_ts, r, d);
+                } else if let Some(reason) = simctl_missing_reason.as_deref() {
+                    save_simctl_unavailable_cache(sd, mtimes, now_ts, reason);
+                } else if devices_exited_nonzero
+                    && let Some(reason) = runtime_exit_err_reason.as_deref()
+                {
+                    save_simctl_unavailable_cache(sd, mtimes, now_ts, reason);
+                }
             }
 
             (rts, devs)
@@ -739,7 +826,9 @@ mod tests {
             devices_mtime: Some(1_000),
             volumes_mtime: Some(2_000),
             images_mtime: None,
-            derived_data_mtime: Some(3_000),
+            xcode_app_mtime: Some(3_000),
+            xcode_select_mtime: Some(3_100),
+            dev_dir_mtime: Some(3_200),
         };
         let runtimes = vec![SimRuntimeEntry {
             identifier: "RT-1".into(),
@@ -759,16 +848,21 @@ mod tests {
         let now_ts = 1_700_000_000;
         save_simctl_cache(&state_dir, &mtimes, now_ts, &runtimes, &devices);
 
-        // Fresh + matching mtimes + idle -> HIT!
+        // Fresh + matching mtimes + idle -> HIT! (DerivedData is NOT in XcodeCacheMtimes,
+        // so DerivedData mutations never bust simctl cache!)
         let hit = load_valid_simctl_cache(&state_dir, &mtimes, now_ts + 600, false)
             .expect("expected simctl cache hit");
+        assert!(hit.simctl_available);
+        assert!(hit.unavailable_reason.is_none());
         assert_eq!(hit.runtimes.len(), 1);
         assert_eq!(hit.runtimes[0].identifier, "RT-1");
+        let raw_json = std::fs::read_to_string(state_dir.join("xcode_simctl_cache.json")).unwrap();
+        assert!(!raw_json.contains("derived_data_mtime"));
 
         // Active Xcode / simctl / CoreSimulatorService process -> BYPASS (miss)!
         assert!(load_valid_simctl_cache(&state_dir, &mtimes, now_ts + 600, true).is_none());
 
-        // Any mtime change -> INVALIDATE (miss)!
+        // Any tracked mtime change -> INVALIDATE (miss)!
         let mut changed = mtimes.clone();
         changed.devices_mtime = Some(1_001);
         assert!(load_valid_simctl_cache(&state_dir, &changed, now_ts + 600, false).is_none());
@@ -777,6 +871,24 @@ mod tests {
         images_created.images_mtime = Some(4_000);
         assert!(
             load_valid_simctl_cache(&state_dir, &images_created, now_ts + 600, false).is_none()
+        );
+
+        let mut xcode_updated = mtimes.clone();
+        xcode_updated.xcode_app_mtime = Some(5_000);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &xcode_updated, now_ts + 600, false).is_none()
+        );
+
+        let mut select_changed = mtimes.clone();
+        select_changed.xcode_select_mtime = Some(5_100);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &select_changed, now_ts + 600, false).is_none()
+        );
+
+        let mut dev_dir_changed = mtimes.clone();
+        dev_dir_changed.dev_dir_mtime = Some(5_200);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &dev_dir_changed, now_ts + 600, false).is_none()
         );
 
         // Expired TTL (>30 min) -> MISS!
@@ -789,5 +901,113 @@ mod tests {
             )
             .is_none()
         );
+
+        // Backward-compat: legacy JSON lacking `simctl_available` defaults to `true`.
+        let legacy_json = r#"{"cached_at":1700000000,"mtimes":{"devices_mtime":1000,"volumes_mtime":2000,"images_mtime":null,"derived_data_mtime":9999},"runtimes":[],"devices":{"devices":{}}}"#;
+        let parsed_legacy: XcodeSimctlCache = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed_legacy.simctl_available);
+        assert!(parsed_legacy.unavailable_reason.is_none());
+    }
+
+    #[test]
+    fn simctl_cache_persists_negative_availability_and_invalidates_on_xcode_install() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let mtimes_no_xcode = XcodeCacheMtimes {
+            devices_mtime: None,
+            volumes_mtime: None,
+            images_mtime: None,
+            xcode_app_mtime: None,
+            xcode_select_mtime: None,
+            dev_dir_mtime: Some(1_500),
+        };
+        let now_ts = 1_700_000_000;
+        let reason = "xcrun: error: unable to find utility \"simctl\", not a developer tool or in PATH";
+
+        save_simctl_unavailable_cache(&state_dir, &mtimes_no_xcode, now_ts, reason);
+
+        // Negative cache hit within 30m TTL!
+        let hit = load_valid_simctl_cache(&state_dir, &mtimes_no_xcode, now_ts + 900, false)
+            .expect("expected negative simctl cache hit");
+        assert!(!hit.simctl_available);
+        assert_eq!(hit.unavailable_reason.as_deref(), Some(reason));
+        assert!(hit.runtimes.is_empty());
+        assert!(hit.devices.devices.is_empty());
+
+        // Immediately invalidated if Xcode.app is installed!
+        let mut installed_xcode = mtimes_no_xcode.clone();
+        installed_xcode.xcode_app_mtime = Some(now_ts + 100);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &installed_xcode, now_ts + 900, false).is_none()
+        );
+
+        // Immediately invalidated if `xcode-select` switches!
+        let mut switched_select = mtimes_no_xcode.clone();
+        switched_select.xcode_select_mtime = Some(now_ts + 200);
+        assert!(
+            load_valid_simctl_cache(&state_dir, &switched_select, now_ts + 900, false).is_none()
+        );
+
+        // Immediately invalidated if `/Library/Developer` changes!
+        let mut changed_dev = mtimes_no_xcode.clone();
+        changed_dev.dev_dir_mtime = Some(now_ts + 300);
+        assert!(load_valid_simctl_cache(&state_dir, &changed_dev, now_ts + 900, false).is_none());
+
+        // Expired after 30m TTL!
+        assert!(
+            load_valid_simctl_cache(
+                &state_dir,
+                &mtimes_no_xcode,
+                now_ts + XCODE_SIMCTL_CACHE_TTL_SECS + 1,
+                false
+            )
+            .is_none()
+        );
+
+        // End-to-end check on macOS: pre-seeded negative cache returns `simctl_cache=hit`
+        // and `simctl runtimes unavailable` without spawning `xcrun`.
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/xcrun").is_file() {
+            let live_state = tmp.path().join("live_state");
+            let live_now = Utc::now();
+            let live_mtimes = capture_xcode_cache_mtimes();
+            save_simctl_unavailable_cache(
+                &live_state,
+                &live_mtimes,
+                live_now.timestamp(),
+                "mock not installed",
+            );
+            let proc_snap = ProcessSnapshot {
+                healthy: true,
+                detail: "test".into(),
+                tmux_paths: Vec::new(),
+                docker_mounts: Vec::new(),
+                proc_active_paths: Vec::new(),
+                proc_path_comms: Vec::new(),
+                running_comms: HashSet::new(),
+            };
+            let cfg = XcodeSimulatorsCollectorConfig::default();
+            let mut next_id = 1usize;
+            let rep = collect_with_delta(
+                &cfg,
+                Some(&live_state),
+                live_now,
+                &proc_snap,
+                None,
+                None,
+                &mut next_id,
+            );
+            assert!(rep.ok);
+            assert!(
+                rep.detail.contains("simctl_cache=hit"),
+                "expected simctl_cache=hit in detail, got: {}",
+                rep.detail
+            );
+            assert!(
+                rep.detail.contains("simctl runtimes unavailable (mock not installed)"),
+                "expected cached unavailable reason in detail, got: {}",
+                rep.detail
+            );
+        }
     }
 }

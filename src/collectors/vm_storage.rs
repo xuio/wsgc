@@ -3,7 +3,11 @@ use crate::collectors::{
 };
 use crate::config::{CollectorAction, VmStorageCollectorConfig};
 use crate::detectors::process::ProcessSnapshot;
-use crate::fs::measure_directory;
+use crate::fs::fsevents::FsChangeDelta;
+use crate::fs::{
+    DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
+    measure_directory_cached_with_delta,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::os::unix::fs::MetadataExt;
@@ -33,6 +37,19 @@ pub fn collect(
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_delta(cfg, now, proc_snap, None, None, next_id)
+}
+
+/// Same as `collect`, leveraging `dir_cache` + kernel `FsChangeDelta` (`FSEvents` / `fanotify`)
+/// for O(1) measurement of untouched VM bundles, extra VM directories, and snapshot subvolumes.
+pub fn collect_with_delta(
+    cfg: &VmStorageCollectorConfig,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details = Vec::new();
@@ -47,6 +64,8 @@ pub fn collect(
             min_bytes,
             now,
             proc_snap,
+            dir_cache,
+            delta,
             next_id,
             &mut items,
             true,
@@ -66,6 +85,8 @@ pub fn collect(
             min_bytes,
             now,
             proc_snap,
+            dir_cache,
+            delta,
             next_id,
             &mut items,
             false,
@@ -87,6 +108,8 @@ pub fn collect(
             min_bytes,
             now,
             proc_snap,
+            dir_cache,
+            delta,
             next_id,
             &mut items,
             false,
@@ -104,7 +127,15 @@ pub fn collect(
         if let Ok(meta) = std::fs::symlink_metadata(&claude_vm)
             && meta.is_dir()
             && !meta.file_type().is_symlink()
-            && let Ok(stats) = measure_directory(&claude_vm, meta.dev())
+            && let Ok(stats) = measure_directory_cached_with_delta(
+                dir_cache,
+                &claude_vm,
+                meta.dev(),
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+                delta,
+            )
             && stats.total_bytes >= min_bytes
         {
             let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
@@ -137,6 +168,8 @@ pub fn collect(
             "VM disk",
             min_bytes,
             now,
+            dir_cache,
+            delta,
             next_id,
             &mut items,
         );
@@ -147,7 +180,7 @@ pub fn collect(
 
     // 5. VM snapshot directories (e.g. /var/lib/basement/snapshots -> depth 2 e.g. windows11/<snap>)
     for sdir in &cfg.snapshot_dirs {
-        let count = scan_snapshot_dir(sdir, min_bytes, now, next_id, &mut items);
+        let count = scan_snapshot_dir(sdir, min_bytes, now, dir_cache, delta, next_id, &mut items);
         if count > 0 {
             details.push(format!("snapshots={}", count));
         }
@@ -155,7 +188,8 @@ pub fn collect(
 
     // 6. Optional read-only root/service-owned VM dirs (e.g. /private/var/lib/rosetta-builder)
     for rdir in &cfg.readonly_dirs {
-        if let Some((size_bytes, idle_hours)) = measure_maybe_sudo_readonly(rdir, now, cfg.allow_sudo_readonly)
+        if let Some((size_bytes, idle_hours)) =
+            measure_maybe_sudo_readonly(rdir, now, cfg.allow_sudo_readonly, dir_cache, delta)
             && size_bytes >= min_bytes
         {
             let name = rdir
@@ -254,6 +288,8 @@ fn scan_vm_children(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
     check_lima_pid: bool,
@@ -282,7 +318,15 @@ fn scan_vm_children(
         if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
             continue;
         }
-        let Ok(stats) = measure_directory(&p, expected_dev) else {
+        let Ok(stats) = measure_directory_cached_with_delta(
+            dir_cache,
+            &p,
+            expected_dev,
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            delta,
+        ) else {
             continue;
         };
         if stats.total_bytes < min_bytes {
@@ -322,12 +366,15 @@ fn scan_vm_children(
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_vm_entries_or_files(
     base: &Path,
     kind: &str,
     prefix: &str,
     min_bytes: u64,
     now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
@@ -364,7 +411,15 @@ fn scan_vm_entries_or_files(
             };
             (b, meta.mtime())
         } else if meta.is_dir() {
-            let Ok(stats) = measure_directory(&p, expected_dev) else {
+            let Ok(stats) = measure_directory_cached_with_delta(
+                dir_cache,
+                &p,
+                expected_dev,
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+                delta,
+            ) else {
                 continue;
             };
             (stats.total_bytes, stats.newest_mtime_secs)
@@ -394,10 +449,13 @@ fn scan_vm_entries_or_files(
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_snapshot_dir(
     base: &Path,
     min_bytes: u64,
     now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
@@ -427,7 +485,15 @@ fn scan_snapshot_dir(
                 continue;
             }
             // Each btrfs snapshot is its own subvolume (st_dev may differ from parent!), so use sm.dev().
-            let Ok(stats) = measure_directory(&sp, sm.dev()) else {
+            let Ok(stats) = measure_directory_cached_with_delta(
+                dir_cache,
+                &sp,
+                sm.dev(),
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+                delta,
+            ) else {
                 continue;
             };
             if stats.total_bytes < min_bytes {
@@ -463,13 +529,23 @@ fn measure_maybe_sudo_readonly(
     path: &Path,
     now: DateTime<Utc>,
     allow_sudo_readonly: bool,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
 ) -> Option<(u64, Option<f64>)> {
     if !path.exists() {
         return None;
     }
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
-        && let Ok(stats) = measure_directory(path, meta.dev())
+        && let Ok(stats) = measure_directory_cached_with_delta(
+            dir_cache,
+            path,
+            meta.dev(),
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            delta,
+        )
         && stats.total_bytes > 0
     {
         let idle = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
@@ -493,4 +569,74 @@ fn measure_maybe_sudo_readonly(
         .ok()
         .map(|m| ((now.timestamp() - m.mtime()).max(0) as f64) / 3600.0);
     Some((kib.saturating_mul(1024), mtime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn collect_with_delta_caches_extra_vm_dirs_and_snapshots() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let extra_vm_root = tmp.path().join("vms");
+        let vm_bundle = extra_vm_root.join("ubuntu.utm");
+        let snap_root = tmp.path().join("snapshots");
+        let snap_dir = snap_root.join("win11/2026-12-28");
+        std::fs::create_dir_all(&vm_bundle).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(vm_bundle.join("disk.img"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(snap_dir.join("disk.img"), vec![2u8; 2 * 1024 * 1024]).unwrap();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let cfg = VmStorageCollectorConfig {
+            enabled: true,
+            scan_lima: false,
+            scan_parallels: false,
+            scan_utm: false,
+            scan_claude_vm: false,
+            extra_vm_dirs: vec![extra_vm_root],
+            snapshot_dirs: vec![snap_root],
+            readonly_dirs: Vec::new(),
+            allow_sudo_readonly: false,
+            root_manifest_path: None,
+            min_size_mib: 1,
+        };
+
+        let now = Utc::now();
+        let mut next_id = 1usize;
+        let rep1 = collect_with_delta(&cfg, now, &proc_snap, Some(&cache), None, &mut next_id);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 2);
+        assert_eq!(cache.stats(), (0, 2));
+
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut next_id2 = 1usize;
+        let rep2 = collect_with_delta(
+            &cfg,
+            now,
+            &proc_snap,
+            Some(&cache),
+            Some(&clean_delta),
+            &mut next_id2,
+        );
+        assert!(rep2.ok);
+        assert_eq!(rep2.items.len(), 2);
+        assert_eq!(rep2.total_bytes, rep1.total_bytes);
+        assert_eq!(cache.stats(), (2, 2));
+    }
 }

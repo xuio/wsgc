@@ -2,11 +2,105 @@ use crate::collectors::{
     CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id, run_cmd_with_timeout,
 };
 use crate::config::{CollectorAction, SystemJunkCollectorConfig};
-use crate::fs::measure_directory;
+use crate::fs::fsevents::FsChangeDelta;
+use crate::fs::{
+    DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
+    measure_directory_cached_with_delta,
+};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const JOURNAL_USAGE_CACHE_FILENAME: &str = "journal_usage_cache.json";
+const JOURNAL_USAGE_CACHE_TTL_SECS: i64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JournalUsageFingerprint {
+    journal_dir_mtime: Option<i64>,
+    machine_dir_mtimes: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JournalUsageCache {
+    cached_at: i64,
+    fingerprint: JournalUsageFingerprint,
+    bytes: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn capture_journal_usage_fingerprint_in(journal_root: &Path) -> JournalUsageFingerprint {
+    let journal_dir_mtime = std::fs::symlink_metadata(journal_root)
+        .ok()
+        .map(|m| m.mtime());
+    let mut machine_dir_mtimes = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(journal_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && meta.is_dir()
+                && !meta.file_type().is_symlink()
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                machine_dir_mtimes.push((name, meta.mtime()));
+            }
+        }
+    }
+    machine_dir_mtimes.sort_by(|a, b| a.0.cmp(&b.0));
+    JournalUsageFingerprint {
+        journal_dir_mtime,
+        machine_dir_mtimes,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn load_cached_journal_usage(
+    state_dir: &Path,
+    expected_fp: &JournalUsageFingerprint,
+    now_ts: i64,
+) -> Option<u64> {
+    let cache_path = state_dir.join(JOURNAL_USAGE_CACHE_FILENAME);
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let parsed: JournalUsageCache = serde_json::from_str(&raw).ok()?;
+    if parsed.fingerprint != *expected_fp {
+        return None;
+    }
+    let age = now_ts.checked_sub(parsed.cached_at)?;
+    if !(0..=JOURNAL_USAGE_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    Some(parsed.bytes)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn save_cached_journal_usage(
+    state_dir: &Path,
+    fingerprint: &JournalUsageFingerprint,
+    now_ts: i64,
+    bytes: u64,
+) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let payload = JournalUsageCache {
+        cached_at: now_ts,
+        fingerprint: fingerprint.clone(),
+        bytes,
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let target = state_dir.join(JOURNAL_USAGE_CACHE_FILENAME);
+    let tmp = state_dir.join(format!(
+        ".{}.tmp.{}",
+        JOURNAL_USAGE_CACHE_FILENAME,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 /// Strictly read-only collector for OS-level junk & forgotten accumulations:
 /// - User Trash (`~/.Trash` on macOS, `~/.local/share/Trash/files` on Linux)
@@ -22,6 +116,20 @@ pub fn collect(
     now: DateTime<Utc>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_delta(cfg, None, now, None, None, next_id)
+}
+
+/// Same as `collect`, leveraging `dir_cache` + kernel `FsChangeDelta` for O(1) measurement of
+/// untouched Trash/coredump/crash-report directories and caching Linux `journalctl --disk-usage`
+/// in `<state_dir>/journal_usage_cache.json` (5m TTL, fingerprinted on `/var/log/journal` mtimes).
+pub fn collect_with_delta(
+    cfg: &SystemJunkCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details: Vec<String> = Vec::new();
@@ -35,7 +143,7 @@ pub fn collect(
         };
         for raw in trash_candidates {
             let p = crate::config::expand_tilde(&PathBuf::from(raw));
-            if let Some((bytes, idle_h)) = measure_dir_safe(&p, now)
+            if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
                 && bytes >= min_bytes
             {
                 items.push(CollectorItem {
@@ -63,7 +171,7 @@ pub fn collect(
     // 2. Linux systemd coredumps (/var/lib/systemd/coredump)
     if cfg.scan_coredumps && cfg!(target_os = "linux") {
         let p = Path::new("/var/lib/systemd/coredump");
-        if let Some((bytes, idle_h)) = measure_dir_safe(p, now)
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(p, now, dir_cache, delta)
             && bytes >= min_bytes
         {
             items.push(CollectorItem {
@@ -88,8 +196,9 @@ pub fn collect(
     }
 
     // 3. Linux systemd journal disk usage (`journalctl --disk-usage`)
-    if cfg.scan_systemd_journal && cfg!(target_os = "linux")
-        && let Some(bytes) = inspect_systemd_journal_bytes()
+    if cfg.scan_systemd_journal
+        && cfg!(target_os = "linux")
+        && let Some(bytes) = inspect_systemd_journal_bytes_cached(state_dir, now.timestamp())
         && bytes >= min_bytes
     {
         items.push(CollectorItem {
@@ -125,7 +234,7 @@ pub fn collect(
             ),
         ] {
             let p = crate::config::expand_tilde(&PathBuf::from(raw));
-            if let Some((bytes, idle_h)) = measure_dir_safe(&p, now)
+            if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
                 && bytes >= min_bytes
             {
                 items.push(CollectorItem {
@@ -165,22 +274,47 @@ pub fn collect(
     }
 }
 
-fn measure_dir_safe(path: &Path, now: DateTime<Utc>) -> Option<(u64, f64)> {
+fn measure_dir_safe_cached(
+    path: &Path,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<(u64, f64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return None;
     }
-    let stats = measure_directory(path, meta.dev()).ok()?;
+    let stats = measure_directory_cached_with_delta(
+        dir_cache,
+        path,
+        meta.dev(),
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        delta,
+    )
+    .ok()?;
     let idle_h = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
     Some((stats.total_bytes, idle_h))
 }
 
-fn inspect_systemd_journal_bytes() -> Option<u64> {
+fn inspect_systemd_journal_bytes_cached(state_dir: Option<&Path>, now_ts: i64) -> Option<u64> {
+    let fp = state_dir.map(|_| capture_journal_usage_fingerprint_in(Path::new("/var/log/journal")));
+    if let (Some(sd), Some(expected_fp)) = (state_dir, fp.as_ref())
+        && let Some(cached_bytes) = load_cached_journal_usage(sd, expected_fp, now_ts)
+    {
+        return Some(cached_bytes);
+    }
+
     let out = run_cmd_with_timeout("journalctl", &["--disk-usage"], Duration::from_secs(5)).ok()?;
     if !out.success {
         return None;
     }
-    parse_journalctl_disk_usage(&out.stdout)
+    let bytes = parse_journalctl_disk_usage(&out.stdout)?;
+    if let (Some(sd), Some(expected_fp)) = (state_dir, fp.as_ref()) {
+        save_cached_journal_usage(sd, expected_fp, now_ts, bytes);
+    }
+    Some(bytes)
 }
 
 pub fn parse_journalctl_disk_usage(raw: &str) -> Option<u64> {
@@ -225,5 +359,76 @@ mod tests {
         let s2 = "Archived and active journals take up 1.5G in the file system.\n";
         let b2 = parse_journalctl_disk_usage(s2).unwrap();
         assert_eq!(b2, (1.5 * 1024.0 * 1024.0 * 1024.0) as u64);
+    }
+
+    #[test]
+    fn measure_dir_safe_cached_hits_dir_cache_with_clean_delta() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let trash_dir = tmp.path().join("trash");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        std::fs::write(trash_dir.join("big.bin"), vec![1u8; 65_536]).unwrap();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let now = Utc::now();
+
+        // First scan populates cache (miss).
+        let (bytes1, _) = measure_dir_safe_cached(&trash_dir, now, Some(&cache), None).unwrap();
+        assert!(bytes1 > 0);
+        assert_eq!(cache.stats(), (0, 1));
+
+        // Second scan with clean kernel delta hits cache in O(1)!
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let (bytes2, _) =
+            measure_dir_safe_cached(&trash_dir, now, Some(&cache), Some(&clean_delta)).unwrap();
+        assert_eq!(bytes2, bytes1);
+        assert_eq!(cache.stats(), (1, 1));
+    }
+
+    #[test]
+    fn journal_usage_cache_hits_expires_and_invalidates_on_machine_dir_mtime() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let journal_root = tmp.path().join("journal");
+        let machine_dir = journal_root.join("deadbeef0123456789");
+        std::fs::create_dir_all(&machine_dir).unwrap();
+
+        let fp0 = capture_journal_usage_fingerprint_in(&journal_root);
+        assert_eq!(fp0.machine_dir_mtimes.len(), 1);
+        let t0 = 1_800_000_000i64;
+        save_cached_journal_usage(&state_dir, &fp0, t0, 992_000_000);
+
+        // Hit within 300s TTL.
+        assert_eq!(
+            load_cached_journal_usage(&state_dir, &fp0, t0 + 200),
+            Some(992_000_000)
+        );
+        // Miss after TTL (> 300s).
+        assert!(load_cached_journal_usage(&state_dir, &fp0, t0 + 301).is_none());
+
+        // Bump child machine-id dir mtime -> fingerprint changes -> cache miss!
+        let new_mtime = fp0.machine_dir_mtimes[0].1 + 60;
+        let cpath = std::ffi::CString::new(machine_dir.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: new_mtime as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: new_mtime as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) }, 0);
+
+        let fp1 = capture_journal_usage_fingerprint_in(&journal_root);
+        assert_ne!(fp0, fp1);
+        assert!(load_cached_journal_usage(&state_dir, &fp1, t0 + 10).is_none());
     }
 }

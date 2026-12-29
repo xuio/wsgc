@@ -1,6 +1,6 @@
 use crate::error::{Result, WsgcError};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,17 @@ pub const DEFAULT_MAX_EVENTS: usize = 8192;
 
 /// Default poll/flush coalescing interval in milliseconds.
 pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 500;
+
+/// Fanotify journal operating mode when full `FAN_REPORT_FID | FAN_REPORT_DIR_FID` is active.
+pub const FANOTIFY_MODE_FID_FULL: &str = "fid_full";
+
+/// Fanotify journal operating mode when classic FD-mode fallback is active (e.g. Linux Btrfs
+/// multi-subvolume filesystems where `FAN_REPORT_FID` + `FAN_MARK_FILESYSTEM` returns `EXDEV`).
+pub const FANOTIFY_MODE_FD_WRITE_ONLY: &str = "fd_write_only";
+
+fn default_journal_mode() -> String {
+    FANOTIFY_MODE_FID_FULL.to_string()
+}
 
 /// Maximum interval between heartbeat rewrites of `dirty-dirs.json` when idle (60 seconds).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -35,6 +46,8 @@ const FAN_MARK_ADD: u32 = 0x0000_0001;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const FAN_MARK_FILESYSTEM: u32 = 0x0000_0100;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const FAN_MODIFY: u64 = 0x0000_0002;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const FAN_CLOSE_WRITE: u64 = 0x0000_0008;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -63,6 +76,56 @@ const FAN_EVENT_INFO_TYPE_DFID: u8 = 3;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_HANDLE_SZ: usize = 128;
 
+/// Linux UAPI `struct btrfs_ioctl_timespec` (`<linux/btrfs.h>`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BtrfsIoctlTimespec {
+    sec: u64,
+    nsec: u32,
+}
+
+/// Linux UAPI `struct btrfs_ioctl_get_subvol_info_args` (`<linux/btrfs.h>`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BtrfsIoctlGetSubvolInfoArgs {
+    treeid: u64,
+    name: [u8; 256],
+    parent_id: u64,
+    dirid: u64,
+    generation: u64,
+    flags: u64,
+    uuid: [u8; 16],
+    parent_uuid: [u8; 16],
+    received_uuid: [u8; 16],
+    ctransid: u64,
+    otransid: u64,
+    stransid: u64,
+    rtransid: u64,
+    ctime: BtrfsIoctlTimespec,
+    otime: BtrfsIoctlTimespec,
+    stime: BtrfsIoctlTimespec,
+    rtime: BtrfsIoctlTimespec,
+    reserved: [u64; 8],
+}
+
+/// Linux UAPI `_IOR(0x94, 60, struct btrfs_ioctl_get_subvol_info_args)` = `0x81f8_943c`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const BTRFS_IOC_GET_SUBVOL_INFO: u32 = 0x8000_0000
+    | ((std::mem::size_of::<BtrfsIoctlGetSubvolInfoArgs>() as u32) << 16)
+    | (0x94 << 8)
+    | 60;
+
+const _: () = {
+    assert!(std::mem::size_of::<BtrfsIoctlTimespec>() == 16);
+    assert!(std::mem::size_of::<BtrfsIoctlGetSubvolInfoArgs>() == 504);
+    assert!(std::mem::offset_of!(BtrfsIoctlGetSubvolInfoArgs, generation) == 280);
+    assert!(std::mem::offset_of!(BtrfsIoctlGetSubvolInfoArgs, ctransid) == 344);
+    assert!(std::mem::offset_of!(BtrfsIoctlGetSubvolInfoArgs, reserved) == 440);
+    assert!(BTRFS_IOC_GET_SUBVOL_INFO == 0x81f8_943c);
+};
+
 #[cfg(target_os = "linux")]
 const _: () = {
     assert!(std::mem::size_of::<libc::fanotify_event_metadata>() == FANOTIFY_METADATA_MIN_LEN);
@@ -83,10 +146,14 @@ pub struct FanotifyJournalEvent {
 pub struct FanotifyJournal {
     pub boot_id: String,
     pub mount_point: String,
+    #[serde(default = "default_journal_mode")]
+    pub mode: String,
     pub overflow_epoch: u64,
     pub seq: u64,
     pub min_seq: u64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub btrfs_subvol_gens: BTreeMap<String, u64>,
     pub events: Vec<FanotifyJournalEvent>,
 }
 
@@ -96,6 +163,8 @@ pub struct FanotifyJournal {
 struct JournalState {
     boot_id: String,
     mount_point: String,
+    mode: String,
+    btrfs_subvol_gens: BTreeMap<String, u64>,
     ignore_prefixes: Vec<PathBuf>,
     max_events: usize,
     overflow_epoch: u64,
@@ -131,6 +200,8 @@ impl JournalState {
         Self {
             boot_id,
             mount_point: mount_point.to_string_lossy().into_owned(),
+            mode: FANOTIFY_MODE_FID_FULL.to_string(),
+            btrfs_subvol_gens: BTreeMap::new(),
             ignore_prefixes,
             max_events: cap,
             overflow_epoch: 0,
@@ -140,6 +211,14 @@ impl JournalState {
             window_seen: HashSet::new(),
             dirty: false,
         }
+    }
+
+    fn set_mode(&mut self, mode: String) {
+        self.mode = mode;
+    }
+
+    fn set_btrfs_subvol_gens(&mut self, gens: BTreeMap<String, u64>) {
+        self.btrfs_subvol_gens = gens;
     }
 
     fn is_ignored_dir(&self, dir: &str) -> bool {
@@ -189,10 +268,12 @@ impl JournalState {
         FanotifyJournal {
             boot_id: self.boot_id.clone(),
             mount_point: self.mount_point.clone(),
+            mode: self.mode.clone(),
             overflow_epoch: self.overflow_epoch,
             seq: self.seq,
             min_seq: self.min_seq,
             updated_at: now_ts,
+            btrfs_subvol_gens: self.btrfs_subvol_gens.clone(),
             events: self.events.iter().cloned().collect(),
         }
     }
@@ -215,6 +296,10 @@ enum ParsedFanotifyEvent<'a> {
         mask: u64,
         info_type: u8,
         raw_file_handle: &'a [u8],
+    },
+    Fd {
+        fd: i32,
+        mask: u64,
     },
 }
 
@@ -299,19 +384,94 @@ fn parse_fanotify_event_records(buf: &[u8]) -> Vec<ParsedFanotifyEvent<'_>> {
                 raw_file_handle,
             });
         } else if fd >= 0 {
-            // Preserve fd so caller can close it even if no FID record matched.
-            out.push(ParsedFanotifyEvent::Fid {
-                fd,
-                mask,
-                info_type: 0,
-                raw_file_handle: &[],
-            });
+            out.push(ParsedFanotifyEvent::Fd { fd, mask });
         }
 
         offset = event_end;
     }
 
     out
+}
+
+/// Returns `true` when a Tier-1 `FAN_REPORT_FID` `fanotify_mark(2)` errno indicates that
+/// the target filesystem (e.g. multi-subvolume Btrfs returning `EXDEV`) does not support
+/// FID filesystem marks and should fall back cleanly to classic FD-mode `FAN_MARK_FILESYSTEM`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_fid_mark_fallback_errno(raw_os_error: Option<i32>) -> bool {
+    matches!(
+        raw_os_error,
+        Some(libc::EXDEV | libc::ENODEV | libc::EOPNOTSUPP | libc::EINVAL)
+    )
+}
+
+/// Decode octal escape sequences used by Linux `/proc/self/mountinfo` (e.g. `\040` -> `' '`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse writable Btrfs mountpoints from `/proc/self/mountinfo`, skipping read-only mounts,
+/// `/nix/store`, and container overlay mounts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_writable_btrfs_mountpoints(mountinfo: &str) -> Vec<String> {
+    let mut mounts = BTreeSet::new();
+    for line in mountinfo.lines() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        let Some(sep_idx) = tokens.iter().position(|&t| t == "-") else {
+            continue;
+        };
+        if sep_idx < 6 || sep_idx + 3 >= tokens.len() {
+            continue;
+        }
+        let fstype = tokens[sep_idx + 1];
+        if fstype != "btrfs" {
+            continue;
+        }
+        let mount_opts = tokens[5];
+        let super_opts = tokens[sep_idx + 3];
+        let mount_rw = mount_opts.split(',').any(|o| o == "rw")
+            && !mount_opts.split(',').any(|o| o == "ro");
+        let super_ro = super_opts.split(',').any(|o| o == "ro");
+        if !mount_rw || super_ro {
+            continue;
+        }
+        let decoded = unescape_mountinfo_path(tokens[4]);
+        let clean = clean_dir_string(Path::new(&decoded));
+        if clean == "/nix/store"
+            || clean.starts_with("/nix/store/")
+            || clean == "/var/lib/containers/storage/overlay"
+            || clean.starts_with("/var/lib/containers/storage/overlay/")
+            || clean == "/proc"
+            || clean.starts_with("/proc/")
+            || clean == "/sys"
+            || clean.starts_with("/sys/")
+        {
+            continue;
+        }
+        mounts.insert(clean);
+    }
+    mounts.into_iter().collect()
 }
 
 /// Normalize a `/proc/self/fd/<N>` symlink target to a clean absolute directory path.
@@ -448,26 +608,7 @@ pub fn run_fs_journal(
             source,
         })?;
 
-    let fan_fd = init_fanotify_group(mount_point)?;
-    let mark_flags = FAN_MARK_ADD | FAN_MARK_FILESYSTEM;
-    let event_mask: u64 =
-        FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_CLOSE_WRITE | FAN_ONDIR;
-    #[allow(clippy::unnecessary_cast)]
-    let mark_rc = unsafe {
-        libc::fanotify_mark(
-            fan_fd.as_raw_fd(),
-            mark_flags,
-            event_mask as _,
-            libc::AT_FDCWD,
-            c_mount.as_ptr(),
-        )
-    };
-    if mark_rc != 0 {
-        return Err(WsgcError::Io {
-            path: mount_point.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        });
-    }
+    let (fan_fd, mode) = init_and_mark_fanotify(mount_point, &c_mount)?;
 
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
@@ -476,10 +617,13 @@ pub fn run_fs_journal(
         .unwrap_or_else(|| "unknown".to_string());
 
     let mut state = JournalState::new(boot_id, mount_point, output_path, max_events);
+    state.set_mode(mode);
+    state.set_btrfs_subvol_gens(collect_btrfs_subvol_gens());
+
     let flush_interval = Duration::from_millis(flush_interval_ms.clamp(50, 60_000));
     let heartbeat_interval = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
 
-    // Publish initial empty journal immediately so readers observe a valid boot_id/seq at startup.
+    // Publish initial empty journal immediately so readers observe a valid boot_id/seq/mode at startup.
     write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()))?;
     state.mark_flushed();
     let mut last_flush = Instant::now();
@@ -577,6 +721,11 @@ pub fn run_fs_journal(
                                 state.record_dir(dir);
                             }
                         }
+                        ParsedFanotifyEvent::Fd { fd, mask } => {
+                            if let Some(dir) = resolve_fd_to_dir(fd, mask) {
+                                state.record_dir(dir);
+                            }
+                        }
                     }
                 }
 
@@ -588,6 +737,7 @@ pub fn run_fs_journal(
 
         let now_elapsed = last_flush.elapsed();
         if (state.dirty && now_elapsed >= flush_interval) || now_elapsed >= heartbeat_interval {
+            state.set_btrfs_subvol_gens(collect_btrfs_subvol_gens());
             write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()))?;
             state.mark_flushed();
             last_flush = Instant::now();
@@ -595,13 +745,101 @@ pub fn run_fs_journal(
     }
 
     if state.dirty {
+        state.set_btrfs_subvol_gens(collect_btrfs_subvol_gens());
         write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()))?;
         state.mark_flushed();
     }
 
     return Ok(());
 
-    fn init_fanotify_group(mount_point: &Path) -> Result<OwnedFd> {
+    /// Two-tier fanotify initialization:
+    /// - Tier 1 (`fid_full`): `FAN_REPORT_FID | FAN_REPORT_DIR_FID` + `FAN_MARK_FILESYSTEM`.
+    /// - Tier 2 (`fd_write_only`): automatic fallback when `fanotify_mark` returns `EXDEV`
+    ///   (multi-subvolume Btrfs) or `ENODEV`/`EOPNOTSUPP`, using classic FD-mode
+    ///   `FAN_MARK_FILESYSTEM` with `FAN_CLOSE_WRITE | FAN_MODIFY | FAN_ONDIR`.
+    fn init_and_mark_fanotify(mount_point: &Path, c_mount: &CString) -> Result<(OwnedFd, String)> {
+        let mark_flags = FAN_MARK_ADD | FAN_MARK_FILESYSTEM;
+
+        // Tier 1: FID mode (captures creates, deletes, renames, and close-writes).
+        match init_fanotify_fid_group() {
+            Ok(fid_fd) => {
+                let fid_mask: u64 = FAN_CREATE
+                    | FAN_DELETE
+                    | FAN_MOVED_FROM
+                    | FAN_MOVED_TO
+                    | FAN_CLOSE_WRITE
+                    | FAN_ONDIR;
+                #[allow(clippy::unnecessary_cast)]
+                let mark_rc = unsafe {
+                    libc::fanotify_mark(
+                        fid_fd.as_raw_fd(),
+                        mark_flags,
+                        fid_mask as _,
+                        libc::AT_FDCWD,
+                        c_mount.as_ptr(),
+                    )
+                };
+                if mark_rc == 0 {
+                    return Ok((fid_fd, FANOTIFY_MODE_FID_FULL.to_string()));
+                }
+                let err = std::io::Error::last_os_error();
+                if !is_fid_mark_fallback_errno(err.raw_os_error()) {
+                    return Err(WsgcError::Io {
+                        path: mount_point.to_path_buf(),
+                        source: err,
+                    });
+                }
+                // Drop Tier-1 `fid_fd` and fall through to Tier-2 FD mode.
+            }
+            Err(err) => {
+                if !matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                ) {
+                    return Err(WsgcError::Io {
+                        path: mount_point.to_path_buf(),
+                        source: err,
+                    });
+                }
+            }
+        }
+
+        // Tier 2: Classic FD-mode fallback (monitors all subvolumes on Btrfs without EXDEV).
+        let raw_fd = unsafe {
+            libc::fanotify_init(
+                FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF,
+                (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(WsgcError::Io {
+                path: mount_point.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let fd_group = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let fd_mask: u64 = FAN_CLOSE_WRITE | FAN_MODIFY | FAN_ONDIR;
+        #[allow(clippy::unnecessary_cast)]
+        let mark_rc = unsafe {
+            libc::fanotify_mark(
+                fd_group.as_raw_fd(),
+                mark_flags,
+                fd_mask as _,
+                libc::AT_FDCWD,
+                c_mount.as_ptr(),
+            )
+        };
+        if mark_rc != 0 {
+            return Err(WsgcError::Io {
+                path: mount_point.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+
+        Ok((fd_group, FANOTIFY_MODE_FD_WRITE_ONLY.to_string()))
+    }
+
+    fn init_fanotify_fid_group() -> std::io::Result<OwnedFd> {
         let base_flags = FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF;
         let candidates = [
             base_flags | FAN_REPORT_FID | FAN_REPORT_DIR_FID,
@@ -621,10 +859,67 @@ pub fn run_fs_journal(
                 break;
             }
         }
-        Err(WsgcError::Io {
-            path: mount_point.to_path_buf(),
-            source: last_err.unwrap_or_else(|| std::io::Error::other("fanotify_init failed")),
-        })
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("fanotify_init failed")))
+    }
+
+    /// Resolve a classic FD-mode fanotify event descriptor via `/proc/self/fd/<N>` and
+    /// IMMEDIATELY close `fd` on every path (never leaking kernel descriptors).
+    fn resolve_fd_to_dir(fd: libc::c_int, mask: u64) -> Option<String> {
+        if fd < 0 {
+            return None;
+        }
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let proc_fd_path = format!("/proc/self/fd/{}", owned_fd.as_raw_fd());
+        let resolved = std::fs::read_link(&proc_fd_path).ok()?;
+        let is_dir = if (mask & FAN_ONDIR) != 0 {
+            true
+        } else {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let fstat_rc = unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) };
+            fstat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        };
+        drop(owned_fd);
+        normalize_resolved_event_dir(&resolved, is_dir)
+    }
+
+    /// Query every writable Btrfs mountpoint's current subvolume generation via the
+    /// read-only `BTRFS_IOC_GET_SUBVOL_INFO` ioctl. Returns an empty map on non-Btrfs hosts.
+    fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
+        let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return BTreeMap::new();
+        };
+        let mounts = parse_writable_btrfs_mountpoints(&raw);
+        let mut gens = BTreeMap::new();
+        for mp in mounts {
+            if let Some(subvol_gen) = read_btrfs_subvol_gen(Path::new(&mp)) {
+                gens.insert(mp, subvol_gen);
+            }
+        }
+        gens
+    }
+
+    fn read_btrfs_subvol_gen(mount_point: &Path) -> Option<u64> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(mount_point)
+            .ok()?;
+        let mut args: BtrfsIoctlGetSubvolInfoArgs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                BTRFS_IOC_GET_SUBVOL_INFO as _,
+                &mut args,
+            )
+        };
+        if rc == 0 {
+            let subvol_gen = args.generation.max(args.ctransid);
+            if subvol_gen > 0 {
+                return Some(subvol_gen);
+            }
+        }
+        None
     }
 
     fn resolve_handle_to_dir(
@@ -945,10 +1240,12 @@ mod tests {
         let journal = FanotifyJournal {
             boot_id: "b1".into(),
             mount_point: "/".into(),
+            mode: FANOTIFY_MODE_FID_FULL.into(),
             overflow_epoch: 0,
             seq: 1,
             min_seq: 1,
             updated_at: 1_798_560_000,
+            btrfs_subvol_gens: BTreeMap::new(),
             events: vec![FanotifyJournalEvent {
                 seq: 1,
                 dir: "/tmp/foo".into(),
@@ -967,5 +1264,117 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn binary_fanotify_parser_decodes_fd_mode_close_write_and_modify_events() {
+        let mut buf = Vec::new();
+
+        // Event 1: FD-mode FAN_CLOSE_WRITE on regular file (fd = 17).
+        buf.extend_from_slice(&24u32.to_ne_bytes());
+        buf.push(FANOTIFY_METADATA_VERSION);
+        buf.push(0);
+        buf.extend_from_slice(&24u16.to_ne_bytes());
+        buf.extend_from_slice(&FAN_CLOSE_WRITE.to_ne_bytes());
+        buf.extend_from_slice(&17i32.to_ne_bytes());
+        buf.extend_from_slice(&4242i32.to_ne_bytes());
+
+        // Event 2: FD-mode FAN_MODIFY | FAN_ONDIR on directory (fd = 19).
+        buf.extend_from_slice(&24u32.to_ne_bytes());
+        buf.push(FANOTIFY_METADATA_VERSION);
+        buf.push(0);
+        buf.extend_from_slice(&24u16.to_ne_bytes());
+        buf.extend_from_slice(&(FAN_MODIFY | FAN_ONDIR).to_ne_bytes());
+        buf.extend_from_slice(&19i32.to_ne_bytes());
+        buf.extend_from_slice(&4243i32.to_ne_bytes());
+
+        let parsed = parse_fanotify_event_records(&buf);
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedFanotifyEvent::Fd {
+                    fd: 17,
+                    mask: FAN_CLOSE_WRITE,
+                },
+                ParsedFanotifyEvent::Fd {
+                    fd: 19,
+                    mask: FAN_MODIFY | FAN_ONDIR,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mode_and_btrfs_subvol_gens_json_roundtrip_and_backward_compat() {
+        let mut gens = BTreeMap::new();
+        gens.insert("/".into(), 145_201);
+        gens.insert("/srv/share".into(), 88_412);
+        gens.insert("/var/lib/ads".into(), 51_009);
+        gens.insert("/var/lib/basement/snapshots".into(), 9_334);
+
+        let mut st = JournalState::new(
+            "boot-btrfs-1".into(),
+            Path::new("/"),
+            Path::new("/run/wsgc-root-telemetry/dirty-dirs.json"),
+            1024,
+        );
+        st.set_mode(FANOTIFY_MODE_FD_WRITE_ONLY.into());
+        st.set_btrfs_subvol_gens(gens.clone());
+        st.record_dir("/home/operator/work".into());
+
+        let snap = st.snapshot(1_800_000_000);
+        let raw = serde_json::to_string(&snap).unwrap();
+        let decoded: FanotifyJournal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.mode, FANOTIFY_MODE_FD_WRITE_ONLY);
+        assert_eq!(decoded.btrfs_subvol_gens, gens);
+        assert_eq!(decoded, snap);
+
+        // Legacy journal without `mode` or `btrfs_subvol_gens` defaults cleanly to `fid_full` + empty map.
+        let legacy = r#"{
+            "boot_id": "legacy-boot",
+            "mount_point": "/",
+            "overflow_epoch": 0,
+            "seq": 5,
+            "min_seq": 1,
+            "updated_at": 1800000000,
+            "events": []
+        }"#;
+        let parsed_legacy: FanotifyJournal = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.mode, FANOTIFY_MODE_FID_FULL);
+        assert!(parsed_legacy.btrfs_subvol_gens.is_empty());
+    }
+
+    #[test]
+    fn parses_writable_btrfs_mountpoints_and_skips_ro_nix_store_and_overlay() {
+        let sample = "\
+25 1 0:23 /@root / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:3,subvol=/@root
+70 25 0:23 /@share /srv/share rw,relatime shared:30 - btrfs /dev/nvme0n1p2 rw,subvol=/@share
+71 25 0:23 /@ads /var/lib/ads rw,relatime shared:31 - btrfs /dev/nvme0n1p2 rw,subvol=/@ads
+72 25 0:23 /@snapshots /var/lib/basement/snapshots rw,relatime shared:32 - btrfs /dev/nvme0n1p2 rw,subvol=/@snapshots
+73 25 0:23 /@nix /nix rw,noatime shared:33 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
+74 73 0:23 /@nix/store /nix/store ro,relatime shared:34 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
+75 25 0:23 /@nix/store /nix/store rw,relatime shared:35 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
+76 25 0:23 /@ovl /var/lib/containers/storage/overlay/abc rw,relatime - btrfs /dev/nvme0n1p2 rw
+77 25 0:23 /@ro /mnt/ro_snap ro,relatime - btrfs /dev/nvme0n1p2 rw
+78 25 0:23 /@ro_super /mnt/ro_super rw,relatime - btrfs /dev/nvme0n1p2 ro
+79 25 0:30 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
+80 25 0:23 /@sp /mnt/my\\040share rw,relatime - btrfs /dev/nvme0n1p2 rw
+";
+        let mounts = parse_writable_btrfs_mountpoints(sample);
+        assert_eq!(
+            mounts,
+            vec![
+                "/".to_string(),
+                "/mnt/my share".to_string(),
+                "/nix".to_string(),
+                "/srv/share".to_string(),
+                "/var/lib/ads".to_string(),
+                "/var/lib/basement/snapshots".to_string(),
+            ]
+        );
+        assert!(is_fid_mark_fallback_errno(Some(libc::EXDEV)));
+        assert!(is_fid_mark_fallback_errno(Some(libc::ENODEV)));
+        assert!(is_fid_mark_fallback_errno(Some(libc::EOPNOTSUPP)));
+        assert!(!is_fid_mark_fallback_errno(Some(libc::EPERM)));
     }
 }

@@ -2,9 +2,30 @@ use crate::config::ExternalQueueConfig;
 use crate::detectors::{
     ActivityState, DetectorHealth, DetectorVerdict, canonical_or_raw, paths_overlap,
 };
+use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// OpenSSH connection-multiplexing flags for remote `fsq` inspection.
+/// Uses a short deterministic ControlPath under `/tmp` with `%C` hash so the path
+/// stays well under macOS's 104-byte Unix domain socket limit while SSH enforces 0600 UID ownership.
+const SSH_MUX_ARGS: [&str; 10] = [
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPath=/tmp/wsgc-ssh-%C",
+    "-o",
+    "ControlPersist=300",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=5",
+];
+
+const LEASES_TAIL_BYTES: u64 = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct ExternalQueueSnapshot {
@@ -128,16 +149,25 @@ fn load_one_queue(name: &str, cfg: &ExternalQueueConfig) -> ExternalQueueSnapsho
         };
     }
 
-    let timing_lease_active = check_timing_lease(cfg);
-
-    let jobs_res = if let Some(ref ssh_host) = cfg.ssh_host {
+    let (jobs_res, local_host_jobs) = if let Some(ref ssh_host) = cfg.ssh_host {
         let remote_dir = cfg.remote_jobs_dir.as_deref().unwrap_or("~/.fsq/jobs");
-        fetch_remote_fsq_jobs(ssh_host, remote_dir, &cfg.host_alias)
+        (
+            fetch_remote_fsq_jobs(ssh_host, remote_dir, &cfg.host_alias),
+            Vec::new(),
+        )
     } else if let Some(ref local_dir) = cfg.jobs_dir {
-        read_local_fsq_jobs(local_dir, &cfg.host_alias)
+        match read_local_fsq_jobs(local_dir, &cfg.host_alias) {
+            Ok((dirs, jobs)) => (Ok(dirs), jobs),
+            Err(err) => (Err(err), Vec::new()),
+        }
     } else {
-        Err("neither jobs_dir nor ssh_host configured".into())
+        (
+            Err("neither jobs_dir nor ssh_host configured".into()),
+            Vec::new(),
+        )
     };
+
+    let timing_lease_active = check_timing_lease(cfg, &local_host_jobs);
 
     match jobs_res {
         Ok(active_dirs) => ExternalQueueSnapshot {
@@ -166,10 +196,20 @@ fn load_one_queue(name: &str, cfg: &ExternalQueueConfig) -> ExternalQueueSnapsho
     }
 }
 
+fn job_matches_host(val: &serde_json::Value, host_alias: &str) -> bool {
+    let job_host = val
+        .get("host")
+        .or_else(|| val.get("target_host"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    job_host.is_empty() || job_host == host_alias
+}
+
+#[allow(clippy::type_complexity)]
 fn read_local_fsq_jobs(
     jobs_dir: &Path,
     host_alias: &str,
-) -> Result<Vec<(PathBuf, String)>, String> {
+) -> Result<(Vec<(PathBuf, String)>, Vec<serde_json::Value>), String> {
     if !jobs_dir.is_dir() {
         return Err(format!(
             "fsq jobs_dir {} does not exist",
@@ -179,6 +219,7 @@ fn read_local_fsq_jobs(
     let entries =
         std::fs::read_dir(jobs_dir).map_err(|e| format!("read {}: {}", jobs_dir.display(), e))?;
     let mut active = Vec::new();
+    let mut host_jobs = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -188,9 +229,12 @@ fn read_local_fsq_jobs(
             std::fs::read_to_string(&p).map_err(|e| format!("read {}: {}", p.display(), e))?;
         let val: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse {}: {}", p.display(), e))?;
-        extract_fsq_job_dir(&val, host_alias, &mut active);
+        if job_matches_host(&val, host_alias) {
+            extract_fsq_job_dir(&val, host_alias, &mut active);
+            host_jobs.push(val);
+        }
     }
-    Ok(active)
+    Ok((active, host_jobs))
 }
 
 fn fetch_remote_fsq_jobs(
@@ -198,20 +242,14 @@ fn fetch_remote_fsq_jobs(
     remote_dir: &str,
     host_alias: &str,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    // Read all JSON files in remote_jobs_dir in a single fast SSH round-trip.
+    // Read all JSON files in remote_jobs_dir in a single multiplexed SSH round-trip.
     let remote_cmd = format!(
         "python3 -c 'import glob,json,os; d=os.path.expanduser({:?}); print(json.dumps([json.load(open(f)) for f in glob.glob(os.path.join(d, \"*.json\"))]))'",
         remote_dir
     );
     let out = Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            ssh_host,
-            &remote_cmd,
-        ])
+        .args(SSH_MUX_ARGS)
+        .args([ssh_host, &remote_cmd])
         .output()
         .map_err(|e| format!("ssh {} failed: {}", ssh_host, e))?;
     if !out.status.success() {
@@ -236,12 +274,7 @@ fn extract_fsq_job_dir(
     host_alias: &str,
     out: &mut Vec<(PathBuf, String)>,
 ) {
-    let job_host = val
-        .get("host")
-        .or_else(|| val.get("target_host"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if !job_host.is_empty() && job_host != host_alias {
+    if !job_matches_host(val, host_alias) {
         return;
     }
     let job_id = val
@@ -258,21 +291,104 @@ fn extract_fsq_job_dir(
     }
 }
 
-fn check_timing_lease(cfg: &ExternalQueueConfig) -> bool {
+#[derive(Deserialize)]
+struct LeaseEventLine {
+    #[serde(default)]
+    ev: Option<String>,
+}
+
+/// Fast local timing-lease check (<0.2ms, zero subprocesses) for local `fsq` pools:
+/// 1. If any already-loaded active job for this host has `needs == "timing"` and
+///    `status`/`state` in `("running", "draining")`, immediately returns `Some(true)`.
+/// 2. Otherwise reads the last 16 KiB of `<jobs_dir>/../state/leases.jsonl` in reverse,
+///    skipping `bulk_open` / `bulk_close` events, and returns `Some(true)` on the latest
+///    `open` or `Some(false)` on the latest `close`.
+/// 3. Returns `None` if `leases.jsonl` is missing, unreadable, empty, or has no parseable
+///    `open`/`close` line (caller falls back to spawning `timing_status_cmd`).
+pub fn check_local_fsq_timing_lease(
+    jobs_dir: &Path,
+    active_jobs: &[serde_json::Value],
+) -> Option<bool> {
+    for job in active_jobs {
+        let needs_timing = job
+            .get("needs")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("timing"));
+        if !needs_timing {
+            continue;
+        }
+        let state = job
+            .get("status")
+            .or_else(|| job.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if state.eq_ignore_ascii_case("running") || state.eq_ignore_ascii_case("draining") {
+            return Some(true);
+        }
+    }
+
+    let leases_path = jobs_dir.parent()?.join("state").join("leases.jsonl");
+    let mut file = File::open(&leases_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let offset = file_len.saturating_sub(LEASES_TAIL_BYTES);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(file_len.min(LEASES_TAIL_BYTES) as usize);
+    file.take(LEASES_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+
+    let raw = String::from_utf8_lossy(&buf);
+    let tail = if offset > 0 {
+        // Drop the potentially truncated first line when seeking mid-file.
+        let idx = raw.find('\n')?;
+        &raw[idx + 1..]
+    } else {
+        raw.as_ref()
+    };
+
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<LeaseEventLine>(trimmed) else {
+            continue;
+        };
+        match parsed.ev.as_deref() {
+            Some("open") => return Some(true),
+            Some("close") => return Some(false),
+            Some("bulk_open" | "bulk_close") => continue,
+            _ => continue,
+        }
+    }
+
+    None
+}
+
+fn check_timing_lease(cfg: &ExternalQueueConfig, local_host_jobs: &[serde_json::Value]) -> bool {
     if cfg.timing_status_cmd.is_empty() {
         return false;
     }
+    if cfg.ssh_host.is_none()
+        && let Some(ref local_dir) = cfg.jobs_dir
+        && let Some(active) = check_local_fsq_timing_lease(local_dir, local_host_jobs)
+    {
+        return active;
+    }
+
     let out = if let Some(ref ssh_host) = cfg.ssh_host {
         let joined = cfg.timing_status_cmd.join(" ");
         Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                ssh_host,
-                &joined,
-            ])
+            .args(SSH_MUX_ARGS)
+            .args([ssh_host, &joined])
             .output()
     } else {
         Command::new(&cfg.timing_status_cmd[0])
@@ -299,7 +415,9 @@ pub fn parse_fsq_timing_lease(status_output: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_fsq_timing_lease;
+    use super::{SSH_MUX_ARGS, check_local_fsq_timing_lease, parse_fsq_timing_lease};
+    use serde_json::json;
+    use tempfile::TempDir;
 
     #[test]
     fn fsq_timing_lease_parser_ignores_header_and_detects_active_lease() {
@@ -313,5 +431,138 @@ queued id needs slots wait prio rank name / reason (rank T<n>: n-th in the timin
 timing (mmm): open until 08:00; share 12/60 min; lease held by job 22199 (remaining 4m)
 ";
         assert!(parse_fsq_timing_lease(active));
+    }
+
+    #[test]
+    fn local_fsq_timing_lease_parses_open_close_skips_bulk_and_handles_missing() {
+        let tmp = TempDir::new().unwrap();
+        let jobs_dir = tmp.path().join("jobs");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let leases = state_dir.join("leases.jsonl");
+
+        // Missing file -> None fallback
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), None);
+
+        // open -> Some(true)
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 21748, \"start\": 1798536276.64, \"strict\": false}\n",
+        )
+        .unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), Some(true));
+
+        // close -> Some(false)
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 21748, \"start\": 1.0, \"strict\": false}\n\
+             {\"ev\": \"close\", \"job\": 21748, \"start\": 1.0, \"end\": 2.0, \"why\": \"done\"}\n",
+        )
+        .unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), Some(false));
+
+        // trailing bulk_open after close -> Some(false)
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 21748, \"start\": 1.0, \"strict\": false}\n\
+             {\"ev\": \"close\", \"job\": 21748, \"start\": 1.0, \"end\": 2.0, \"why\": \"done\"}\n\
+             {\"ev\": \"bulk_open\", \"start\": 3.0, \"jobs\": [21750, 21751]}\n",
+        )
+        .unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), Some(false));
+
+        // trailing bulk_close after open -> Some(true)
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 21749, \"start\": 1.0, \"strict\": false}\n\
+             {\"ev\": \"bulk_close\", \"start\": 2.0, \"end\": 3.0, \"jobs\": [21750]}\n",
+        )
+        .unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), Some(true));
+
+        // Large file (> 16 KiB) seeks to tail cleanly
+        let mut large = String::new();
+        for i in 0..400 {
+            large.push_str(&format!(
+                "{{\"ev\": \"close\", \"job\": {}, \"start\": 1.0, \"end\": 2.0, \"why\": \"pad-padding-padding\"}}\n",
+                i
+            ));
+        }
+        large.push_str("{\"ev\": \"open\", \"job\": 99999, \"start\": 9.0, \"strict\": true}\n");
+        assert!(large.len() > 16_384);
+        std::fs::write(&leases, &large).unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), Some(true));
+
+        // Corrupt / only bulk events -> None fallback
+        std::fs::write(
+            &leases,
+            "not valid json\n{\"ev\": \"bulk_open\", \"jobs\": [1]}\n",
+        )
+        .unwrap();
+        assert_eq!(check_local_fsq_timing_lease(&jobs_dir, &[]), None);
+    }
+
+    #[test]
+    fn local_fsq_timing_lease_active_timing_job_returns_true_immediately() {
+        let tmp = TempDir::new().unwrap();
+        let jobs_dir = tmp.path().join("jobs");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("leases.jsonl"),
+            "{\"ev\": \"close\", \"job\": 1, \"start\": 1.0, \"end\": 2.0, \"why\": \"done\"}\n",
+        )
+        .unwrap();
+
+        let running_timing = vec![json!({
+            "id": 22001,
+            "needs": "timing",
+            "status": "running",
+        })];
+        assert_eq!(
+            check_local_fsq_timing_lease(&jobs_dir, &running_timing),
+            Some(true)
+        );
+
+        let draining_timing = vec![json!({
+            "id": 22002,
+            "needs": "timing",
+            "state": "draining",
+        })];
+        assert_eq!(
+            check_local_fsq_timing_lease(&jobs_dir, &draining_timing),
+            Some(true)
+        );
+
+        let queued_timing = vec![json!({
+            "id": 22003,
+            "needs": "timing",
+            "state": "queued",
+        })];
+        assert_eq!(
+            check_local_fsq_timing_lease(&jobs_dir, &queued_timing),
+            Some(false)
+        );
+
+        let running_private = vec![json!({
+            "id": 22004,
+            "needs": "private",
+            "status": "running",
+        })];
+        assert_eq!(
+            check_local_fsq_timing_lease(&jobs_dir, &running_private),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn remote_ssh_uses_controlmaster_multiplexing_flags() {
+        assert!(SSH_MUX_ARGS.contains(&"ControlMaster=auto"));
+        assert!(SSH_MUX_ARGS.contains(&"ControlPath=/tmp/wsgc-ssh-%C"));
+        assert!(SSH_MUX_ARGS.contains(&"ControlPersist=300"));
+        assert!(SSH_MUX_ARGS.contains(&"BatchMode=yes"));
+        assert!(SSH_MUX_ARGS.contains(&"ConnectTimeout=5"));
     }
 }

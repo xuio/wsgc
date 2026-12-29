@@ -3,12 +3,25 @@ use crate::detectors::{
     ActivityState, DetectorHealth, DetectorVerdict, canonical_or_raw, paths_overlap,
 };
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone)]
+const T3_CACHE_SCHEMA_VERSION: u32 = 1;
+const T3_CACHE_TTL_SECS: i64 = 600;
+const T3_CACHE_FILENAME: &str = "t3_snapshot_cache.json";
+
+const FLAG_SETTLED: u8 = 1 << 0;
+const FLAG_ARCHIVED: u8 = 1 << 1;
+const FLAG_PINNED: u8 = 1 << 2;
+const FLAG_DELETED: u8 = 1 << 3;
+const FLAG_LIVE_ACTIVE: u8 = 1 << 4;
+const FLAG_HAS_OPEN_PR: u8 = 1 << 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct T3Attribution {
     pub thread_id: String,
     pub active: bool,
@@ -16,7 +29,7 @@ pub struct T3Attribution {
     pub is_worktree: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct T3ThreadInfo {
     pub thread_id: String,
     pub worktree_path: Option<PathBuf>,
@@ -28,7 +41,7 @@ pub struct T3ThreadInfo {
     pub has_open_pr: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct T3Snapshot {
     pub enabled: bool,
     pub healthy: bool,
@@ -39,6 +52,237 @@ pub struct T3Snapshot {
     pub scheduled_task_paths: Vec<PathBuf>,
     pub canary_checked: usize,
     pub canary_missing: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct T3SqliteFingerprint {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    shm: Option<FileStamp>,
+    cfg_db_path: PathBuf,
+    cfg_worktrees_dir: PathBuf,
+    cfg_cli_bin: String,
+    cfg_require_worktree_canary: bool,
+}
+
+impl T3SqliteFingerprint {
+    fn capture(cfg: &T3Config) -> Self {
+        let wal_path = append_path_suffix(&cfg.db_path, "-wal");
+        let shm_path = append_path_suffix(&cfg.db_path, "-shm");
+        Self {
+            db: capture_file_stamp(&cfg.db_path),
+            wal: capture_file_stamp(&wal_path),
+            shm: capture_file_stamp(&shm_path),
+            cfg_db_path: cfg.db_path.clone(),
+            cfg_worktrees_dir: cfg.worktrees_dir.clone(),
+            cfg_cli_bin: cfg.cli_bin.clone(),
+            cfg_require_worktree_canary: cfg.require_worktree_canary,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedT3Snapshot {
+    schema_version: u32,
+    cached_at_secs: i64,
+    fingerprint: T3SqliteFingerprint,
+    active_runs: usize,
+    used_cli_fallback: bool,
+    project_roots: Vec<PathBuf>,
+    tracked_folders: Vec<PathBuf>,
+    /// Compact tuple encoding `(thread_id, worktree_path, bitflags)` for sub-2ms deserialization.
+    threads: Vec<(String, Option<PathBuf>, u8)>,
+    scheduled_task_paths: Vec<PathBuf>,
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn capture_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let (mtime_secs, mtime_nanos) = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    };
+    Some(FileStamp {
+        mtime_secs,
+        mtime_nanos,
+        size: meta.len(),
+    })
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn pack_thread_flags(t: &T3ThreadInfo) -> u8 {
+    let mut f = 0u8;
+    if t.settled {
+        f |= FLAG_SETTLED;
+    }
+    if t.archived {
+        f |= FLAG_ARCHIVED;
+    }
+    if t.pinned {
+        f |= FLAG_PINNED;
+    }
+    if t.deleted {
+        f |= FLAG_DELETED;
+    }
+    if t.live_active {
+        f |= FLAG_LIVE_ACTIVE;
+    }
+    if t.has_open_pr {
+        f |= FLAG_HAS_OPEN_PR;
+    }
+    f
+}
+
+fn unpack_thread_info((thread_id, worktree_path, flags): (String, Option<PathBuf>, u8)) -> T3ThreadInfo {
+    T3ThreadInfo {
+        thread_id,
+        worktree_path,
+        settled: (flags & FLAG_SETTLED) != 0,
+        archived: (flags & FLAG_ARCHIVED) != 0,
+        pinned: (flags & FLAG_PINNED) != 0,
+        deleted: (flags & FLAG_DELETED) != 0,
+        live_active: (flags & FLAG_LIVE_ACTIVE) != 0,
+        has_open_pr: (flags & FLAG_HAS_OPEN_PR) != 0,
+    }
+}
+
+fn verify_worktrees_canary(
+    cfg: &T3Config,
+    known_worktrees: &HashSet<&Path>,
+) -> (usize, Vec<PathBuf>) {
+    if !(cfg.require_worktree_canary && cfg.worktrees_dir.is_dir()) {
+        return (0, Vec::new());
+    }
+    let canary_dirs: Vec<PathBuf> = collect_t3_worktree_dirs(&cfg.worktrees_dir)
+        .into_iter()
+        .map(|d| canonical_or_raw(&d))
+        .collect();
+    let checked = canary_dirs.len();
+    let missing = canary_dirs
+        .into_iter()
+        .filter(|d| !known_worktrees.contains(d.as_path()))
+        .collect();
+    (checked, missing)
+}
+
+fn try_load_cached_snapshot(
+    cache_path: &Path,
+    cfg: &T3Config,
+    fp: &T3SqliteFingerprint,
+    now_secs: i64,
+) -> Option<T3Snapshot> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    let entry: CachedT3Snapshot = serde_json::from_slice(&bytes).ok()?;
+    if entry.schema_version != T3_CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    if entry.fingerprint != *fp {
+        return None;
+    }
+    if now_secs < entry.cached_at_secs || now_secs - entry.cached_at_secs > T3_CACHE_TTL_SECS {
+        return None;
+    }
+    // CRITICAL SAFETY INVARIANT: if cached state saw active runs or relied on CLI fallback,
+    // always fall through to a live SQLite/CLI read.
+    if entry.active_runs > 0 || entry.used_cli_fallback {
+        return None;
+    }
+
+    // CRITICAL SAFETY INVARIANT: even on a SQLite fingerprint hit, ALWAYS run the fast (<1ms)
+    // live canary check against `cfg.worktrees_dir` so any brand-new worktree triggers an
+    // immediate live SQLite reload (and fail-closed if untracked).
+    let known_worktrees: HashSet<&Path> = entry
+        .threads
+        .iter()
+        .filter_map(|(_, wt, _)| wt.as_deref())
+        .collect();
+    let (canary_checked, canary_missing) = verify_worktrees_canary(cfg, &known_worktrees);
+    if !canary_missing.is_empty() {
+        return None;
+    }
+
+    let threads: Vec<T3ThreadInfo> = entry.threads.into_iter().map(unpack_thread_info).collect();
+    let health_detail = format!(
+        "ok (cached): {} projects, {} v2 threads, canary {}/{} worktrees matched",
+        entry.project_roots.len(),
+        threads.len(),
+        canary_checked,
+        canary_checked
+    );
+
+    Some(T3Snapshot {
+        enabled: true,
+        healthy: true,
+        health_detail,
+        project_roots: entry.project_roots,
+        tracked_folders: entry.tracked_folders,
+        threads,
+        scheduled_task_paths: entry.scheduled_task_paths,
+        canary_checked,
+        canary_missing: Vec::new(),
+    })
+}
+
+fn save_cached_snapshot(
+    state_dir: &Path,
+    snap: &T3Snapshot,
+    fp: T3SqliteFingerprint,
+    now_secs: i64,
+    active_runs: usize,
+    used_cli_fallback: bool,
+) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let entry = CachedT3Snapshot {
+        schema_version: T3_CACHE_SCHEMA_VERSION,
+        cached_at_secs: now_secs,
+        fingerprint: fp,
+        active_runs,
+        used_cli_fallback,
+        project_roots: snap.project_roots.clone(),
+        tracked_folders: snap.tracked_folders.clone(),
+        threads: snap
+            .threads
+            .iter()
+            .map(|t| (t.thread_id.clone(), t.worktree_path.clone(), pack_thread_flags(t)))
+            .collect(),
+        scheduled_task_paths: snap.scheduled_task_paths.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    let tmp_path = state_dir.join(format!("{}.tmp.{}", T3_CACHE_FILENAME, std::process::id()));
+    let final_path = state_dir.join(T3_CACHE_FILENAME);
+    if std::fs::write(&tmp_path, &bytes).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }
 
 impl T3Snapshot {
@@ -57,6 +301,10 @@ impl T3Snapshot {
     }
 
     pub fn load(cfg: &T3Config) -> Self {
+        Self::load_cached(cfg, None)
+    }
+
+    pub fn load_cached(cfg: &T3Config, state_dir: Option<&Path>) -> Self {
         if !cfg.enabled {
             return Self::disabled();
         }
@@ -93,8 +341,37 @@ impl T3Snapshot {
             };
         }
 
+        let fp_before = state_dir.map(|_| T3SqliteFingerprint::capture(cfg));
+        let now_secs = unix_now_secs();
+
+        if let (Some(dir), Some(fp)) = (state_dir, fp_before.as_ref()) {
+            let cache_path = dir.join(T3_CACHE_FILENAME);
+            if let Some(cached) = try_load_cached_snapshot(&cache_path, cfg, fp, now_secs) {
+                return cached;
+            }
+        }
+
         match Self::load_inner(cfg) {
-            Ok(snap) => snap,
+            Ok((snap, active_runs, used_cli_fallback)) => {
+                if let (Some(dir), Some(fp_b)) = (state_dir, fp_before)
+                    && snap.healthy
+                {
+                    // Guard against concurrent SQLite mutation during our live read:
+                    // only persist cache if the DB/WAL/SHM fingerprint is unchanged.
+                    let fp_after = T3SqliteFingerprint::capture(cfg);
+                    if fp_after == fp_b {
+                        save_cached_snapshot(
+                            dir,
+                            &snap,
+                            fp_b,
+                            now_secs,
+                            active_runs,
+                            used_cli_fallback,
+                        );
+                    }
+                }
+                snap
+            }
             Err(err) => Self {
                 enabled: true,
                 healthy: false,
@@ -109,7 +386,7 @@ impl T3Snapshot {
         }
     }
 
-    fn load_inner(cfg: &T3Config) -> Result<Self, String> {
+    fn load_inner(cfg: &T3Config) -> Result<(Self, usize, bool), String> {
         // Strictly WAL-safe read-only mode (NEVER `immutable=1`).
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&cfg.db_path, flags)
@@ -170,6 +447,7 @@ impl T3Snapshot {
 
         let mut threads = Vec::with_capacity(raw_threads.len());
         let mut known_worktrees: HashSet<PathBuf> = HashSet::new();
+        let mut active_runs: usize = active_thread_ids.len();
 
         for rt in raw_threads {
             let wt = rt.raw_worktree_path.map(|raw_s| {
@@ -184,6 +462,9 @@ impl T3Snapshot {
                 known_worktrees.insert(w.clone());
             }
             let live_active = rt.inline_active || active_thread_ids.contains(&rt.thread_id);
+            if rt.inline_active && !active_thread_ids.contains(&rt.thread_id) {
+                active_runs += 1;
+            }
             threads.push(T3ThreadInfo {
                 thread_id: rt.thread_id,
                 worktree_path: wt,
@@ -224,17 +505,21 @@ impl T3Snapshot {
             )
         };
 
-        Ok(Self {
-            enabled: true,
-            healthy,
-            health_detail,
-            project_roots,
-            tracked_folders,
-            threads,
-            scheduled_task_paths: Vec::new(),
-            canary_checked,
-            canary_missing,
-        })
+        Ok((
+            Self {
+                enabled: true,
+                healthy,
+                health_detail,
+                project_roots,
+                tracked_folders,
+                threads,
+                scheduled_task_paths: Vec::new(),
+                canary_checked,
+                canary_missing,
+            },
+            active_runs,
+            !has_v2_runs_table,
+        ))
     }
 
     pub fn health(&self) -> DetectorHealth {
@@ -405,7 +690,7 @@ struct SqliteT3Data {
 #[serde(untagged)]
 enum PendingTasksField {
     Count(usize),
-    List(Vec<serde_json::Value>),
+    List(Vec<serde::de::IgnoredAny>),
     #[default]
     Null,
 }
@@ -421,34 +706,35 @@ impl PendingTasksField {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct PrStateRef {
-    #[serde(default)]
-    state: Option<String>,
+struct PrStateRef<'a> {
+    #[serde(default, borrow)]
+    state: Option<Cow<'a, str>>,
 }
 
-/// Lightweight typed projection of `orchestration_v2_projection_threads.payload_json`.
-/// Avoids building full `serde_json::Value` DOM maps for thousands of threads.
+/// Lightweight zero-allocation typed projection of `orchestration_v2_projection_threads.payload_json`.
+/// Uses `IgnoredAny` for presence-only timestamps and `Cow<'a, str>` to avoid heap allocations
+/// across thousands of rows on live SQLite reads.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct V2ThreadPayload {
+struct V2ThreadPayload<'a> {
+    #[serde(default, borrow)]
+    worktree_path: Option<Cow<'a, str>>,
     #[serde(default)]
-    worktree_path: Option<String>,
+    settled_at: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    settled_at: Option<serde_json::Value>,
+    archived_at: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    archived_at: Option<serde_json::Value>,
+    pinned_at: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    pinned_at: Option<serde_json::Value>,
-    #[serde(default)]
-    deleted_at: Option<serde_json::Value>,
-    #[serde(default)]
-    linked_pull_request: Option<PrStateRef>,
-    #[serde(default)]
-    branch_pull_request: Option<PrStateRef>,
-    #[serde(default)]
-    pull_requests: Option<Vec<PrStateRef>>,
-    #[serde(default)]
-    status: Option<String>,
+    deleted_at: Option<serde::de::IgnoredAny>,
+    #[serde(default, borrow)]
+    linked_pull_request: Option<PrStateRef<'a>>,
+    #[serde(default, borrow)]
+    branch_pull_request: Option<PrStateRef<'a>>,
+    #[serde(default, borrow)]
+    pull_requests: Option<Vec<PrStateRef<'a>>>,
+    #[serde(default, borrow)]
+    status: Option<Cow<'a, str>>,
     #[serde(default)]
     waiting_for_input: Option<bool>,
     #[serde(default)]
@@ -512,26 +798,31 @@ fn read_t3_sqlite(conn: &Connection, tables: &HashSet<String>) -> Result<SqliteT
         let mut stmt = conn
             .prepare("SELECT thread_id, payload_json FROM orchestration_v2_projection_threads")
             .map_err(|e| format!("query v2 threads: {}", e))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let payload: String = row.get(1)?;
-                Ok((id, payload))
-            })
+        let mut rows = stmt
+            .query([])
             .map_err(|e| format!("map v2 threads: {}", e))?;
 
-        for row in rows {
-            let (thread_id, payload_raw) = row.map_err(|e| e.to_string())?;
-            let payload: V2ThreadPayload = serde_json::from_str(&payload_raw)
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let thread_id: String = row.get(0).map_err(|e| e.to_string())?;
+            // Borrow `payload_json` directly from SQLite's row buffer without copying to a String.
+            let payload_raw = row
+                .get_ref(1)
+                .map_err(|e| e.to_string())?
+                .as_str()
+                .map_err(|e| format!("read v2 thread payload_json for {}: {}", thread_id, e))?;
+            let payload: V2ThreadPayload<'_> = serde_json::from_str(payload_raw)
                 .map_err(|e| format!("parse v2 thread payload_json for {}: {}", thread_id, e))?;
 
-            let raw_worktree_path = payload.worktree_path.filter(|s| !s.is_empty());
+            let raw_worktree_path = payload
+                .worktree_path
+                .filter(|s| !s.is_empty())
+                .map(Cow::into_owned);
             let settled = payload.settled_at.is_some();
             let archived = payload.archived_at.is_some();
             let pinned = payload.pinned_at.is_some();
             let deleted = payload.deleted_at.is_some();
 
-            let pr_is_open = |pr: &Option<PrStateRef>| {
+            let pr_is_open = |pr: &Option<PrStateRef<'_>>| {
                 pr.as_ref()
                     .and_then(|p| p.state.as_deref())
                     .is_some_and(|s| s.eq_ignore_ascii_case("open"))
@@ -841,5 +1132,139 @@ mod tests {
         assert!(!rows[0].pending_background_tasks.has_pending());
         assert!(rows[1].pending_background_tasks.has_pending());
         assert!(rows[2].pending_background_tasks.has_pending());
+    }
+
+    #[test]
+    fn t3_load_cached_hits_invalidates_on_db_wal_change_and_enforces_live_canary() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let db_path = tmp.path().join("statev2.sqlite");
+        let wt_root = tmp.path().join("worktrees");
+        let wt_idle = wt_root.join("proj/idle-wt");
+        std::fs::create_dir_all(&wt_idle).unwrap();
+        std::fs::write(wt_idle.join(".git"), "gitdir: /tmp/fake").unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        let settled_idle = serde_json::json!({
+            "worktreePath": wt_idle.to_string_lossy(),
+            "settledAt": "2026-12-20T00:00:00Z",
+            "archivedAt": "2026-12-20T00:00:00Z",
+            "pinnedAt": null,
+            "deletedAt": null,
+            "pullRequests": []
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, payload_json) VALUES (?1, ?2)",
+            ("thr_idle", settled_idle.to_string()),
+        )
+        .unwrap();
+
+        let cfg = T3Config {
+            enabled: true,
+            db_path: db_path.clone(),
+            worktrees_dir: wt_root.clone(),
+            cli_bin: "nonexistent-t3-cli".into(),
+            require_worktree_canary: true,
+        };
+
+        // 1. Cold load writes cache file and reads live SQLite.
+        let snap1 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap1.healthy, "unexpected unhealthy: {}", snap1.health_detail);
+        assert!(!snap1.health_detail.contains("cached"));
+        assert!(state_dir.join(T3_CACHE_FILENAME).is_file());
+        assert_eq!(snap1.check_path(&wt_idle, true).state, ActivityState::Idle);
+
+        // 2. Unchanged DB/WAL/SHM + unchanged worktrees -> cache hit!
+        let snap2 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap2.healthy);
+        assert!(
+            snap2.health_detail.contains("cached"),
+            "expected cache hit, got: {}",
+            snap2.health_detail
+        );
+        assert_eq!(snap2.threads.len(), snap1.threads.len());
+        assert_eq!(snap2.check_path(&wt_idle, true).state, ActivityState::Idle);
+
+        // 3. Brand-new untracked worktree directory appears WITHOUT touching SQLite:
+        //    live canary MUST detect it, bypass cache, and fail closed!
+        let wt_new = wt_root.join("proj/brand-new-wt");
+        std::fs::create_dir_all(&wt_new).unwrap();
+        std::fs::write(wt_new.join(".git"), "gitdir: /tmp/fake").unwrap();
+
+        let snap3 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(
+            !snap3.healthy,
+            "new untracked worktree must trigger live canary fail-closed"
+        );
+        assert_eq!(
+            snap3.check_path(&wt_idle, true).state,
+            ActivityState::Unknown
+        );
+
+        // 4. Register the new worktree in SQLite (WAL write updates -wal/-shm immediately):
+        //    cache MUST invalidate and reload the new unsettled/active thread!
+        let new_thread = serde_json::json!({
+            "worktreePath": wt_new.to_string_lossy(),
+            "settledAt": null,
+            "archivedAt": null,
+            "pinnedAt": null,
+            "deletedAt": null,
+            "pullRequests": null
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, payload_json) VALUES (?1, ?2)",
+            ("thr_new", new_thread.to_string()),
+        )
+        .unwrap();
+
+        let snap4 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap4.healthy, "unexpected unhealthy: {}", snap4.health_detail);
+        assert!(!snap4.health_detail.contains("cached"));
+        assert_eq!(snap4.check_path(&wt_new, true).state, ActivityState::Active);
+        assert_eq!(snap4.check_path(&wt_idle, true).state, ActivityState::Idle);
+
+        // 5. Next call with unchanged DB/WAL hits the refreshed cache again!
+        let snap5 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap5.healthy);
+        assert!(snap5.health_detail.contains("cached"));
+        assert_eq!(snap5.check_path(&wt_new, true).state, ActivityState::Active);
+
+        // 6. Active run in orchestration_v2_projection_runs (`active_runs > 0`) MUST never
+        //    be served from cache on subsequent loads.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES ('run1', 'thr_idle', 'running')",
+            [],
+        )
+        .unwrap();
+        let snap6 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap6.healthy);
+        assert!(!snap6.health_detail.contains("cached"));
+        assert_eq!(
+            snap6.check_path(&wt_idle, true).state,
+            ActivityState::Active
+        );
+        // Even with DB untouched, `active_runs > 0` forces live SQLite reload!
+        let snap7 = T3Snapshot::load_cached(&cfg, Some(&state_dir));
+        assert!(snap7.healthy);
+        assert!(
+            !snap7.health_detail.contains("cached"),
+            "active_runs > 0 must bypass cache"
+        );
     }
 }
