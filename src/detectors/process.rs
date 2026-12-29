@@ -14,6 +14,7 @@ pub struct ProcessSnapshot {
     pub tmux_paths: Vec<PathBuf>,
     pub docker_mounts: Vec<PathBuf>,
     pub proc_active_paths: Vec<PathBuf>,
+    pub proc_path_comms: Vec<(PathBuf, String)>,
     pub running_comms: HashSet<String>,
 }
 
@@ -23,9 +24,14 @@ impl ProcessSnapshot {
         let docker_mounts = collect_container_bind_mounts();
         let running_comms = collect_running_process_names();
         #[cfg(target_os = "linux")]
-        let (proc_ok, proc_paths) = collect_linux_proc_paths();
-        #[cfg(not(target_os = "linux"))]
-        let (proc_ok, proc_paths) = (true, Vec::new());
+        let (proc_ok, proc_paths, proc_path_comms) = {
+            let (ok, paths) = collect_linux_proc_paths();
+            (ok, paths, Vec::new())
+        };
+        #[cfg(target_os = "macos")]
+        let (proc_ok, proc_paths, proc_path_comms) = collect_macos_lsof_snapshot();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (proc_ok, proc_paths, proc_path_comms) = (true, Vec::new(), Vec::new());
 
         Self {
             healthy: proc_ok,
@@ -38,6 +44,7 @@ impl ProcessSnapshot {
             tmux_paths,
             docker_mounts,
             proc_active_paths: proc_paths,
+            proc_path_comms,
             running_comms,
         }
     }
@@ -103,7 +110,8 @@ impl ProcessSnapshot {
             }
         }
 
-        // 4. Platform-specific open-FD / CWD inspection.
+        // 4. Platform-specific open-FD / CWD inspection (fast in-memory snapshot lookup —
+        // ZERO recursive `lsof +D` walks during planning/provenance!).
         // Note: check `p.starts_with(&canon)` (open FD or CWD at/inside `candidate`),
         // NOT `canon.starts_with(p)`, so a daemon whose CWD is `/` or `/tmp` does not
         // falsely mark every path on the system as active.
@@ -122,22 +130,14 @@ impl ProcessSnapshot {
 
         #[cfg(target_os = "macos")]
         {
-            match check_macos_lsof(&canon) {
-                LsofResult::Open(desc) => {
+            for (p, comm) in &self.proc_path_comms {
+                if p.starts_with(&canon) {
                     return DetectorVerdict {
                         detector: "os_process".into(),
                         state: ActivityState::Active,
-                        reason: format!("open file/CWD detected by lsof: {}", desc),
+                        reason: format!("open file/CWD by {} at {}", comm, p.display()),
                     };
                 }
-                LsofResult::Error(err) => {
-                    return DetectorVerdict {
-                        detector: "os_process".into(),
-                        state: ActivityState::Unknown,
-                        reason: format!("lsof probe failed (fail-closed): {}", err),
-                    };
-                }
-                LsofResult::Clear => {}
             }
         }
 
@@ -154,11 +154,11 @@ pub fn has_open_files_now(path: &Path) -> Result<bool, String> {
     let canon = canonical_or_raw(path);
     #[cfg(target_os = "macos")]
     {
-        match check_macos_lsof(&canon) {
-            LsofResult::Open(_) => Ok(true),
-            LsofResult::Clear => Ok(false),
-            LsofResult::Error(e) => Err(e),
+        let (ok, paths, _) = collect_macos_lsof_snapshot();
+        if !ok {
+            return Err("lsof open-file snapshot failed (fail-closed)".into());
         }
+        Ok(paths.iter().any(|p| p.starts_with(&canon)))
     }
     #[cfg(target_os = "linux")]
     {
@@ -173,6 +173,54 @@ pub fn has_open_files_now(path: &Path) -> Result<bool, String> {
         let _ = canon;
         Ok(false)
     }
+}
+
+/// Capture all open file/CWD paths for our UID in ONE fast kernel-table `lsof` pass
+/// (~0.15s) instead of recursively invoking `lsof +D` on hundreds of directories.
+#[cfg(target_os = "macos")]
+fn collect_macos_lsof_snapshot() -> (bool, Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let Ok(out) = crate::collectors::run_cmd_with_timeout(
+        lsof_bin,
+        &["-n", "-P", "-Fcn", "-u", &uid],
+        std::time::Duration::from_secs(15),
+    ) else {
+        return (false, Vec::new(), Vec::new());
+    };
+    if !out.success && out.stdout.trim().is_empty() {
+        return (false, Vec::new(), Vec::new());
+    }
+
+    let mut paths = Vec::new();
+    let mut path_comms = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut cur_comm = String::from("process");
+
+    for line in out.stdout.lines() {
+        if let Some(rest) = line.strip_prefix('c') {
+            cur_comm = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && rest.starts_with('/')
+            && !rest.starts_with("/dev/")
+            && !rest.starts_with("/System/")
+            && !rest.starts_with("/usr/")
+            && !rest.starts_with("/nix/store/")
+            && rest != "/"
+        {
+            let p = PathBuf::from(rest);
+            if seen.insert(p.clone()) {
+                paths.push(p.clone());
+                path_comms.push((p, cur_comm.clone()));
+            }
+        }
+    }
+
+    (true, paths, path_comms)
 }
 
 fn is_file_flocked(path: &Path) -> bool {
@@ -190,45 +238,6 @@ fn is_file_flocked(path: &Path) -> bool {
         let err = std::io::Error::last_os_error();
         err.kind() == std::io::ErrorKind::WouldBlock
     }
-}
-
-#[cfg(target_os = "macos")]
-enum LsofResult {
-    Clear,
-    Open(String),
-    Error(String),
-}
-
-#[cfg(target_os = "macos")]
-fn check_macos_lsof(path: &Path) -> LsofResult {
-    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    let out = match Command::new(lsof_bin)
-        .args(["-n", "-P", "+D"])
-        .arg(path)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return LsofResult::Error(e.to_string()),
-    };
-    // lsof exits 0 if open files found, 1 if no open files found.
-    if out.status.success() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let first_proc = text.lines().nth(1).unwrap_or("active process").to_string();
-        return LsofResult::Open(first_proc);
-    }
-    if out.status.code() == Some(1) {
-        return LsofResult::Clear;
-    }
-    // Exit code > 1 can happen on transient permission warnings; check stdout first.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.lines().count() > 1 {
-        return LsofResult::Open(stdout.lines().nth(1).unwrap_or("active").to_string());
-    }
-    LsofResult::Clear
 }
 
 #[cfg(target_os = "linux")]
@@ -356,6 +365,10 @@ mod tests {
             tmux_paths: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
             docker_mounts: vec![PathBuf::from("/")],
             proc_active_paths: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
+            proc_path_comms: vec![
+                (PathBuf::from("/"), "init".into()),
+                (PathBuf::from("/tmp"), "sh".into()),
+            ],
             running_comms: HashSet::new(),
         };
         let target = Path::new("/tmp/wsgc-nonexistent-test-dir-12345");

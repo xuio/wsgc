@@ -196,6 +196,7 @@ pub fn record_and_analyze(
         .map(|t| ((now_ts - t).max(60) as f64) / 3600.0)
         .unwrap_or(0.0);
 
+    let _ = conn.execute("BEGIN IMMEDIATE", []);
     conn.execute(
         "INSERT OR REPLACE INTO snapshots (snapshot_id, created_at, host, free_bytes, pressure_tier) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![plan.plan_id, now_ts, host, min_free as i64, max_tier],
@@ -268,7 +269,12 @@ pub fn record_and_analyze(
                     ex.first_bytes,
                     ex.latest_bytes,
                     ex.peak_bytes,
-                    ex.latest_files,
+                    // Guard against schema-migration baseline: existing v0.4/v0.5 rows have latest_files=0.
+                    if ex.latest_files == 0 && ex.latest_bytes > 0 {
+                        obs.file_count
+                    } else {
+                        ex.latest_files
+                    },
                     ex.tagged,
                     ex.tag_reason,
                 )
@@ -354,6 +360,7 @@ pub fn record_and_analyze(
 
     // Prune snapshots older than `cfg.max_snapshots` so provenance.sqlite stays tiny.
     prune_old_snapshots(&conn, cfg.max_snapshots);
+    let _ = conn.execute("COMMIT", []);
     let snapshot_count: usize = conn
         .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0)
