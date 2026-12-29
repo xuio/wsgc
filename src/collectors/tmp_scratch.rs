@@ -159,6 +159,7 @@ pub fn collect(
         // On macOS, prefer `getattrlistbulk(2)` to enumerate thousands of `$TMPDIR` entries
         // in bulk with zero per-entry `lstat()` and zero `open()`/`readdir()` on empty dirs.
         // Automatically falls back to `std::fs::read_dir` on any error or non-macOS OS.
+        #[allow(unused_mut)]
         let mut used_fast_bulk = false;
         #[cfg(target_os = "macos")]
         {

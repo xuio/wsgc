@@ -1,9 +1,13 @@
 use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::PackageCachesCollectorConfig;
-use crate::detectors::ActivityState;
-use crate::detectors::process::ProcessSnapshot;
-use crate::fs::measure_directory;
+use crate::detectors::process::{ProcessSnapshot, is_uv_cache_locked, is_uv_mutator_active};
+use crate::detectors::{ActivityState, canonical_or_raw, paths_overlap};
+use crate::fs::{
+    DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
+    measure_directory_cached,
+};
 use chrono::{DateTime, Utc};
+use jwalk::rayon::prelude::*;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -20,16 +24,64 @@ pub fn collect(
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
-    let mut items = Vec::new();
-    let mut matched_targets = 0usize;
-    let min_bytes = cfg.min_size_mib * 1024 * 1024;
+    collect_with_cache(cfg, now, proc_snap, None, next_id)
+}
 
-    for target in &cfg.targets {
+/// Inspect globally shared developer & AI tool caches in parallel across `cfg.targets`,
+/// optionally reusing `DirSizeCache` for cold untouched cache directories while always
+/// measuring active/warm caches live.
+pub fn collect_with_cache(
+    cfg: &PackageCachesCollectorConfig,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_inner(cfg, None, now, proc_snap, dir_cache, None, next_id)
+}
+
+/// Hermetic variant of `collect_with_cache` that expands `~/` targets relative to
+/// `home_dir` (and skips host-global `/Volumes/...` paths) for deterministic testing.
+pub fn collect_with_cache_in_home(
+    cfg: &PackageCachesCollectorConfig,
+    home_dir: &Path,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    collect_inner(cfg, Some(home_dir), now, proc_snap, dir_cache, None, next_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inner(
+    cfg: &PackageCachesCollectorConfig,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    uv_mutator_override: Option<bool>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    let min_bytes = cfg.min_size_mib * 1024 * 1024;
+    let uv_mutator_active = uv_mutator_override.unwrap_or_else(|| {
+        if cfg.targets.iter().any(|t| t == "uv") {
+            is_uv_mutator_active()
+        } else {
+            false
+        }
+    });
+
+    let scan_target = |target: &String| -> (usize, Vec<CollectorItem>) {
+        let mut local_items = Vec::new();
+        let mut local_matched = 0usize;
+
         match target.as_str() {
             "uv" => {
                 for p in ["~/.cache/uv", "/Volumes/Dev/caches/uv"] {
                     if inspect_cache_dir(
                         p,
+                        home_override,
                         "uv_cache",
                         "uv Python package cache",
                         &["uv"],
@@ -38,16 +90,18 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        uv_mutator_active,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
             "homebrew" => {
                 if inspect_cache_dir(
                     "~/Library/Caches/Homebrew",
+                    home_override,
                     "homebrew_cache",
                     "Homebrew download cache",
                     &["brew"],
@@ -58,10 +112,11 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    uv_mutator_active,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "swiftpm" => {
@@ -74,6 +129,7 @@ pub fn collect(
                 ] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "swiftpm_cache",
                         label,
                         &["swift", "swift-package", "swift-build", "xcodebuild"],
@@ -81,10 +137,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -92,6 +148,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/esphome", "~/.cache/esphome"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "esphome_cache",
                         "ESPHome build cache",
                         &["esphome", "platformio"],
@@ -99,10 +156,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -110,6 +167,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/go-build", "~/.cache/go-build"] {
                     if inspect_cache_dir(
                         p,
+                        home_override,
                         "go_build_cache",
                         "Go build cache",
                         &["go", "compile", "link"],
@@ -118,10 +176,11 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        uv_mutator_active,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -129,6 +188,7 @@ pub fn collect(
                 for p in ["~/.pnpm-store", "~/Library/pnpm/store", "/Volumes/Dev/caches/pnpm"] {
                     if inspect_cache_dir(
                         p,
+                        home_override,
                         "pnpm_store",
                         "pnpm content-addressable store",
                         &["pnpm", "node"],
@@ -137,10 +197,11 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        uv_mutator_active,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -148,6 +209,7 @@ pub fn collect(
                 for p in ["~/.npm/_cacache", "/Volumes/Dev/caches/npm/_cacache"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "npm_cache",
                         "npm HTTP cache (_cacache)",
                         &["npm", "npx"],
@@ -155,10 +217,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -166,6 +228,7 @@ pub fn collect(
                 for p in ["~/.cache/pip", "~/Library/Caches/pip"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "pip_cache",
                         "pip wheel/HTTP download cache",
                         &["pip", "pip3", "python", "python3"],
@@ -173,10 +236,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -184,6 +247,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "playwright_browsers",
                         "Playwright browser cache",
                         &["playwright", "chrome", "chromium", "firefox", "webkit"],
@@ -191,10 +255,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -202,6 +266,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/camoufox", "~/.cache/camoufox"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "camoufox_cache",
                         "Camoufox browser cache",
                         &["camoufox", "firefox"],
@@ -209,10 +274,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -220,6 +285,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/rattler", "~/.cache/rattler"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "rattler_cache",
                         "Rattler/Pixi package cache",
                         &["pixi", "rattler"],
@@ -227,16 +293,17 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
             "torch" => {
                 if inspect_removable_cache_dir(
                     "~/.cache/torch",
+                    home_override,
                     "torch_cache",
                     "PyTorch inductor/hub cache",
                     &["python", "python3"],
@@ -244,15 +311,16 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "huggingface" => {
                 if inspect_removable_cache_dir(
                     "~/.cache/huggingface/hub",
+                    home_override,
                     "huggingface_cache",
                     "HuggingFace Hub model cache",
                     &["python", "python3", "vllm", "mlx"],
@@ -260,15 +328,16 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "codex_runtimes" => {
                 if inspect_removable_cache_dir(
                     "~/.cache/codex-runtimes",
+                    home_override,
                     "codex_runtimes_cache",
                     "Codex cached runtimes",
                     &["codex"],
@@ -276,15 +345,16 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "codex_app_cache" => {
                 if inspect_removable_cache_dir(
                     "~/Library/Caches/com.openai.codex",
+                    home_override,
                     "codex_app_cache",
                     "Codex app download/runtime cache",
                     &["codex", "Codex"],
@@ -292,10 +362,10 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "claude_app_cache" => {
@@ -316,6 +386,7 @@ pub fn collect(
                 ] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "claude_app_cache",
                         label,
                         &["Claude"],
@@ -323,10 +394,10 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
@@ -334,6 +405,7 @@ pub fn collect(
                 for p in ["~/Library/Caches/lima", "~/.cache/lima"] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "lima_image_cache",
                         "Lima downloaded VM image cache",
                         &["limactl", "qemu-system-aarch64", "vz"],
@@ -341,16 +413,17 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
             "spotify_cache" => {
                 if inspect_removable_cache_dir(
                     "~/Library/Caches/com.spotify.client",
+                    home_override,
                     "spotify_cache",
                     "Spotify audio streaming cache",
                     &["Spotify"],
@@ -358,15 +431,16 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "arc_cache" => {
                 if inspect_removable_cache_dir(
                     "~/Library/Caches/Arc",
+                    home_override,
                     "browser_cache",
                     "Arc browser HTTP/media cache",
                     &["Arc"],
@@ -374,32 +448,34 @@ pub fn collect(
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "platformio" => {
                 // Report-only: PlatformIO toolchains/packages can be large & slow to re-download.
                 if inspect_report_only_cache_dir(
                     "~/.platformio",
+                    home_override,
                     "platformio_toolchains",
                     "PlatformIO toolchains & caches (report-only)",
                     min_bytes,
                     now,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 ) {
-                    matched_targets += 1;
+                    local_matched += 1;
                 }
             }
             "xdg_cache_untracked" => {
-                matched_targets += inspect_untracked_xdg_caches(
+                local_matched += inspect_untracked_xdg_caches(
+                    home_override,
                     min_bytes.max(512 * 1024 * 1024),
                     now,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 );
             }
             "cargo_cache" => {
@@ -410,6 +486,7 @@ pub fn collect(
                 ] {
                     if inspect_removable_cache_dir(
                         p,
+                        home_override,
                         "cargo_registry_cache",
                         label,
                         &["cargo", "rustc", "rustup"],
@@ -417,25 +494,45 @@ pub fn collect(
                         min_bytes,
                         now,
                         proc_snap,
-                        next_id,
-                        &mut items,
+                        dir_cache,
+                        &mut local_items,
                     ) {
-                        matched_targets += 1;
+                        local_matched += 1;
                     }
                 }
             }
             "shipit_updaters" => {
-                matched_targets += inspect_shipit_updaters(
+                local_matched += inspect_shipit_updaters(
+                    home_override,
                     cfg,
                     min_bytes,
                     now,
                     proc_snap,
-                    next_id,
-                    &mut items,
+                    dir_cache,
+                    &mut local_items,
                 );
             }
             _ => {}
         }
+
+        (local_matched, local_items)
+    };
+
+    // Rayon's `par_iter().map(...).collect::<Vec<_>>()` strictly preserves `cfg.targets` order!
+    let target_results: Vec<(usize, Vec<CollectorItem>)> = if cfg.targets.len() > 1 {
+        cfg.targets.par_iter().map(scan_target).collect()
+    } else {
+        cfg.targets.iter().map(scan_target).collect()
+    };
+
+    let mut matched_targets = 0usize;
+    let mut items = Vec::new();
+    for (m, mut target_items) in target_results {
+        matched_targets += m;
+        for item in &mut target_items {
+            item.id = next_collector_id(next_id);
+        }
+        items.extend(target_items);
     }
 
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
@@ -456,9 +553,81 @@ pub fn collect(
     }
 }
 
+fn resolve_cache_path(raw: &str, home_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home) = home_override {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            Some(home.join(rest))
+        } else if raw == "~" {
+            Some(home.to_path_buf())
+        } else {
+            // Hermetic home-override mode ignores host-global paths (e.g. /Volumes/Dev/caches/*).
+            None
+        }
+    } else {
+        Some(crate::config::expand_tilde(&PathBuf::from(raw)))
+    }
+}
+
+/// Check `ProcessSnapshot` blocks for `CollectorPruneOp::UvCachePrune`:
+/// - Always fail-closed if `!proc_snap.healthy`
+/// - Blocks on overlapping tmux pane CWDs or container bind mounts
+/// - Ignores open files inside `<cache_dir>/archive-v0/` (live read-only `uvx` MCP
+///   servers that `uv cache prune --ci` preserves via hardlink/lock awareness),
+///   while still blocking open files elsewhere inside `<cache_dir>`.
+fn check_uv_cache_path_blocks(proc_snap: &ProcessSnapshot, path: &Path) -> Option<String> {
+    if !proc_snap.healthy {
+        return Some("os_process: process inspection unhealthy (fail-closed)".into());
+    }
+    let canon = canonical_or_raw(path);
+    let archive_v0 = canon.join("archive-v0");
+
+    for p in &proc_snap.tmux_paths {
+        if p.starts_with(&canon) {
+            return Some(format!("os_process: tmux pane CWD inside {}", p.display()));
+        }
+    }
+    for m in &proc_snap.docker_mounts {
+        if m != Path::new("/") && paths_overlap(&canon, m) {
+            return Some(format!(
+                "os_process: active container bind mount overlaps {}",
+                m.display()
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for p in &proc_snap.proc_active_paths {
+            if p.starts_with(&canon) && !p.starts_with(&archive_v0) {
+                return Some(format!(
+                    "os_process: Linux /proc CWD/FD open at {}",
+                    p.display()
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for (p, comm) in &proc_snap.proc_path_comms {
+            if p.starts_with(&canon) && !p.starts_with(&archive_v0) {
+                return Some(format!(
+                    "os_process: open file/CWD by {} at {}",
+                    comm,
+                    p.display()
+                ));
+            }
+        }
+    }
+
+    let _ = archive_v0;
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_removable_cache_dir(
     raw_path: &str,
+    home_override: Option<&Path>,
     kind: &str,
     label: &str,
     active_procs: &[&str],
@@ -466,10 +635,12 @@ fn inspect_removable_cache_dir(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
-    let path = crate::config::expand_tilde(&PathBuf::from(raw_path));
+    let Some(path) = resolve_cache_path(raw_path, home_override) else {
+        return false;
+    };
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
@@ -482,6 +653,7 @@ fn inspect_removable_cache_dir(
     };
     inspect_cache_dir(
         raw_path,
+        home_override,
         kind,
         label,
         active_procs,
@@ -490,7 +662,8 @@ fn inspect_removable_cache_dir(
         min_bytes,
         now,
         proc_snap,
-        next_id,
+        dir_cache,
+        false,
         out,
     )
 }
@@ -498,6 +671,7 @@ fn inspect_removable_cache_dir(
 #[allow(clippy::too_many_arguments)]
 fn inspect_cache_dir(
     raw_path: &str,
+    home_override: Option<&Path>,
     kind: &str,
     label: &str,
     active_procs: &[&str],
@@ -506,17 +680,27 @@ fn inspect_cache_dir(
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
+    uv_mutator_active: bool,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
-    let path = crate::config::expand_tilde(&PathBuf::from(raw_path));
+    let Some(path) = resolve_cache_path(raw_path, home_override) else {
+        return false;
+    };
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(stats) = measure_directory(&path, meta.dev()) else {
+    let Ok(stats) = measure_directory_cached(
+        dir_cache,
+        &path,
+        meta.dev(),
+        now.timestamp(),
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    ) else {
         return false;
     };
     if stats.total_bytes < min_bytes {
@@ -540,23 +724,44 @@ fn inspect_cache_dir(
     };
 
     let mut blocks = Vec::new();
-    if proc_snap.any_process_named(active_procs) {
-        blocks.push(format!("active tool process ({:?}) detected", active_procs));
-    }
-    if idle_hours < required_idle as f64 {
-        blocks.push(format!(
-            "idle {:.1}h < required {}h",
-            idle_hours, required_idle
-        ));
-    }
-    let pv = proc_snap.check_path(&path);
-    if pv.state != ActivityState::Idle {
-        blocks.push(format!("os_process: {}", pv.reason));
+    if matches!(prune_op, CollectorPruneOp::UvCachePrune) {
+        if uv_mutator_active {
+            blocks.push("active mutating uv process detected".into());
+        }
+        if is_uv_cache_locked(&path) {
+            blocks.push(format!(
+                "held uv cache flock at {}",
+                path.join(".lock").display()
+            ));
+        }
+        if idle_hours < required_idle as f64 {
+            blocks.push(format!(
+                "idle {:.1}h < required {}h",
+                idle_hours, required_idle
+            ));
+        }
+        if let Some(reason) = check_uv_cache_path_blocks(proc_snap, &path) {
+            blocks.push(reason);
+        }
+    } else {
+        if proc_snap.any_process_named(active_procs) {
+            blocks.push(format!("active tool process ({:?}) detected", active_procs));
+        }
+        if idle_hours < required_idle as f64 {
+            blocks.push(format!(
+                "idle {:.1}h < required {}h",
+                idle_hours, required_idle
+            ));
+        }
+        let pv = proc_snap.check_path(&path);
+        if pv.state != ActivityState::Idle {
+            blocks.push(format!("os_process: {}", pv.reason));
+        }
     }
 
     let eligible = blocks.is_empty();
     out.push(CollectorItem {
-        id: next_collector_id(next_id),
+        id: String::new(),
         collector: "package_caches".into(),
         kind: kind.into(),
         label: label.into(),
@@ -572,63 +777,87 @@ fn inspect_cache_dir(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_shipit_updaters(
+    home_override: Option<&Path>,
     cfg: &PackageCachesCollectorConfig,
     min_bytes: u64,
     now: DateTime<Utc>,
     proc_snap: &ProcessSnapshot,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
-    let caches_dir = crate::config::expand_tilde(&PathBuf::from("~/Library/Caches"));
+    let Some(caches_dir) = resolve_cache_path("~/Library/Caches", home_override) else {
+        return 0;
+    };
     let Ok(entries) = std::fs::read_dir(&caches_dir) else {
         return 0;
     };
-    let mut count = 0usize;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".ShipIt") || name.ends_with("-updater")) {
-            continue;
-        }
-        let p = entry.path();
-        if is_valid_shipit_dir(&p)
-            && let Ok(meta) = std::fs::symlink_metadata(&p)
-            && let Ok(stats) = measure_directory(&p, meta.dev())
-            && stats.total_bytes >= min_bytes
-        {
-            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-            let mut blocks = Vec::new();
-            if idle_hours < cfg.idle_hours as f64 {
-                blocks.push(format!(
-                    "idle {:.1}h < required {}h",
-                    idle_hours, cfg.idle_hours
-                ));
+        if name.ends_with(".ShipIt") || name.ends_with("-updater") {
+            let p = entry.path();
+            if is_valid_shipit_dir(&p) {
+                candidates.push((name, p));
             }
-            let pv = proc_snap.check_path(&p);
-            if pv.state != ActivityState::Idle {
-                blocks.push(format!("os_process: {}", pv.reason));
-            }
-            let eligible = blocks.is_empty();
-            out.push(CollectorItem {
-                id: next_collector_id(next_id),
-                collector: "package_caches".into(),
-                kind: "app_updater_cache".into(),
-                label: format!("App updater download cache ({})", name),
-                path: Some(p.clone()),
-                size_bytes: stats.total_bytes,
-                reclaimable_bytes: stats.total_bytes,
-                idle_hours: Some(idle_hours),
-                eligible,
-                action: cfg.action,
-                prune_op: CollectorPruneOp::RemoveDirChecked {
-                    path: p,
-                    expected_dev: meta.dev(),
-                },
-                block_reasons: blocks,
-            });
-            count += 1;
         }
     }
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let eval_one = |(name, p): &(String, PathBuf)| -> Option<CollectorItem> {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        let stats = measure_directory_cached(
+            dir_cache,
+            p,
+            meta.dev(),
+            now.timestamp(),
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+        )
+        .ok()?;
+        if stats.total_bytes < min_bytes {
+            return None;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        let mut blocks = Vec::new();
+        if idle_hours < cfg.idle_hours as f64 {
+            blocks.push(format!(
+                "idle {:.1}h < required {}h",
+                idle_hours, cfg.idle_hours
+            ));
+        }
+        let pv = proc_snap.check_path(p);
+        if pv.state != ActivityState::Idle {
+            blocks.push(format!("os_process: {}", pv.reason));
+        }
+        let eligible = blocks.is_empty();
+        Some(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "app_updater_cache".into(),
+            label: format!("App updater download cache ({})", name),
+            path: Some(p.clone()),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: stats.total_bytes,
+            idle_hours: Some(idle_hours),
+            eligible,
+            action: cfg.action,
+            prune_op: CollectorPruneOp::RemoveDirChecked {
+                path: p.clone(),
+                expected_dev: meta.dev(),
+            },
+            block_reasons: blocks,
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+    let count = found.len();
+    out.extend(found);
     count
 }
 
@@ -638,23 +867,34 @@ fn is_valid_shipit_dir(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_report_only_cache_dir(
     raw_path: &str,
+    home_override: Option<&Path>,
     kind: &str,
     label: &str,
     min_bytes: u64,
     now: DateTime<Utc>,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
-    let path = crate::config::expand_tilde(&PathBuf::from(raw_path));
+    let Some(path) = resolve_cache_path(raw_path, home_override) else {
+        return false;
+    };
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(stats) = measure_directory(&path, meta.dev()) else {
+    let Ok(stats) = measure_directory_cached(
+        dir_cache,
+        &path,
+        meta.dev(),
+        now.timestamp(),
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    ) else {
         return false;
     };
     if stats.total_bytes < min_bytes {
@@ -662,7 +902,7 @@ fn inspect_report_only_cache_dir(
     }
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
     out.push(CollectorItem {
-        id: next_collector_id(next_id),
+        id: String::new(),
         collector: "package_caches".into(),
         kind: kind.into(),
         label: label.into(),
@@ -681,9 +921,10 @@ fn inspect_report_only_cache_dir(
 /// Discover any other large (`>= min_bytes`) directories under `~/.cache/*` not covered
 /// by named targets (e.g. `spice-ccache`, `fw4b-g1`, `bazel`, etc.) strictly report-only.
 fn inspect_untracked_xdg_caches(
+    home_override: Option<&Path>,
     min_bytes: u64,
     now: DateTime<Utc>,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
     out: &mut Vec<CollectorItem>,
 ) -> usize {
     const NAMED_XDG_CACHES: &[&str] = &[
@@ -700,39 +941,52 @@ fn inspect_untracked_xdg_caches(
         "lima",
         "nix",
     ];
-    let base = crate::config::expand_tilde(&PathBuf::from("~/.cache"));
+    let Some(base) = resolve_cache_path("~/.cache", home_override) else {
+        return 0;
+    };
     let Ok(entries) = std::fs::read_dir(&base) else {
         return 0;
     };
-    let mut count = 0usize;
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || NAMED_XDG_CACHES.contains(&name.as_str()) {
             continue;
         }
         let p = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            continue;
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            candidates.push(p);
         }
-        let Ok(stats) = measure_directory(&p, meta.dev()) else {
-            continue;
-        };
+    }
+    candidates.sort();
+
+    let eval_one = |p: &PathBuf| -> Option<CollectorItem> {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        let stats = measure_directory_cached(
+            dir_cache,
+            p,
+            meta.dev(),
+            now.timestamp(),
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+        )
+        .ok()?;
         if stats.total_bytes < min_bytes {
-            continue;
+            return None;
         }
         let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-        out.push(CollectorItem {
-            id: next_collector_id(next_id),
+        Some(CollectorItem {
+            id: String::new(),
             collector: "package_caches".into(),
             kind: "xdg_cache_untracked".into(),
             label: format!(
                 "Untracked ~/.cache/{} (report-only)",
-                crate::fs::sanitize_basename(&p)
+                crate::fs::sanitize_basename(p)
             ),
-            path: Some(p),
+            path: Some(p.clone()),
             size_bytes: stats.total_bytes,
             reclaimable_bytes: 0,
             idle_hours: Some(idle_hours),
@@ -740,8 +994,153 @@ fn inspect_untracked_xdg_caches(
             action: crate::config::CollectorAction::Report,
             prune_op: CollectorPruneOp::None,
             block_reasons: vec!["unclassified ~/.cache subdir (report-only)".into()],
-        });
-        count += 1;
-    }
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+    let count = found.len();
+    out.extend(found);
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CollectorAction;
+    use std::collections::HashSet;
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
+    #[test]
+    fn uv_prune_allows_uvx_archive_v0_open_fd_but_blocks_mutator_and_flock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let uv_cache = tmp.path().join(".cache/uv");
+        let archive_dir = uv_cache.join("archive-v0/mcp_hash/bin");
+        let wheels_dir = uv_cache.join("wheels-v3");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::create_dir_all(&wheels_dir).unwrap();
+        std::fs::write(archive_dir.join("server.py"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["uv".into()],
+        };
+        let cold_now = Utc::now() + chrono::Duration::hours(5);
+
+        // Simulate a long-lived `uvx` MCP server: `"uv"` in running_comms AND open FD inside archive-v0!
+        let mut proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "synthetic uvx mcp".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: vec![canonical_or_raw(&archive_dir).join("server.py")],
+            proc_path_comms: vec![(
+                canonical_or_raw(&archive_dir).join("server.py"),
+                "python3".into(),
+            )],
+            running_comms: HashSet::from(["uv".to_string()]),
+        };
+
+        // 1. With uv_mutator_override = Some(false): eligible despite "uv" in running_comms & archive-v0 FD!
+        let mut next_id = 1;
+        let rep = collect_inner(
+            &cfg,
+            Some(tmp.path()),
+            cold_now,
+            &proc_snap,
+            None,
+            Some(false),
+            &mut next_id,
+        );
+        assert_eq!(rep.items.len(), 1);
+        assert!(
+            rep.items[0].eligible,
+            "uv cache prune should ignore archive-v0 uvx FD, got blocks: {:?}",
+            rep.items[0].block_reasons
+        );
+
+        // 2. With uv_mutator_override = Some(true): MUST block!
+        let mut next_id = 1;
+        let rep_mut = collect_inner(
+            &cfg,
+            Some(tmp.path()),
+            cold_now,
+            &proc_snap,
+            None,
+            Some(true),
+            &mut next_id,
+        );
+        assert!(!rep_mut.items[0].eligible);
+        assert!(
+            rep_mut.items[0]
+                .block_reasons
+                .iter()
+                .any(|b| b.contains("mutating uv"))
+        );
+
+        // 3. With held flock on .lock: MUST block even when uv_mutator_override = Some(false)!
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(uv_cache.join(".lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let mut next_id = 1;
+        let rep_lock = collect_inner(
+            &cfg,
+            Some(tmp.path()),
+            cold_now,
+            &proc_snap,
+            None,
+            Some(false),
+            &mut next_id,
+        );
+        assert!(!rep_lock.items[0].eligible);
+        assert!(
+            rep_lock.items[0]
+                .block_reasons
+                .iter()
+                .any(|b| b.contains("flock"))
+        );
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+
+        // 4. Open FD OUTSIDE archive-v0 (e.g. wheels-v3) MUST STILL block!
+        let wheel_file = canonical_or_raw(&wheels_dir).join("pkg.whl");
+        proc_snap.proc_active_paths.push(wheel_file.clone());
+        proc_snap
+            .proc_path_comms
+            .push((wheel_file, "uv".into()));
+        let mut next_id = 1;
+        let rep_wheel = collect_inner(
+            &cfg,
+            Some(tmp.path()),
+            cold_now,
+            &proc_snap,
+            None,
+            Some(false),
+            &mut next_id,
+        );
+        assert!(!rep_wheel.items[0].eligible);
+        assert!(
+            rep_wheel.items[0]
+                .block_reasons
+                .iter()
+                .any(|b| b.contains("os_process"))
+        );
+    }
 }

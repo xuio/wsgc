@@ -2,11 +2,12 @@ pub mod volume;
 
 use crate::error::{Result, WsgcError};
 use jwalk::WalkDirGeneric;
-use rusqlite::{Connection, OptionalExtension, params};
+use jwalk::rayon::prelude::*;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,6 +17,28 @@ pub const DEFAULT_DIR_CACHE_COLD_IDLE_SECS: i64 = 7 * 86_400;
 
 /// Default TTL (12 hours) for cached cold directory measurements.
 pub const DEFAULT_DIR_CACHE_TTL_SECS: i64 = 12 * 3_600;
+
+/// Immediate top-level marker filenames recorded in `DirStats.markers` (canonical order).
+const DIR_MARKERS: &[&str] = &[
+    "CACHEDIR.TAG",
+    ".rustc_info.json",
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    ".git",
+    ".wsgc.toml",
+    ".keep",
+    ".fs-commit",
+];
+
+/// Minimum child subdirectory footprint before persisting it into `dir_cache.sqlite`
+/// during hierarchical depth-1/depth-2 caching (avoids bloating SQLite with tiny folders).
+const CHILD_CACHE_MIN_FILES: u64 = 32;
+const CHILD_CACHE_MIN_BYTES: u64 = 1024 * 1024;
+
+/// File-count threshold above which a hot depth-1 subdirectory performs one additional
+/// level (depth-2) of cached child lookup before falling back to a full recursive walk.
+const HIERARCHICAL_DEPTH2_FILE_THRESHOLD: u64 = 50_000;
 
 /// Hard-coded non-overridable path components that wsgc will NEVER delete or quarantine.
 const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets", "sops"];
@@ -86,6 +109,22 @@ pub struct DirStats {
     pub newest_mtime_secs: i64,
     pub extension_bytes: BTreeMap<String, u64>,
     pub markers: Vec<String>,
+}
+
+impl DirStats {
+    /// Merge a child directory's stats into this parent directory without propagating
+    /// the child's top-level `markers` into the parent.
+    fn merge_child(&mut self, child: &DirStats) {
+        self.total_bytes = self.total_bytes.saturating_add(child.total_bytes);
+        self.file_count = self.file_count.saturating_add(child.file_count);
+        if child.newest_mtime_secs > self.newest_mtime_secs {
+            self.newest_mtime_secs = child.newest_mtime_secs;
+        }
+        for (ext, bytes) in &child.extension_bytes {
+            let entry = self.extension_bytes.entry(ext.clone()).or_insert(0);
+            *entry = entry.saturating_add(*bytes);
+        }
+    }
 }
 
 /// Returns true if the given path is forbidden as a managed cleanup root.
@@ -177,12 +216,13 @@ pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
 
 /// Incremental SQLite-backed directory size cache (`<state_dir>/dir_cache.sqlite`).
 ///
-/// Thread-safe (`Send + Sync`) so parallel scanners (like `radar`) can share a single
-/// cache instance while disk walks run lock-free across worker threads.
+/// Thread-safe (`Send + Sync`) so parallel scanners (like `radar` and `planner`) can share
+/// a single cache instance while disk walks run lock-free across worker threads.
 pub struct DirSizeCache {
     conn: Mutex<Connection>,
     hits: AtomicUsize,
     misses: AtomicUsize,
+    child_hits: AtomicUsize,
 }
 
 struct CachedDirRow {
@@ -195,6 +235,51 @@ struct CachedDirRow {
     cached_at: i64,
     markers_json: String,
     ext_json: String,
+}
+
+impl CachedDirRow {
+    #[allow(clippy::too_many_arguments)]
+    fn into_valid_cold(
+        self,
+        expected_dev: u64,
+        top_mtime: i64,
+        top_ctime: i64,
+        now_ts: i64,
+        cold_idle_secs: i64,
+        ttl_secs: i64,
+    ) -> Option<DirStats> {
+        let cache_age = now_ts.saturating_sub(self.cached_at);
+        let idle_age = now_ts.saturating_sub(self.newest_mtime);
+        if self.dev == expected_dev
+            && self.top_mtime == top_mtime
+            && self.top_ctime == top_ctime
+            && now_ts >= self.cached_at
+            && cache_age < ttl_secs
+            && idle_age >= cold_idle_secs
+        {
+            let markers: Vec<String> =
+                serde_json::from_str(&self.markers_json).unwrap_or_default();
+            let extension_bytes: BTreeMap<String, u64> =
+                serde_json::from_str(&self.ext_json).unwrap_or_default();
+            Some(DirStats {
+                total_bytes: self.size_bytes,
+                file_count: self.file_count,
+                newest_mtime_secs: self.newest_mtime,
+                extension_bytes,
+                markers,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+struct CacheUpsertRow {
+    path: PathBuf,
+    dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    stats: DirStats,
 }
 
 impl DirSizeCache {
@@ -221,6 +306,15 @@ impl DirSizeCache {
                  cached_at INTEGER NOT NULL,
                  markers_json TEXT NOT NULL DEFAULT '[]',
                  ext_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE TABLE IF NOT EXISTS git_verdicts (
+                 path TEXT PRIMARY KEY,
+                 top_mtime INTEGER NOT NULL,
+                 git_index_mtime INTEGER NOT NULL,
+                 git_head_mtime INTEGER NOT NULL,
+                 git_packed_refs_mtime INTEGER NOT NULL,
+                 cached_at INTEGER NOT NULL,
+                 verdict_json TEXT NOT NULL
              );",
         )?;
         // Forward-compatible migration if a minimal 8-column table already existed.
@@ -236,6 +330,7 @@ impl DirSizeCache {
             conn: Mutex::new(conn),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
+            child_hits: AtomicUsize::new(0),
         })
     }
 
@@ -244,7 +339,7 @@ impl DirSizeCache {
         Self::open(state_dir).ok()
     }
 
-    /// Return `(hits, misses)` recorded on this cache handle.
+    /// Return `(hits, misses)` recorded for top-level lookups on this cache handle.
     pub fn stats(&self) -> (usize, usize) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -252,12 +347,140 @@ impl DirSizeCache {
         )
     }
 
-    /// Drop cached directory entries older than 30 days relative to `now_ts`.
+    /// Return hierarchical depth-1/depth-2 child directory cache hits recorded on this handle.
+    pub fn child_hits(&self) -> usize {
+        self.child_hits.load(Ordering::Relaxed)
+    }
+
+    /// Drop cached directory and git-verdict entries older than 30 days relative to `now_ts`.
     pub fn prune_stale(&self, now_ts: i64) -> usize {
         let cutoff = now_ts - 30 * 86_400;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "DELETE FROM git_verdicts WHERE cached_at < ?1",
+            params![cutoff],
+        );
         conn.execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
             .unwrap_or(0)
+    }
+
+    /// Return cached `DirStats` ONLY if the stored entry is genuinely cold, within TTL,
+    /// and matches `(expected_dev, top_mtime, top_ctime)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_cold_valid(
+        &self,
+        path: &Path,
+        expected_dev: u64,
+        top_mtime: i64,
+        top_ctime: i64,
+        now_ts: i64,
+        cold_idle_secs: i64,
+        ttl_secs: i64,
+    ) -> Option<DirStats> {
+        let path_key = path.to_string_lossy();
+        let row = self.lookup(path_key.as_ref())?;
+        row.into_valid_cold(
+            expected_dev,
+            top_mtime,
+            top_ctime,
+            now_ts,
+            cold_idle_secs,
+            ttl_secs,
+        )
+    }
+
+    /// Look up a cached git safety verdict for a genuinely cold worktree.
+    ///
+    /// Served ONLY when `is_cold` is true, all 4 mtimes match exactly, and entry age < `ttl_secs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_git_verdict(
+        &self,
+        path: &Path,
+        top_mtime: i64,
+        git_index_mtime: i64,
+        git_head_mtime: i64,
+        git_packed_refs_mtime: i64,
+        now_ts: i64,
+        ttl_secs: i64,
+        is_cold: bool,
+    ) -> Option<crate::detectors::DetectorVerdict> {
+        if !is_cold {
+            return None;
+        }
+        let path_key = path.to_string_lossy();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(i64, i64, i64, i64, i64, String)> = conn
+            .query_row(
+                "SELECT top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
+                 FROM git_verdicts WHERE path = ?1",
+                params![path_key.as_ref()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (r_top, r_idx, r_head, r_packed, cached_at, verdict_json) = row?;
+        if r_top == top_mtime
+            && r_idx == git_index_mtime
+            && r_head == git_head_mtime
+            && r_packed == git_packed_refs_mtime
+            && now_ts >= cached_at
+            && now_ts.saturating_sub(cached_at) < ttl_secs
+        {
+            serde_json::from_str(&verdict_json).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Upsert a git safety verdict into `git_verdicts` keyed by `(path, 4 mtimes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_git_verdict(
+        &self,
+        path: &Path,
+        top_mtime: i64,
+        git_index_mtime: i64,
+        git_head_mtime: i64,
+        git_packed_refs_mtime: i64,
+        now_ts: i64,
+        verdict: &crate::detectors::DetectorVerdict,
+    ) {
+        let Ok(verdict_json) = serde_json::to_string(verdict) else {
+            return;
+        };
+        let path_key = path.to_string_lossy();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO git_verdicts (
+                 path, top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+                 top_mtime = excluded.top_mtime,
+                 git_index_mtime = excluded.git_index_mtime,
+                 git_head_mtime = excluded.git_head_mtime,
+                 git_packed_refs_mtime = excluded.git_packed_refs_mtime,
+                 cached_at = excluded.cached_at,
+                 verdict_json = excluded.verdict_json",
+            params![
+                path_key.as_ref(),
+                top_mtime,
+                git_index_mtime,
+                git_head_mtime,
+                git_packed_refs_mtime,
+                now_ts,
+                verdict_json,
+            ],
+        );
     }
 
     fn lookup(&self, path_key: &str) -> Option<CachedDirRow> {
@@ -285,21 +508,50 @@ impl DirSizeCache {
         .flatten()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn upsert(
-        &self,
-        path_key: &str,
-        dev: u64,
-        top_mtime: i64,
-        top_ctime: i64,
-        stats: &DirStats,
-        cached_at: i64,
-    ) {
-        let markers_json = serde_json::to_string(&stats.markers).unwrap_or_else(|_| "[]".into());
-        let ext_json =
-            serde_json::to_string(&stats.extension_bytes).unwrap_or_else(|_| "{}".into());
+    fn lookup_batch(&self, paths: &[PathBuf]) -> Vec<Option<CachedDirRow>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute(
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
+             FROM dir_sizes WHERE path = ?1",
+        ) else {
+            return (0..paths.len()).map(|_| None).collect();
+        };
+        paths
+            .iter()
+            .map(|p| {
+                let key = p.to_string_lossy();
+                stmt.query_row(params![key.as_ref()], |row| {
+                    Ok(CachedDirRow {
+                        dev: row.get::<_, i64>(0)? as u64,
+                        top_mtime: row.get(1)?,
+                        top_ctime: row.get(2)?,
+                        size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                        file_count: row.get::<_, i64>(4)?.max(0) as u64,
+                        newest_mtime: row.get(5)?,
+                        cached_at: row.get(6)?,
+                        markers_json: row.get(7)?,
+                        ext_json: row.get(8)?,
+                    })
+                })
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .collect()
+    }
+
+    fn upsert_batch(&self, rows: &[CacheUpsertRow], cached_at: i64) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        if let Ok(mut stmt) = tx.prepare_cached(
             "INSERT INTO dir_sizes (
                  path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
              )
@@ -314,32 +566,135 @@ impl DirSizeCache {
                  cached_at = excluded.cached_at,
                  markers_json = excluded.markers_json,
                  ext_json = excluded.ext_json",
-            params![
-                path_key,
-                dev as i64,
-                top_mtime,
-                top_ctime,
-                stats.total_bytes as i64,
-                stats.file_count as i64,
-                stats.newest_mtime_secs,
-                cached_at,
-                markers_json,
-                ext_json,
-            ],
-        );
+        ) {
+            for r in rows {
+                let path_key = r.path.to_string_lossy();
+                let markers_json =
+                    serde_json::to_string(&r.stats.markers).unwrap_or_else(|_| "[]".into());
+                let ext_json = serde_json::to_string(&r.stats.extension_bytes)
+                    .unwrap_or_else(|_| "{}".into());
+                let _ = stmt.execute(params![
+                    path_key.as_ref(),
+                    r.dev as i64,
+                    r.top_mtime,
+                    r.top_ctime,
+                    r.stats.total_bytes as i64,
+                    r.stats.file_count as i64,
+                    r.stats.newest_mtime_secs,
+                    cached_at,
+                    markers_json,
+                    ext_json,
+                ]);
+            }
+        }
+        let _ = tx.commit();
     }
 }
 
-/// Measure a directory using `DirSizeCache` when it is genuinely cold and unchanged.
+/// Inspect `(top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime)` for a
+/// git repository or linked worktree using pure filesystem metadata (zero subprocesses).
 ///
-/// Serves the cached `DirStats` without walking disk ONLY when ALL of the following hold:
+/// Returns `None` if `.git` is missing/unreadable or if any git lockfile (`index.lock`,
+/// `HEAD.lock`) or in-progress git operation (`MERGE_HEAD`, `REBASE_HEAD`, etc.) exists,
+/// forcing callers to run a live `git` inspection.
+pub fn git_worktree_mtimes(worktree_dir: &Path) -> Option<(i64, i64, i64, i64)> {
+    let top_meta = std::fs::symlink_metadata(worktree_dir).ok()?;
+    if top_meta.file_type().is_symlink() || !top_meta.is_dir() {
+        return None;
+    }
+    let top_mtime = top_meta.mtime();
+
+    let dot_git = worktree_dir.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let (gitdir, commondir) = if dot_git_meta.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw_dir = content
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))?
+            .trim();
+        let gd_path = Path::new(raw_dir);
+        let gitdir = if gd_path.is_absolute() {
+            gd_path.to_path_buf()
+        } else {
+            worktree_dir.join(gd_path)
+        };
+        let commondir = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(rel) => {
+                let r = rel.trim();
+                let rp = Path::new(r);
+                if rp.is_absolute() {
+                    rp.to_path_buf()
+                } else {
+                    gitdir.join(rp)
+                }
+            }
+            Err(_) => gitdir.clone(),
+        };
+        (gitdir, commondir)
+    } else if dot_git_meta.is_dir() {
+        (dot_git.clone(), dot_git)
+    } else {
+        return None;
+    };
+
+    // Never serve cached verdicts while any git lock or in-progress operation is present.
+    for volatile in [
+        "index.lock",
+        "HEAD.lock",
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "BISECT_START",
+        "CHERRY_PICK_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ] {
+        if gitdir.join(volatile).exists() {
+            return None;
+        }
+    }
+
+    let git_index_mtime = std::fs::symlink_metadata(gitdir.join("index"))
+        .ok()?
+        .mtime();
+    let git_head_mtime = std::fs::symlink_metadata(gitdir.join("HEAD"))
+        .ok()?
+        .mtime();
+
+    let mut git_packed_refs_mtime = 0i64;
+    for ref_probe in [
+        commondir.join("packed-refs"),
+        commondir.join("refs/remotes"),
+        commondir.join("refs/remotes/origin"),
+        commondir.join("refs/stash"),
+        commondir.join("logs/refs/stash"),
+    ] {
+        if let Ok(m) = std::fs::symlink_metadata(&ref_probe) {
+            git_packed_refs_mtime = git_packed_refs_mtime.max(m.mtime());
+        }
+    }
+
+    Some((
+        top_mtime,
+        git_index_mtime,
+        git_head_mtime,
+        git_packed_refs_mtime,
+    ))
+}
+
+/// Measure a directory using `DirSizeCache` when it is genuinely cold and unchanged,
+/// with hierarchical depth-1/depth-2 caching on depth-0 misses.
+///
+/// Serves the cached depth-0 `DirStats` without touching disk ONLY when ALL of the following hold:
 /// 1. `symlink_metadata(path)` matches cached `(dev, top_mtime, top_ctime)`
 /// 2. `0 <= now_ts - cached_at < ttl_secs` (cache entry is within TTL)
 /// 3. `now_ts - newest_mtime >= cold_idle_secs` (genuinely cold directory; active/warm
 ///    directories are ALWAYS measured live!)
 ///
-/// Otherwise walks the directory live via `measure_directory(path, expected_dev)` and
-/// upserts the fresh result into `dir_sizes`.
+/// On a depth-0 miss (when `cache` is `Some`), enumerates immediate children and reuses
+/// cold, unchanged depth-1 subdirectories from SQLite in O(1) (and one additional level
+/// [depth-2] for huge hot subdirectories with `> 50_000` cached files), measuring missed
+/// subdirectories in parallel via Rayon and upserting all substantial children plus the
+/// aggregated parent in a single batched `BEGIN IMMEDIATE ... COMMIT` transaction.
 pub fn measure_directory_cached(
     cache: Option<&DirSizeCache>,
     path: &Path,
@@ -367,50 +722,288 @@ pub fn measure_directory_cached(
         )));
     }
 
+    let Some(c) = cache else {
+        return measure_directory(path, expected_dev);
+    };
+
     let top_mtime = root_meta.mtime();
     let top_ctime = root_meta.ctime();
-    let path_key = path.to_string_lossy();
 
-    if let Some(c) = cache {
-        if let Some(row) = c.lookup(path_key.as_ref()) {
-            let cache_age = now_ts.saturating_sub(row.cached_at);
-            let idle_age = now_ts.saturating_sub(row.newest_mtime);
-            if row.dev == expected_dev
-                && row.top_mtime == top_mtime
-                && row.top_ctime == top_ctime
-                && now_ts >= row.cached_at
-                && cache_age < ttl_secs
-                && idle_age >= cold_idle_secs
-            {
-                c.hits.fetch_add(1, Ordering::Relaxed);
-                let markers: Vec<String> =
-                    serde_json::from_str(&row.markers_json).unwrap_or_default();
-                let extension_bytes: BTreeMap<String, u64> =
-                    serde_json::from_str(&row.ext_json).unwrap_or_default();
-                return Ok(DirStats {
-                    total_bytes: row.size_bytes,
-                    file_count: row.file_count,
-                    newest_mtime_secs: row.newest_mtime,
-                    extension_bytes,
-                    markers,
-                });
-            }
-        }
-        c.misses.fetch_add(1, Ordering::Relaxed);
+    if let Some(stats) = c.get_cold_valid(
+        path,
+        expected_dev,
+        top_mtime,
+        top_ctime,
+        now_ts,
+        cold_idle_secs,
+        ttl_secs,
+    ) {
+        c.hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(stats);
     }
+    c.misses.fetch_add(1, Ordering::Relaxed);
 
-    let stats = measure_directory(path, expected_dev)?;
-    if let Some(c) = cache {
-        c.upsert(
-            path_key.as_ref(),
-            expected_dev,
-            top_mtime,
-            top_ctime,
-            &stats,
+    if root_meta.is_file() {
+        let stats = measure_single_file(path, &root_meta);
+        c.upsert_batch(
+            &[CacheUpsertRow {
+                path: path.to_path_buf(),
+                dev: expected_dev,
+                top_mtime,
+                top_ctime,
+                stats: stats.clone(),
+            }],
             now_ts,
         );
+        return Ok(stats);
     }
+
+    let (stats, mut upserts) = measure_dir_hierarchical(
+        c,
+        path,
+        expected_dev,
+        &root_meta,
+        now_ts,
+        cold_idle_secs,
+        ttl_secs,
+        0,
+    )?;
+
+    upserts.push(CacheUpsertRow {
+        path: path.to_path_buf(),
+        dev: expected_dev,
+        top_mtime,
+        top_ctime,
+        stats: stats.clone(),
+    });
+    c.upsert_batch(&upserts, now_ts);
+
     Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_dir_hierarchical(
+    cache: &DirSizeCache,
+    dir: &Path,
+    expected_dev: u64,
+    dir_meta: &std::fs::Metadata,
+    now_ts: i64,
+    cold_idle_secs: i64,
+    ttl_secs: i64,
+    level: usize,
+) -> Result<(DirStats, Vec<CacheUpsertRow>)> {
+    let mut stats = DirStats {
+        newest_mtime_secs: dir_meta.mtime(),
+        ..Default::default()
+    };
+    let mut child_dirs: Vec<(PathBuf, i64, i64)> = Vec::new();
+    let mut found_markers = [false; DIR_MARKERS.len()];
+
+    #[cfg(target_os = "macos")]
+    {
+        match fast_list_dir_entries(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    if entry.file_type == FastFileType::Symlink {
+                        continue;
+                    }
+                    if entry.is_mountpoint {
+                        continue;
+                    }
+                    if let Some(dev) = entry.dev {
+                        if dev != expected_dev {
+                            continue;
+                        }
+                    } else {
+                        let cp = dir.join(&entry.name);
+                        match std::fs::symlink_metadata(&cp) {
+                            Ok(m) if !m.file_type().is_symlink() && m.dev() == expected_dev => {}
+                            _ => continue,
+                        }
+                    }
+
+                    if let Some(idx) = DIR_MARKERS.iter().position(|&m| m == entry.name) {
+                        found_markers[idx] = true;
+                    }
+                    if entry.mtime_secs > stats.newest_mtime_secs {
+                        stats.newest_mtime_secs = entry.mtime_secs;
+                    }
+
+                    match entry.file_type {
+                        FastFileType::File => {
+                            if let Some(bytes) = fast_entry_file_bytes(dir, &entry, expected_dev) {
+                                stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                                stats.file_count = stats.file_count.saturating_add(1);
+                                let ext = normalized_extension(Path::new(&entry.name));
+                                let e = stats.extension_bytes.entry(ext).or_insert(0);
+                                *e = e.saturating_add(bytes);
+                            }
+                        }
+                        FastFileType::Dir => {
+                            // Empty APFS directories need zero open/stat/cache lookups!
+                            if entry.dir_entry_count != Some(0) {
+                                let cp = dir.join(&entry.name);
+                                if let Ok(cm) = std::fs::symlink_metadata(&cp)
+                                    && cm.is_dir()
+                                    && !cm.file_type().is_symlink()
+                                    && cm.dev() == expected_dev
+                                {
+                                    child_dirs.push((cp, cm.mtime(), cm.ctime()));
+                                }
+                            }
+                        }
+                        FastFileType::Other | FastFileType::Symlink => {}
+                    }
+                }
+            }
+            Err(_) => {
+                // Fallback if getattrlistbulk is unsupported on this mount.
+                let fallback = measure_directory(dir, expected_dev)?;
+                return Ok((fallback, Vec::new()));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Ok((stats, Vec::new()));
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let cp = entry.path();
+            let Ok(cm) = std::fs::symlink_metadata(&cp) else {
+                continue;
+            };
+            if cm.file_type().is_symlink() || cm.dev() != expected_dev {
+                continue;
+            }
+            let fname = entry.file_name();
+            if let Some(name) = fname.to_str()
+                && let Some(idx) = DIR_MARKERS.iter().position(|&m| m == name)
+            {
+                found_markers[idx] = true;
+            }
+            if cm.mtime() > stats.newest_mtime_secs {
+                stats.newest_mtime_secs = cm.mtime();
+            }
+            if cm.is_file() {
+                let bytes = file_logical_or_sparse_bytes(&cm);
+                stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                stats.file_count = stats.file_count.saturating_add(1);
+                let ext = normalized_extension(&cp);
+                let e = stats.extension_bytes.entry(ext).or_insert(0);
+                *e = e.saturating_add(bytes);
+            } else if cm.is_dir() {
+                child_dirs.push((cp, cm.mtime(), cm.ctime()));
+            }
+        }
+    }
+
+    for (idx, present) in found_markers.into_iter().enumerate() {
+        if present {
+            stats.markers.push(DIR_MARKERS[idx].to_string());
+        }
+    }
+
+    let mut upserts: Vec<CacheUpsertRow> = Vec::new();
+    if child_dirs.is_empty() {
+        return Ok((stats, upserts));
+    }
+
+    // Batch-lookup all immediate child directories in SQLite under a single lock.
+    let child_paths: Vec<PathBuf> = child_dirs.iter().map(|(p, _, _)| p.clone()).collect();
+    let cached_rows = cache.lookup_batch(&child_paths);
+
+    let mut missed_children: Vec<(PathBuf, i64, i64, u64)> = Vec::new();
+    for ((child_path, child_mtime, child_ctime), cached_row) in
+        child_dirs.into_iter().zip(cached_rows.into_iter())
+    {
+        if let Some(row) = cached_row {
+            let prev_files = row.file_count;
+            if let Some(valid_stats) = row.into_valid_cold(
+                expected_dev,
+                child_mtime,
+                child_ctime,
+                now_ts,
+                cold_idle_secs,
+                ttl_secs,
+            ) {
+                cache.child_hits.fetch_add(1, Ordering::Relaxed);
+                stats.merge_child(&valid_stats);
+                continue;
+            }
+            missed_children.push((child_path, child_mtime, child_ctime, prev_files));
+        } else {
+            missed_children.push((child_path, child_mtime, child_ctime, 0));
+        }
+    }
+
+    let measure_child = |(child_path, child_mtime, child_ctime, prev_files): (
+        PathBuf,
+        i64,
+        i64,
+        u64,
+    )|
+     -> Option<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> {
+        if level == 0 && prev_files > HIERARCHICAL_DEPTH2_FILE_THRESHOLD {
+            let cm = std::fs::symlink_metadata(&child_path).ok()?;
+            if cm.file_type().is_symlink() || cm.dev() != expected_dev {
+                return None;
+            }
+            let (cs, extra) = measure_dir_hierarchical(
+                cache,
+                &child_path,
+                expected_dev,
+                &cm,
+                now_ts,
+                cold_idle_secs,
+                ttl_secs,
+                1,
+            )
+            .ok()?;
+            Some((child_path, child_mtime, child_ctime, cs, extra))
+        } else {
+            let cs = measure_directory(&child_path, expected_dev).ok()?;
+            Some((child_path, child_mtime, child_ctime, cs, Vec::new()))
+        }
+    };
+
+    let measured: Vec<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> =
+        if missed_children.len() > 1 {
+            missed_children
+                .into_par_iter()
+                .filter_map(measure_child)
+                .collect()
+        } else {
+            missed_children
+                .into_iter()
+                .filter_map(measure_child)
+                .collect()
+        };
+
+    for (child_path, child_mtime, child_ctime, child_stats, extra_upserts) in measured {
+        stats.merge_child(&child_stats);
+        if child_stats.file_count >= CHILD_CACHE_MIN_FILES
+            || child_stats.total_bytes >= CHILD_CACHE_MIN_BYTES
+        {
+            upserts.push(CacheUpsertRow {
+                path: child_path,
+                dev: expected_dev,
+                top_mtime: child_mtime,
+                top_ctime: child_ctime,
+                stats: child_stats,
+            });
+        }
+        upserts.extend(extra_upserts);
+    }
+
+    Ok((stats, upserts))
 }
 
 /// File type reported by fast flat directory enumeration (`fast_list_dir_entries`).
@@ -849,6 +1442,299 @@ struct EntryMetaSnap {
     is_file: bool,
 }
 
+fn file_logical_or_sparse_bytes(meta: &std::fs::Metadata) -> u64 {
+    let allocated = meta.blocks().saturating_mul(512);
+    if allocated > 0 && allocated < meta.len() {
+        allocated
+    } else {
+        meta.len()
+    }
+}
+
+fn measure_single_file(path: &Path, meta: &std::fs::Metadata) -> DirStats {
+    let bytes = file_logical_or_sparse_bytes(meta);
+    let mut extension_bytes = BTreeMap::new();
+    extension_bytes.insert(normalized_extension(path), bytes);
+    DirStats {
+        total_bytes: bytes,
+        file_count: 1,
+        newest_mtime_secs: meta.mtime(),
+        extension_bytes,
+        markers: Vec::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fast_entry_file_bytes(dir: &Path, entry: &FastDirEntry, expected_dev: u64) -> Option<u64> {
+    match (entry.data_length, entry.alloc_size) {
+        (Some(data_len), Some(alloc)) => Some(if alloc > 0 && alloc < data_len {
+            alloc
+        } else {
+            data_len
+        }),
+        (Some(data_len), None) => Some(data_len),
+        (None, _) => {
+            let cp = dir.join(&entry.name);
+            let m = std::fs::symlink_metadata(&cp).ok()?;
+            if m.file_type().is_symlink() || m.dev() != expected_dev {
+                return None;
+            }
+            Some(file_logical_or_sparse_bytes(&m))
+        }
+    }
+}
+
+/// Fast recursive parallel directory measurement on macOS using `getattrlistbulk(2)`.
+///
+/// Eliminates per-file `lstat(2)` calls and skips empty directories (`ATTR_DIR_ENTRYCOUNT == 0`)
+/// with zero `open()`/`readdir()` syscalls while preserving exact `DirStats` semantics.
+/// Uses Rayon work-stealing `par_iter` (deadlock-free even when nested inside Rayon workers)
+/// and switches to an iterative heap stack at depth >= 64 to prevent stack overflow.
+#[cfg(target_os = "macos")]
+fn measure_directory_macos_bulk(
+    path: &Path,
+    expected_dev: u64,
+    root_mtime: i64,
+    allow_parallel: bool,
+) -> std::io::Result<DirStats> {
+    let root_entries = fast_list_dir_entries(path)?;
+    let mut stats = DirStats {
+        newest_mtime_secs: root_mtime,
+        ..Default::default()
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut found_markers = [false; DIR_MARKERS.len()];
+
+    for entry in root_entries {
+        if entry.file_type == FastFileType::Symlink || entry.is_mountpoint {
+            continue;
+        }
+        if let Some(dev) = entry.dev {
+            if dev != expected_dev {
+                continue;
+            }
+        } else {
+            let cp = path.join(&entry.name);
+            match std::fs::symlink_metadata(&cp) {
+                Ok(m) if !m.file_type().is_symlink() && m.dev() == expected_dev => {}
+                _ => continue,
+            }
+        }
+
+        if let Some(idx) = DIR_MARKERS.iter().position(|&m| m == entry.name) {
+            found_markers[idx] = true;
+        }
+        if entry.mtime_secs > stats.newest_mtime_secs {
+            stats.newest_mtime_secs = entry.mtime_secs;
+        }
+
+        match entry.file_type {
+            FastFileType::File => {
+                if let Some(bytes) = fast_entry_file_bytes(path, &entry, expected_dev) {
+                    stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                    stats.file_count = stats.file_count.saturating_add(1);
+                    let ext = normalized_extension(Path::new(&entry.name));
+                    let e = stats.extension_bytes.entry(ext).or_insert(0);
+                    *e = e.saturating_add(bytes);
+                }
+            }
+            FastFileType::Dir => {
+                if entry.dir_entry_count != Some(0) {
+                    subdirs.push(path.join(&entry.name));
+                }
+            }
+            FastFileType::Other | FastFileType::Symlink => {}
+        }
+    }
+
+    for (idx, present) in found_markers.into_iter().enumerate() {
+        if present {
+            stats.markers.push(DIR_MARKERS[idx].to_string());
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let child_stats = walk_macos_subdirs(&subdirs, expected_dev, 1, allow_parallel);
+        stats.merge_child(&child_stats);
+    }
+
+    Ok(stats)
+}
+
+#[cfg(target_os = "macos")]
+fn walk_macos_subdirs(
+    dirs: &[PathBuf],
+    expected_dev: u64,
+    depth: usize,
+    allow_parallel: bool,
+) -> DirStats {
+    if allow_parallel && dirs.len() > 1 && depth < 64 {
+        dirs.par_iter()
+            .map(|dir| walk_macos_single_dir(dir, expected_dev, depth, allow_parallel))
+            .reduce(
+                || DirStats {
+                    newest_mtime_secs: i64::MIN,
+                    ..Default::default()
+                },
+                |mut acc, item| {
+                    acc.merge_child(&item);
+                    acc
+                },
+            )
+    } else {
+        let mut acc = DirStats {
+            newest_mtime_secs: i64::MIN,
+            ..Default::default()
+        };
+        for dir in dirs {
+            let item = walk_macos_single_dir(dir, expected_dev, depth, allow_parallel);
+            acc.merge_child(&item);
+        }
+        acc
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn walk_macos_single_dir(
+    dir: &Path,
+    expected_dev: u64,
+    depth: usize,
+    allow_parallel: bool,
+) -> DirStats {
+    let mut stats = DirStats {
+        newest_mtime_secs: i64::MIN,
+        ..Default::default()
+    };
+
+    if depth >= 64 {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = fast_list_dir_entries(&cur) else {
+                continue;
+            };
+            for entry in entries {
+                if entry.file_type == FastFileType::Symlink || entry.is_mountpoint {
+                    continue;
+                }
+                if let Some(dev) = entry.dev {
+                    if dev != expected_dev {
+                        continue;
+                    }
+                } else {
+                    let cp = cur.join(&entry.name);
+                    match std::fs::symlink_metadata(&cp) {
+                        Ok(m) if !m.file_type().is_symlink() && m.dev() == expected_dev => {}
+                        _ => continue,
+                    }
+                }
+                if entry.mtime_secs > stats.newest_mtime_secs {
+                    stats.newest_mtime_secs = entry.mtime_secs;
+                }
+                match entry.file_type {
+                    FastFileType::File => {
+                        if let Some(bytes) = fast_entry_file_bytes(&cur, &entry, expected_dev) {
+                            stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                            stats.file_count = stats.file_count.saturating_add(1);
+                            let ext = normalized_extension(Path::new(&entry.name));
+                            let e = stats.extension_bytes.entry(ext).or_insert(0);
+                            *e = e.saturating_add(bytes);
+                        }
+                    }
+                    FastFileType::Dir => {
+                        if entry.dir_entry_count != Some(0) {
+                            stack.push(cur.join(&entry.name));
+                        }
+                    }
+                    FastFileType::Other | FastFileType::Symlink => {}
+                }
+            }
+        }
+        return stats;
+    }
+
+    let Ok(entries) = fast_list_dir_entries(dir) else {
+        return stats;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        if entry.file_type == FastFileType::Symlink || entry.is_mountpoint {
+            continue;
+        }
+        if let Some(dev) = entry.dev {
+            if dev != expected_dev {
+                continue;
+            }
+        } else {
+            let cp = dir.join(&entry.name);
+            match std::fs::symlink_metadata(&cp) {
+                Ok(m) if !m.file_type().is_symlink() && m.dev() == expected_dev => {}
+                _ => continue,
+            }
+        }
+        if entry.mtime_secs > stats.newest_mtime_secs {
+            stats.newest_mtime_secs = entry.mtime_secs;
+        }
+        match entry.file_type {
+            FastFileType::File => {
+                if let Some(bytes) = fast_entry_file_bytes(dir, &entry, expected_dev) {
+                    stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                    stats.file_count = stats.file_count.saturating_add(1);
+                    let ext = normalized_extension(Path::new(&entry.name));
+                    let e = stats.extension_bytes.entry(ext).or_insert(0);
+                    *e = e.saturating_add(bytes);
+                }
+            }
+            FastFileType::Dir => {
+                if entry.dir_entry_count != Some(0) {
+                    subdirs.push(dir.join(&entry.name));
+                }
+            }
+            FastFileType::Other | FastFileType::Symlink => {}
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let sub_stats = walk_macos_subdirs(&subdirs, expected_dev, depth + 1, allow_parallel);
+        stats.merge_child(&sub_stats);
+    }
+
+    stats
+}
+
+/// Reference `jwalk`-based directory measurement (used on non-macOS platforms, as a fallback
+/// if macOS `getattrlistbulk(2)` is unsupported on a mount, and for equivalence testing).
+pub fn measure_directory_jwalk(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    let parallelism = if jwalk::rayon::current_thread_index().is_some() {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonDefaultPool {
+            busy_timeout: std::time::Duration::from_secs(10),
+        }
+    };
+    let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(WsgcError::SafetyViolation(format!(
+            "refusing to measure symlink: {}",
+            path.display()
+        )));
+    }
+    if root_meta.dev() != expected_dev {
+        return Err(WsgcError::SafetyViolation(format!(
+            "cross-device boundary encountered at {} (expected dev {}, got {})",
+            path.display(),
+            expected_dev,
+            root_meta.dev()
+        )));
+    }
+    if root_meta.is_file() {
+        return Ok(measure_single_file(path, &root_meta));
+    }
+    measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism)
+}
+
 fn measure_directory_with_parallelism(
     path: &Path,
     expected_dev: u64,
@@ -873,39 +1759,41 @@ fn measure_directory_with_parallelism(
         )));
     }
 
+    if root_meta.is_file() {
+        return Ok(measure_single_file(path, &root_meta));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(stats) =
+            measure_directory_macos_bulk(path, expected_dev, root_meta.mtime(), true)
+        {
+            return Ok(stats);
+        }
+    }
+
+    measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism)
+}
+
+fn measure_directory_jwalk_inner(
+    path: &Path,
+    expected_dev: u64,
+    root_meta: &std::fs::Metadata,
+    parallelism: jwalk::Parallelism,
+) -> Result<DirStats> {
     let mut stats = DirStats {
         newest_mtime_secs: root_meta.mtime(),
         ..Default::default()
     };
 
-    if root_meta.is_file() {
-        let allocated = root_meta.blocks().saturating_mul(512);
-        let bytes = if allocated > 0 && allocated < root_meta.len() {
-            allocated
-        } else {
-            root_meta.len()
-        };
-        stats.total_bytes = bytes;
-        stats.file_count = 1;
-        let ext = normalized_extension(path);
-        *stats.extension_bytes.entry(ext).or_insert(0) += bytes;
-        return Ok(stats);
-    }
-
     // Detect immediate marker files at candidate top level.
-    for marker in [
-        "CACHEDIR.TAG",
-        ".rustc_info.json",
-        "Cargo.toml",
-        "package.json",
-        "pyproject.toml",
-        ".git",
-        ".wsgc.toml",
-        ".keep",
-        ".fs-commit",
-    ] {
-        if path.join(marker).exists() {
-            stats.markers.push(marker.to_string());
+    for marker in DIR_MARKERS {
+        let mp = path.join(marker);
+        if let Ok(m) = std::fs::symlink_metadata(&mp)
+            && !m.file_type().is_symlink()
+            && m.dev() == expected_dev
+        {
+            stats.markers.push((*marker).to_string());
         }
     }
 
@@ -929,12 +1817,7 @@ fn measure_directory_with_parallelism(
                     }
                     let is_file = m.is_file();
                     let bytes = if is_file {
-                        let allocated = m.blocks().saturating_mul(512);
-                        if allocated > 0 && allocated < m.len() {
-                            allocated
-                        } else {
-                            m.len()
-                        }
+                        file_logical_or_sparse_bytes(&m)
                     } else {
                         0
                     };

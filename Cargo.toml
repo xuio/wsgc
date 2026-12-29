@@ -1,6 +1,6 @@
 [package]
 name = "wsgc"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Deterministic, AI-aware workspace garbage collector for build caches, worktrees, and simulation outputs"
 license = "MIT"
@@ -10,6 +10,7 @@ keywords = ["cleanup", "garbage-collector", "ai", "worktree", "cache"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [dependencies]
+blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"

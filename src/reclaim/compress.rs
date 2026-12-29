@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MIN_COMPRESSIBLE_RATIO: f64 = 0.25;
+const MAX_ALREADY_COMPRESSED_RATIO: f64 = 0.85;
+const MIN_COMPRESSION_SAMPLE_FILE_BYTES: u64 = 64 * 1024; // 64 KiB
+const MAX_COMPRESSION_SAMPLE_FILES: usize = 256;
+const MAX_COMPRESSION_SAMPLE_VISITED: usize = 50_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// File extensions that are already compressed or high-entropy binary formats
@@ -60,6 +64,10 @@ pub struct CompressionCandidate {
     pub size_bytes: u64,
     pub idle_days: f64,
     pub compressible_ratio: f64,
+    #[serde(default)]
+    pub already_compressed_ratio: f64,
+    #[serde(default)]
+    pub estimated_uncompressed_bytes: u64,
     pub backend: String,
     pub eligible: bool,
     pub block_reasons: Vec<String>,
@@ -248,6 +256,24 @@ pub fn plan_cold_compression(
             ));
         }
 
+        let already_compressed_ratio = if is_valid_dir
+            && !hard_denied
+            && let Some(ref m) = meta_opt
+        {
+            sample_already_compressed_ratio(&raw.path, m.dev())
+        } else {
+            0.0
+        };
+        let estimated_uncompressed_bytes = ((raw.size_bytes as f64)
+            * (1.0 - already_compressed_ratio).clamp(0.0, 1.0))
+        .round() as u64;
+        if already_compressed_ratio >= MAX_ALREADY_COMPRESSED_RATIO {
+            block_reasons.push(format!(
+                "already compressed on disk ({:.0}% encoded/UF_COMPRESSED); skipping redundant re-compression",
+                already_compressed_ratio * 100.0
+            ));
+        }
+
         // Live safety checks: T3, open FDs/processes, leases, UPS, timing lease.
         if let Some(ref hint) = raw.t3_state_hint
             && hint != "idle"
@@ -293,6 +319,8 @@ pub fn plan_cold_compression(
             size_bytes: raw.size_bytes,
             idle_days: raw.idle_hours / 24.0,
             compressible_ratio,
+            already_compressed_ratio,
+            estimated_uncompressed_bytes,
             backend,
             eligible,
             block_reasons,
@@ -525,7 +553,7 @@ fn apply_apfs_ditto_hfs(
         "ditto"
     };
     let out = Command::new(ditto_bin)
-        .arg("--hfsCompression")
+        .args(["--hfsCompression", "--noclone"])
         .arg(path)
         .arg(&dst_tmp)
         .output()
@@ -674,11 +702,13 @@ pub fn render_cold_compression(rep: &ColdCompressionReport) -> String {
         out.push_str("\nCandidates:\n");
         for c in &rep.candidates {
             out.push_str(&format!(
-                "  {:>10}  {:8}  idle={:>5.1}d  comp={:>5.1}%  {:16}  {}\n",
+                "  {:>10}  {:8}  idle={:>5.1}d  comp={:>5.1}%  already_comp={:>5.1}%  uncomp={:>10}  {:16}  {}\n",
                 format_bytes(c.size_bytes),
                 if c.eligible { "ELIGIBLE" } else { "BLOCKED" },
                 c.idle_days,
                 c.compressible_ratio * 100.0,
+                c.already_compressed_ratio * 100.0,
+                format_bytes(c.estimated_uncompressed_bytes),
                 c.zone_or_root,
                 c.path.display()
             ));
@@ -834,6 +864,183 @@ pub fn compute_compressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f6
     (compressible as f64) / (total as f64)
 }
 
+/// Compute the fraction of sampled regular-file bytes that are already transparently
+/// compressed on disk (`FIEMAP_EXTENT_ENCODED` on Linux btrfs or `UF_COMPRESSED` on macOS APFS).
+pub fn evaluate_already_compressed_ratio(already_comp_bytes: u64, sampled_bytes: u64) -> f64 {
+    if sampled_bytes == 0 {
+        return 0.0;
+    }
+    ((already_comp_bytes as f64) / (sampled_bytes as f64)).clamp(0.0, 1.0)
+}
+
+/// Sample up to 256 regular files `>= 64 KiB` (never following symlinks, staying on `expected_dev`)
+/// to detect whether a candidate directory is already transparently compressed on disk.
+fn sample_already_compressed_ratio(root: &Path, expected_dev: u64) -> f64 {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    let mut sampled_files = 0usize;
+    let mut sampled_bytes = 0u64;
+    let mut already_compressed_sampled_bytes = 0u64;
+
+    while let Some(cur) = stack.pop() {
+        if sampled_files >= MAX_COMPRESSION_SAMPLE_FILES
+            || visited >= MAX_COMPRESSION_SAMPLE_VISITED
+        {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if sampled_files >= MAX_COMPRESSION_SAMPLE_FILES
+                || visited >= MAX_COMPRESSION_SAMPLE_VISITED
+            {
+                break;
+            }
+            visited += 1;
+            let ep = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(ep);
+            } else if meta.is_file()
+                && meta.len() >= MIN_COMPRESSION_SAMPLE_FILE_BYTES
+                && let Some((comp_bytes, total_bytes)) =
+                    inspect_file_on_disk_compression(&ep, &meta)
+            {
+                sampled_files += 1;
+                sampled_bytes = sampled_bytes.saturating_add(total_bytes);
+                already_compressed_sampled_bytes =
+                    already_compressed_sampled_bytes.saturating_add(comp_bytes);
+            }
+        }
+    }
+
+    evaluate_already_compressed_ratio(already_compressed_sampled_bytes, sampled_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_file_on_disk_compression(_path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    const UF_COMPRESSED: u32 = 0x0000_0020;
+    let len = meta.len();
+    if len == 0 {
+        return None;
+    }
+    let flags = std::os::macos::fs::MetadataExt::st_flags(meta);
+    let comp = if (flags & UF_COMPRESSED) != 0 { len } else { 0 };
+    Some((comp, len))
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_file_on_disk_compression(path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+    const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
+    const EXTENTS_PER_BATCH: usize = 32;
+    const MAX_BATCHES: usize = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FiemapBatch {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtent; EXTENTS_PER_BATCH],
+    }
+
+    const _: () = assert!(std::mem::size_of::<FiemapExtent>() == 56);
+    const _: () = assert!(std::mem::offset_of!(FiemapBatch, fm_extents) == 32);
+
+    let file_len = meta.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+
+    let mut start = 0u64;
+    let mut mapped_bytes = 0u64;
+    let mut encoded_bytes = 0u64;
+
+    for _ in 0..MAX_BATCHES {
+        let mut fm = FiemapBatch {
+            fm_start: start,
+            fm_length: u64::MAX.saturating_sub(start),
+            fm_flags: 0,
+            fm_mapped_extents: 0,
+            fm_extent_count: EXTENTS_PER_BATCH as u32,
+            fm_reserved: 0,
+            fm_extents: [FiemapExtent::default(); EXTENTS_PER_BATCH],
+        };
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP as _, &mut fm) };
+        if rc != 0 {
+            return None;
+        }
+        let n = (fm.fm_mapped_extents as usize).min(EXTENTS_PER_BATCH);
+        if n == 0 {
+            break;
+        }
+        let mut saw_last = false;
+        let mut next_start = start;
+        for ext in &fm.fm_extents[..n] {
+            mapped_bytes = mapped_bytes.saturating_add(ext.fe_length);
+            if (ext.fe_flags & FIEMAP_EXTENT_ENCODED) != 0 {
+                encoded_bytes = encoded_bytes.saturating_add(ext.fe_length);
+            }
+            if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
+                saw_last = true;
+            }
+            next_start = next_start.max(ext.fe_logical.saturating_add(ext.fe_length));
+        }
+        if saw_last || next_start <= start || next_start >= file_len {
+            break;
+        }
+        start = next_start;
+    }
+
+    if mapped_bytes == 0 {
+        return None;
+    }
+
+    // Weight by file length so large files with >128 extents are weighted accurately against smaller files.
+    let frac = (encoded_bytes as f64 / mapped_bytes as f64).clamp(0.0, 1.0);
+    let weighted_encoded = ((file_len as f64) * frac).round() as u64;
+    Some((weighted_encoded, file_len))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn inspect_file_on_disk_compression(_path: &Path, _meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 fn normalize_ext(ext: &str) -> String {
     let lower = ext.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "(none)" {
@@ -852,7 +1059,7 @@ fn build_suggested_command(backend: &str, path: &Path) -> String {
         "apfs_ditto_hfs" => {
             let tmp_dst = format!("{}.wsgc-hfs", path.display());
             format!(
-                "ditto --hfsCompression {} {}",
+                "ditto --hfsCompression --noclone {} {}",
                 q,
                 shell_quote(&tmp_dst)
             )

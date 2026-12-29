@@ -11,6 +11,10 @@ pub struct GitWorktreeSafety {
     pub has_lock_file: bool,
     pub dirty_tracked_or_untracked: bool,
     pub unrecognized_ignored_files: usize,
+    #[serde(default)]
+    pub safe_ignored_count: usize,
+    #[serde(default)]
+    pub safe_ignored_examples: Vec<String>,
     pub stash_count: usize,
     pub head_on_remote: bool,
     pub branch: Option<String>,
@@ -31,6 +35,8 @@ pub fn inspect_git_worktree(dir: &Path) -> GitWorktreeSafety {
             has_lock_file: false,
             dirty_tracked_or_untracked: false,
             unrecognized_ignored_files: 0,
+            safe_ignored_count: 0,
+            safe_ignored_examples: Vec::new(),
             stash_count: 0,
             head_on_remote: false,
             branch: None,
@@ -73,21 +79,42 @@ pub fn inspect_git_worktree(dir: &Path) -> GitWorktreeSafety {
         blockers.push("git lockfile present (index.lock or HEAD.lock)".into());
     }
 
-    // Check tracked/staged/untracked AND ignored files (`--ignored=matching`).
+    // Check tracked/staged/untracked AND ignored files (`--ignored=matching -z` for exact paths).
     let mut dirty_tracked_or_untracked = false;
     let mut unrecognized_ignored_files = 0usize;
+    let mut safe_ignored_count = 0usize;
+    let mut safe_ignored_examples: Vec<String> = Vec::new();
     match git_cmd(
         dir,
-        &["status", "--porcelain=v1", "--ignored=matching", "-uall"],
+        &["status", "--porcelain=v1", "--ignored=matching", "-uall", "-z"],
     ) {
         Some(status) => {
-            for line in status.lines() {
-                if let Some(ignored_path) = line.strip_prefix("!! ") {
-                    if !is_known_regenerable_ignored(ignored_path.trim()) {
+            let mut entries = status.split('\0');
+            while let Some(entry) = entries.next() {
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Some(ignored_path) = entry.strip_prefix("!! ") {
+                    if let Some(kind) = classify_safe_regenerable_ignored(dir, ignored_path) {
+                        safe_ignored_count += 1;
+                        if safe_ignored_examples.len() < 4
+                            && !safe_ignored_examples.iter().any(|e| e == &kind)
+                        {
+                            safe_ignored_examples.push(kind);
+                        }
+                    } else {
                         unrecognized_ignored_files += 1;
                     }
-                } else if !line.trim().is_empty() {
+                } else {
                     dirty_tracked_or_untracked = true;
+                    // In `-z` mode, rename/copy records emit a second NUL-delimited source path.
+                    let bytes = entry.as_bytes();
+                    if bytes.len() >= 2
+                        && matches!(bytes[0], b'R' | b'C')
+                        || (bytes.len() >= 2 && matches!(bytes[1], b'R' | b'C'))
+                    {
+                        let _ = entries.next();
+                    }
                 }
             }
         }
@@ -139,6 +166,8 @@ pub fn inspect_git_worktree(dir: &Path) -> GitWorktreeSafety {
         has_lock_file,
         dirty_tracked_or_untracked,
         unrecognized_ignored_files,
+        safe_ignored_count,
+        safe_ignored_examples,
         stash_count,
         head_on_remote,
         branch,
@@ -150,13 +179,28 @@ pub fn inspect_git_worktree(dir: &Path) -> GitWorktreeSafety {
 pub fn verdict_for_worktree_prune(dir: &Path) -> DetectorVerdict {
     let info = inspect_git_worktree(dir);
     if info.blockers.is_empty() {
+        let mut reason = format!(
+            "clean git worktree ({}) with HEAD pushed to remote",
+            info.branch.as_deref().unwrap_or("detached")
+        );
+        if info.safe_ignored_count > 0 && info.unrecognized_ignored_files == 0 {
+            if info.safe_ignored_examples.is_empty() {
+                reason.push_str(&format!(
+                    " (+{} regenerable ignored cache(s))",
+                    info.safe_ignored_count
+                ));
+            } else {
+                reason.push_str(&format!(
+                    " (+{} regenerable ignored cache(s): {})",
+                    info.safe_ignored_count,
+                    info.safe_ignored_examples.join(", ")
+                ));
+            }
+        }
         DetectorVerdict {
             detector: "git_safety".into(),
             state: ActivityState::Idle,
-            reason: format!(
-                "clean git worktree ({}) with HEAD pushed to remote",
-                info.branch.as_deref().unwrap_or("detached")
-            ),
+            reason,
         }
     } else {
         DetectorVerdict {
@@ -195,23 +239,207 @@ pub fn verdict_for_cache_dehydration(dir: &Path) -> DetectorVerdict {
     }
 }
 
-fn is_known_regenerable_ignored(rel: &str) -> bool {
-    let trimmed = rel.trim_end_matches('/');
-    let first = trimmed.split('/').next().unwrap_or("");
-    matches!(
-        first,
-        "target"
-            | "node_modules"
-            | ".venv"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".next"
-            | ".turbo"
-            | ".ruff_cache"
-            | ".mypy_cache"
-            | "dist"
-            | "build"
-    )
+/// Strict, narrow, evidence-verified classifier for ignored files/directories reported by
+/// `git status --porcelain --ignored=matching`.
+///
+/// Returns `true` ONLY for demonstrably regenerable compiler/test cache directories or files
+/// (backed by sibling build-project markers for ambiguous names such as `bin/`, `obj/`,
+/// `target/`, `node_modules/`, `.next/`, `.gradle/`, `.build/`).
+/// NEVER allows `.env*`, credentials, databases, data/output files, or unknown ignored paths.
+pub fn is_safe_regenerable_ignored(wt_path: &Path, rel_path: &str) -> bool {
+    classify_safe_regenerable_ignored(wt_path, rel_path).is_some()
+}
+
+fn classify_safe_regenerable_ignored(wt_path: &Path, rel_path: &str) -> Option<String> {
+    if rel_path.is_empty() {
+        return None;
+    }
+    let had_trailing_slash = rel_path.ends_with('/');
+    let trimmed = rel_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return None;
+    }
+
+    // Hard security/credential check first.
+    if crate::fs::is_hard_denied_path(rel) {
+        return None;
+    }
+
+    // Reject any path traversal (`..`, `.`, root, prefix) and extract normal UTF-8 components.
+    let mut components: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(os) => {
+                let s = os.to_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                components.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+
+    // Defense-in-depth: explicitly reject sensitive, database, document, or raw-data filenames.
+    for comp in &components {
+        let lower = comp.to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".sqlite")
+            || lower.ends_with(".sqlite3")
+            || lower.ends_with(".sqlite-wal")
+            || lower.ends_with(".sqlite-shm")
+            || lower.ends_with(".db")
+            || lower.ends_with(".db-wal")
+            || lower.ends_with(".db-shm")
+            || lower.ends_with(".pdf")
+            || lower.ends_with(".csv")
+            || lower.ends_with(".raw")
+            || lower.ends_with(".key")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".kdbx")
+        {
+            return None;
+        }
+    }
+
+    let mut cur_parent = wt_path.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        if idx > 0 && is_symlink(&cur_parent) {
+            return None;
+        }
+        let is_last = idx + 1 == components.len();
+        let comp_path = cur_parent.join(comp);
+        if is_symlink(&comp_path) {
+            return None;
+        }
+        let is_dir = is_non_symlink_dir_or_expected_dir(&comp_path, had_trailing_slash, is_last);
+
+        // 1. Python bytecode caches: `__pycache__/` (any component) and `*.pyc` / `*.pyo`.
+        if *comp == "__pycache__" && is_dir {
+            return Some("__pycache__/".into());
+        }
+        if is_last && !had_trailing_slash && !comp_path.is_dir() {
+            if comp.ends_with(".pyc") {
+                return Some("*.pyc".into());
+            }
+            if comp.ends_with(".pyo") {
+                return Some("*.pyo".into());
+            }
+        }
+
+        // 2. Python test/lint/coverage caches.
+        if matches!(
+            *comp,
+            ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".hypothesis"
+        ) && is_dir
+        {
+            return Some(format!("{}/", comp));
+        }
+        if is_last && !had_trailing_slash && *comp == ".coverage" && !comp_path.is_dir() {
+            return Some(".coverage".into());
+        }
+
+        // 3. JS/TS `node_modules/` and frontend bundler caches ONLY with sibling `package.json`.
+        if matches!(
+            *comp,
+            "node_modules" | ".next" | ".nuxt" | ".turbo" | ".parcel-cache" | ".vite"
+        ) && is_dir
+            && has_sibling_file(&cur_parent, "package.json")
+        {
+            return Some(format!("{}/", comp));
+        }
+
+        // 4. Rust `target/` ONLY with internal `CACHEDIR.TAG` OR sibling `Cargo.toml`.
+        if *comp == "target"
+            && is_dir
+            && (has_sibling_file(&comp_path, "CACHEDIR.TAG")
+                || has_sibling_file(&cur_parent, "Cargo.toml"))
+        {
+            return Some("target/".into());
+        }
+
+        // 5. .NET `bin/` or `obj/` ONLY with sibling `*.csproj`, `*.fsproj`, or `*.vbproj`.
+        if matches!(*comp, "bin" | "obj") && is_dir && has_dotnet_project_sibling(&cur_parent) {
+            return Some(format!("{}/", comp));
+        }
+
+        // 6. Gradle `.gradle/` and Swift/Gradle `.build/` ONLY with matching sibling project file.
+        if *comp == ".gradle"
+            && is_dir
+            && (has_sibling_file(&cur_parent, "build.gradle")
+                || has_sibling_file(&cur_parent, "build.gradle.kts"))
+        {
+            return Some(".gradle/".into());
+        }
+        if *comp == ".build"
+            && is_dir
+            && (has_sibling_file(&cur_parent, "Package.swift")
+                || has_sibling_file(&cur_parent, "build.gradle")
+                || has_sibling_file(&cur_parent, "build.gradle.kts"))
+        {
+            return Some(".build/".into());
+        }
+
+        cur_parent = comp_path;
+    }
+
+    None
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_non_symlink_dir_or_expected_dir(
+    path: &Path,
+    had_trailing_slash: bool,
+    is_last: bool,
+) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink(),
+        Err(_) => !is_last || had_trailing_slash,
+    }
+}
+
+fn has_sibling_file(parent: &Path, filename: &str) -> bool {
+    std::fs::metadata(parent.join(filename))
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+fn has_dotnet_project_sibling(parent: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if (lower.ends_with(".csproj")
+            || lower.ends_with(".fsproj")
+            || lower.ends_with(".vbproj"))
+            && std::fs::metadata(entry.path())
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
@@ -225,5 +453,114 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn safe_regenerable_ignored_enforces_strict_evidence_rules() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path();
+
+        // Python caches.
+        std::fs::create_dir_all(wt.join("pkg/__pycache__")).unwrap();
+        std::fs::write(wt.join("pkg/__pycache__/mod.cpython-312.pyc"), b"pyc").unwrap();
+        std::fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+        std::fs::create_dir_all(wt.join("sub/.mypy_cache")).unwrap();
+        std::fs::create_dir_all(wt.join(".ruff_cache")).unwrap();
+        std::fs::create_dir_all(wt.join(".tox")).unwrap();
+        std::fs::create_dir_all(wt.join(".hypothesis")).unwrap();
+        std::fs::write(wt.join(".coverage"), b"cov").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "pkg/__pycache__/"));
+        assert!(is_safe_regenerable_ignored(
+            wt,
+            "pkg/__pycache__/mod.cpython-312.pyc"
+        ));
+        assert!(is_safe_regenerable_ignored(wt, "pkg/helper.pyo"));
+        assert!(is_safe_regenerable_ignored(wt, ".pytest_cache/"));
+        assert!(is_safe_regenerable_ignored(wt, "sub/.mypy_cache/"));
+        assert!(is_safe_regenerable_ignored(wt, ".ruff_cache/"));
+        assert!(is_safe_regenerable_ignored(wt, ".tox/"));
+        assert!(is_safe_regenerable_ignored(wt, ".hypothesis/"));
+        assert!(is_safe_regenerable_ignored(wt, ".coverage"));
+
+        // .NET bin/ and obj/ ONLY with sibling *.csproj / *.fsproj / *.vbproj!
+        std::fs::create_dir_all(wt.join("src/App/bin")).unwrap();
+        std::fs::create_dir_all(wt.join("src/App/obj")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "src/App/bin/"));
+        assert!(!is_safe_regenerable_ignored(wt, "src/App/obj/"));
+        std::fs::write(wt.join("src/App/App.csproj"), "<Project/>").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "src/App/bin/"));
+        assert!(is_safe_regenerable_ignored(wt, "src/App/obj/"));
+
+        // Random top-level bin/ WITHOUT *.csproj MUST return false!
+        std::fs::create_dir_all(wt.join("bin")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "bin/"));
+
+        // Rust target/ ONLY with Cargo.toml or CACHEDIR.TAG.
+        std::fs::create_dir_all(wt.join("crate_a/target")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "crate_a/target/"));
+        std::fs::write(wt.join("crate_a/Cargo.toml"), "[package]\nname=\"a\"\n").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "crate_a/target/"));
+
+        std::fs::create_dir_all(wt.join("crate_b/target")).unwrap();
+        std::fs::write(
+            wt.join("crate_b/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "crate_b/target/"));
+
+        // JS node_modules/ and .next/.vite/ ONLY with sibling package.json.
+        std::fs::create_dir_all(wt.join("web/node_modules")).unwrap();
+        std::fs::create_dir_all(wt.join("web/.next")).unwrap();
+        std::fs::create_dir_all(wt.join("web/.vite")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "web/node_modules/"));
+        assert!(!is_safe_regenerable_ignored(wt, "web/.next/"));
+        assert!(!is_safe_regenerable_ignored(wt, "web/.vite/"));
+        std::fs::write(wt.join("web/package.json"), "{}").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "web/node_modules/"));
+        assert!(is_safe_regenerable_ignored(wt, "web/.next/"));
+        assert!(is_safe_regenerable_ignored(wt, "web/.vite/"));
+
+        // Gradle .gradle/ and Swift .build/ ONLY with matching project files.
+        std::fs::create_dir_all(wt.join("android/.gradle")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "android/.gradle/"));
+        std::fs::write(wt.join("android/build.gradle.kts"), "").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "android/.gradle/"));
+
+        std::fs::create_dir_all(wt.join("ios/.build")).unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "ios/.build/"));
+        std::fs::write(wt.join("ios/Package.swift"), "").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "ios/.build/"));
+
+        // NEVER allow secrets, databases, documents, raw outputs, or unknown dirs!
+        for forbidden in [
+            ".env",
+            ".env.local",
+            "secrets/token.txt",
+            "app.sqlite",
+            "state.db",
+            "report.pdf",
+            "data.csv",
+            "waveform.raw",
+            "out/",
+            "results/",
+            "results/dump.raw",
+            "hardware/",
+            "unknown_cache/",
+            "../target/",
+            "/etc/passwd",
+        ] {
+            assert!(
+                !is_safe_regenerable_ignored(wt, forbidden),
+                "path '{}' MUST NOT be classified as safe regenerable ignored",
+                forbidden
+            );
+        }
     }
 }

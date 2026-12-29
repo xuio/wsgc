@@ -224,7 +224,12 @@ fn collect_macos_lsof_snapshot() -> (bool, Vec<PathBuf>, Vec<(PathBuf, String)>)
 }
 
 fn is_file_flocked(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| OpenOptions::new().read(true).open(path))
+    else {
         return false;
     };
     let fd = file.as_raw_fd();
@@ -237,6 +242,163 @@ fn is_file_flocked(path: &Path) -> bool {
     } else {
         let err = std::io::Error::last_os_error();
         err.kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+/// Check if `uv` currently holds a `flock(2)` on `<cache_dir>/.lock`.
+pub fn is_uv_cache_locked(cache_dir: &Path) -> bool {
+    let lock_path = cache_dir.join(".lock");
+    if !lock_path.is_file() {
+        return false;
+    }
+    is_file_flocked(&lock_path)
+}
+
+/// Parse a `uv` command-line argument iterator and return `true` if it invokes a
+/// cache-mutating `uv` subcommand (`pip`, `sync`, `add`, `remove`, `lock`, `venv`,
+/// `build`, `publish`, `cache`, `export`, `tree`, `python`, or `tool install`/
+/// `tool upgrade`/`tool uninstall`).
+///
+/// Explicitly ignores long-lived read-only `uv tool uvx ...`, `uv tool run ...`,
+/// `uvx ...` MCP servers, and non-`uv` processes.
+pub fn is_uv_mutator_args<'a, I>(args: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut iter = args.into_iter();
+    let Some(arg0) = iter.next() else {
+        return false;
+    };
+    let base = Path::new(arg0)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| arg0.to_ascii_lowercase());
+    if base != "uv" {
+        return false;
+    }
+
+    fn takes_separate_value(flag: &str) -> bool {
+        matches!(
+            flag,
+            "-C"
+                | "--directory"
+                | "--project"
+                | "--config-file"
+                | "--cache-dir"
+                | "--python-preference"
+                | "--python-fetch"
+                | "--color"
+                | "--allow-insecure-host"
+                | "--index-url"
+                | "--default-index"
+                | "--exclude-newer"
+        )
+    }
+
+    let mut subcmd: Option<&str> = None;
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            break;
+        }
+        if tok.starts_with('-') {
+            if !tok.contains('=') && takes_separate_value(tok) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        subcmd = Some(tok);
+        break;
+    }
+
+    match subcmd {
+        Some(
+            "pip"
+            | "sync"
+            | "add"
+            | "remove"
+            | "lock"
+            | "venv"
+            | "build"
+            | "publish"
+            | "cache"
+            | "export"
+            | "tree"
+            | "python",
+        ) => true,
+        Some("tool") => {
+            while let Some(tok) = iter.next() {
+                if tok == "--" {
+                    break;
+                }
+                if tok.starts_with('-') {
+                    if !tok.contains('=') && takes_separate_value(tok) {
+                        let _ = iter.next();
+                    }
+                    continue;
+                }
+                return matches!(tok, "install" | "upgrade" | "uninstall");
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// String wrapper around `is_uv_mutator_args` for whitespace-delimited command lines.
+pub fn is_uv_mutator_cmdline(cmdline: &str) -> bool {
+    is_uv_mutator_args(cmdline.split_whitespace())
+}
+
+/// Inspect live running process command lines and return `true` if any active `uv`
+/// process is running a mutating subcommand (while ignoring long-lived read-only
+/// `uv tool uvx ...` / `uvx ...` MCP servers).
+///
+/// Fail-closed: returns `true` if process command lines cannot be inspected.
+pub fn is_uv_mutator_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let parts: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|slice| !slice.is_empty())
+                .map(|slice| String::from_utf8_lossy(slice).into_owned())
+                .collect();
+            if is_uv_mutator_args(parts.iter().map(String::as_str)) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ps_bin = if Path::new("/bin/ps").is_file() {
+            "/bin/ps"
+        } else {
+            "ps"
+        };
+        let Ok(out) = Command::new(ps_bin).args(["-eo", "args="]).output() else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| is_uv_mutator_cmdline(line.trim()))
     }
 }
 
@@ -381,5 +543,65 @@ mod tests {
             .tmux_paths
             .push(target.join("subdir"));
         assert_eq!(active_snap.check_path(target).state, ActivityState::Active);
+    }
+
+    #[test]
+    fn uv_mutator_cmdline_distinguishes_mutators_from_mcp_uvx_servers() {
+        // Read-only / long-lived MCP servers & non-uv processes MUST NOT block
+        assert!(!is_uv_mutator_cmdline("uv tool uvx unifi-network-mcp@latest"));
+        assert!(!is_uv_mutator_cmdline(
+            "/opt/homebrew/bin/uv tool uvx --from git+https://example/mcp server"
+        ));
+        assert!(!is_uv_mutator_cmdline("uv --quiet tool run mcp-server-fetch"));
+        assert!(!is_uv_mutator_cmdline("uvx unifi-network-mcp@latest"));
+        assert!(!is_uv_mutator_cmdline("/Users/me/.local/bin/uvx --python 3.12 foo"));
+        assert!(!is_uv_mutator_cmdline("uv tool list"));
+        assert!(!is_uv_mutator_cmdline("uv --version"));
+        assert!(!is_uv_mutator_cmdline("/bin/zsh -c uv sync"));
+        assert!(!is_uv_mutator_cmdline(
+            "python3 /Users/me/.cache/uv/archive-v0/abc/bin/unifi-network-mcp"
+        ));
+
+        // Mutating uv commands MUST block
+        assert!(is_uv_mutator_cmdline("uv sync --frozen"));
+        assert!(is_uv_mutator_cmdline("/opt/homebrew/bin/uv pip install numpy"));
+        assert!(is_uv_mutator_cmdline("uv --directory /tmp/proj add requests"));
+        assert!(is_uv_mutator_cmdline("uv -q --cache-dir /tmp/uv cache prune --ci"));
+        assert!(is_uv_mutator_cmdline("uv remove foo"));
+        assert!(is_uv_mutator_cmdline("uv lock"));
+        assert!(is_uv_mutator_cmdline("uv venv .venv"));
+        assert!(is_uv_mutator_cmdline("uv build"));
+        assert!(is_uv_mutator_cmdline("uv publish"));
+        assert!(is_uv_mutator_cmdline("uv export"));
+        assert!(is_uv_mutator_cmdline("uv tree"));
+        assert!(is_uv_mutator_cmdline("uv python install 3.12"));
+        assert!(is_uv_mutator_cmdline("uv tool install ruff"));
+        assert!(is_uv_mutator_cmdline("uv tool upgrade --all"));
+        assert!(is_uv_mutator_cmdline("uv tool uninstall ruff"));
+    }
+
+    #[test]
+    fn uv_cache_lock_detects_held_flock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(!is_uv_cache_locked(tmp.path()));
+
+        let lock_path = tmp.path().join(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(!is_uv_cache_locked(tmp.path()));
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0);
+        assert!(is_uv_cache_locked(tmp.path()));
+
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        assert!(!is_uv_cache_locked(tmp.path()));
     }
 }

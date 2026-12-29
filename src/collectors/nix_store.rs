@@ -18,6 +18,16 @@ const ACTIVE_NIX_PROCS: &[&str] = &[
     "darwin-rebuild",
 ];
 
+const MAX_STALE_GCROOTS_ATTRIBUTION: usize = 40;
+const STALE_GCROOT_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleAutoGcroot {
+    pub symlink_target_path: PathBuf,
+    pub resolved_store_path: String,
+    pub age_days: u64,
+}
+
 pub fn collect(
     cfg: &NixStoreCollectorConfig,
     now: DateTime<Utc>,
@@ -117,15 +127,36 @@ pub fn collect(
         }
     }
 
-    // 3. Stale / broken auto GC roots in /nix/var/nix/gcroots/auto.
+    // 3. Stale / broken auto GC roots in /nix/var/nix/gcroots/auto + exclusive-closure attribution.
     if cfg.scan_stale_gcroots {
-        let (total_auto, broken_auto, stale_workspace_auto) =
-            inspect_auto_gcroots(now, cfg.generation_min_age_days);
-        if total_auto > 0 {
+        let auto = inspect_auto_gcroots_in_dir(
+            Path::new("/nix/var/nix/gcroots/auto"),
+            now,
+            cfg.generation_min_age_days,
+        );
+        if auto.total > 0 {
             details.push(format!(
                 "auto_gcroots={} (broken={}, stale_result={})",
-                total_auto, broken_auto, stale_workspace_auto
+                auto.total,
+                auto.broken,
+                auto.stale.len()
             ));
+        }
+        if !auto.stale.is_empty() {
+            match attribute_stale_auto_gcroots(
+                &gen_families,
+                &auto.fresh_store_paths,
+                &auto.stale,
+                timeout,
+                next_id,
+            ) {
+                Ok(mut stale_items) => {
+                    items.append(&mut stale_items);
+                }
+                Err(err) => {
+                    details.push(format!("stale_gcroot_scan={}", err));
+                }
+            }
         }
     }
 
@@ -387,14 +418,165 @@ fn query_store_paths_size(nix_store_bin: &str, paths: &[String], timeout: Durati
     total_bytes
 }
 
-fn inspect_auto_gcroots(now: DateTime<Utc>, min_age_days: u64) -> (usize, usize, usize) {
-    let Ok(entries) = std::fs::read_dir("/nix/var/nix/gcroots/auto") else {
-        return (0, 0, 0);
+#[derive(Debug, Clone, Default)]
+struct AutoGcrootsSummary {
+    total: usize,
+    broken: usize,
+    fresh_store_paths: Vec<String>,
+    stale: Vec<StaleAutoGcroot>,
+}
+
+/// Pure helper: compute sorted store paths in `candidate_closure` that are NOT in `keep_closure`.
+pub fn compute_exclusive_closure_paths(
+    candidate_closure: &HashSet<String>,
+    keep_closure: &HashSet<String>,
+) -> Vec<String> {
+    let mut exclusive: Vec<String> = candidate_closure
+        .iter()
+        .filter(|p| !keep_closure.contains(*p))
+        .cloned()
+        .collect();
+    exclusive.sort();
+    exclusive
+}
+
+/// Pure helper: select up to `max_targets` oldest stale auto-gcroots with unique resolved store paths.
+pub fn select_stale_gcroot_targets(
+    stale_gcroots: &[StaleAutoGcroot],
+    max_targets: usize,
+) -> Vec<StaleAutoGcroot> {
+    let mut sorted = stale_gcroots.to_vec();
+    sorted.sort_by(|a, b| {
+        b.age_days
+            .cmp(&a.age_days)
+            .then_with(|| a.symlink_target_path.cmp(&b.symlink_target_path))
+            .then_with(|| a.resolved_store_path.cmp(&b.resolved_store_path))
+    });
+
+    let mut seen_store_paths: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(max_targets.min(sorted.len()));
+    for item in sorted {
+        if out.len() >= max_targets {
+            break;
+        }
+        if seen_store_paths.insert(item.resolved_store_path.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Normalize any path inside `/nix/store/<entry>/...` to its top-level `/nix/store/<entry>` root.
+pub fn extract_store_root_path(path: &Path) -> Option<String> {
+    let rest = path.strip_prefix("/nix/store").ok()?;
+    let first = rest.components().next()?;
+    match first {
+        std::path::Component::Normal(name) => {
+            let s = name.to_str()?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(format!("/nix/store/{}", s))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn attribute_stale_auto_gcroots(
+    gen_families: &[(String, Vec<GenLink>)],
+    fresh_store_paths: &[String],
+    stale_gcroots: &[StaleAutoGcroot],
+    timeout: Duration,
+    next_id: &mut usize,
+) -> std::result::Result<Vec<CollectorItem>, String> {
+    let selected = select_stale_gcroot_targets(stale_gcroots, MAX_STALE_GCROOTS_ATTRIBUTION);
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut keep_roots: Vec<String> = Vec::new();
+    for (_family, links) in gen_families {
+        for link in links {
+            let store_root = extract_store_root_path(&link.store_target)
+                .unwrap_or_else(|| link.store_target.to_string_lossy().into_owned());
+            keep_roots.push(store_root);
+        }
+    }
+    keep_roots.extend(fresh_store_paths.iter().cloned());
+    keep_roots.sort();
+    keep_roots.dedup();
+
+    let nix_store_bin = resolve_nix_store_bin();
+    let keep_closure = if keep_roots.is_empty() {
+        HashSet::new()
+    } else {
+        query_requisites(&nix_store_bin, &keep_roots, timeout)?
+    };
+
+    let mut attributed: Vec<(StaleAutoGcroot, usize, u64)> = Vec::new();
+    for stale in selected {
+        let stale_closure = match query_requisites(
+            &nix_store_bin,
+            std::slice::from_ref(&stale.resolved_store_path),
+            timeout,
+        ) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let exclusive = compute_exclusive_closure_paths(&stale_closure, &keep_closure);
+        if exclusive.is_empty() {
+            continue;
+        }
+        let exclusive_bytes = query_store_paths_size(&nix_store_bin, &exclusive, timeout);
+        if exclusive_bytes >= STALE_GCROOT_MIN_BYTES {
+            attributed.push((stale, exclusive.len(), exclusive_bytes));
+        }
+    }
+
+    attributed.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.symlink_target_path.cmp(&b.0.symlink_target_path))
+    });
+
+    let mut items = Vec::with_capacity(attributed.len());
+    for (stale, exclusive_paths_count, exclusive_bytes) in attributed {
+        items.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "nix_store".into(),
+            kind: "nix_stale_gcroot".into(),
+            label: format!(
+                "Stale Nix result gcroot (age {}d; remove symlink + nix-store --gc)",
+                stale.age_days
+            ),
+            path: Some(stale.symlink_target_path.clone()),
+            size_bytes: exclusive_bytes,
+            reclaimable_bytes: exclusive_bytes,
+            idle_hours: Some((stale.age_days as f64) * 24.0),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: pins {} exclusive store path(s); remove '{}' and run nix-store --gc",
+                exclusive_paths_count,
+                stale.symlink_target_path.display()
+            )],
+        });
+    }
+
+    Ok(items)
+}
+
+fn inspect_auto_gcroots_in_dir(
+    auto_dir: &Path,
+    now: DateTime<Utc>,
+    min_age_days: u64,
+) -> AutoGcrootsSummary {
+    let Ok(entries) = std::fs::read_dir(auto_dir) else {
+        return AutoGcrootsSummary::default();
     };
     let min_age_secs = (min_age_days * 86400) as i64;
-    let mut total = 0usize;
-    let mut broken = 0usize;
-    let mut stale_workspace = 0usize;
+    let mut summary = AutoGcrootsSummary::default();
 
     for entry in entries.flatten() {
         let p = entry.path();
@@ -404,25 +586,41 @@ fn inspect_auto_gcroots(now: DateTime<Utc>, min_age_days: u64) -> (usize, usize,
         if !meta.file_type().is_symlink() {
             continue;
         }
-        total += 1;
+        summary.total += 1;
         let Ok(target) = std::fs::read_link(&p) else {
-            broken += 1;
+            summary.broken += 1;
             continue;
         };
         if !target.exists() {
-            broken += 1;
+            summary.broken += 1;
             continue;
         }
         let s = target.to_string_lossy();
-        if !s.starts_with("/nix/var/nix/profiles/") {
-            let age = now.timestamp().saturating_sub(meta.mtime());
-            if age >= min_age_secs {
-                stale_workspace += 1;
+        if s.starts_with("/nix/var/nix/profiles/") {
+            continue;
+        }
+        let resolved_store_path = std::fs::canonicalize(&target)
+            .ok()
+            .and_then(|c| extract_store_root_path(&c));
+
+        let newest_mtime = std::fs::symlink_metadata(&target)
+            .map(|tm| meta.mtime().max(tm.mtime()))
+            .unwrap_or(meta.mtime());
+        let age = now.timestamp().saturating_sub(newest_mtime);
+        if age >= min_age_secs {
+            if let Some(store_path) = resolved_store_path {
+                summary.stale.push(StaleAutoGcroot {
+                    symlink_target_path: target,
+                    resolved_store_path: store_path,
+                    age_days: (age / 86_400) as u64,
+                });
             }
+        } else if let Some(store_path) = resolved_store_path {
+            summary.fresh_store_paths.push(store_path);
         }
     }
 
-    (total, broken, stale_workspace)
+    summary
 }
 
 fn resolve_nix_store_bin() -> String {
@@ -446,4 +644,99 @@ fn has_active_nix_build_tmp() -> bool {
             .to_string_lossy()
             .starts_with("nix-build-")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_exclusive_closure_paths_subtracts_keep_closure() {
+        let keep: HashSet<String> = [
+            "/nix/store/aaaa-glibc",
+            "/nix/store/bbbb-gcc-lib",
+            "/nix/store/cccc-bash",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let stale: HashSet<String> = [
+            "/nix/store/aaaa-glibc",
+            "/nix/store/dddd-old-sdk",
+            "/nix/store/eeee-old-app",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let exclusive = compute_exclusive_closure_paths(&stale, &keep);
+        assert_eq!(
+            exclusive,
+            vec![
+                "/nix/store/dddd-old-sdk".to_string(),
+                "/nix/store/eeee-old-app".to_string(),
+            ]
+        );
+
+        // Fully covered by keep_closure -> empty exclusive set.
+        let covered: HashSet<String> = ["/nix/store/aaaa-glibc", "/nix/store/cccc-bash"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(compute_exclusive_closure_paths(&covered, &keep).is_empty());
+    }
+
+    #[test]
+    fn select_stale_gcroot_targets_dedups_store_paths_sorts_oldest_first_and_caps() {
+        let mut gcroots = Vec::new();
+        // Two symlinks pointing to the same store path: should keep the older one (90d).
+        gcroots.push(StaleAutoGcroot {
+            symlink_target_path: PathBuf::from("/home/u/proj-b/result"),
+            resolved_store_path: "/nix/store/shared-target".into(),
+            age_days: 30,
+        });
+        gcroots.push(StaleAutoGcroot {
+            symlink_target_path: PathBuf::from("/home/u/proj-a/result"),
+            resolved_store_path: "/nix/store/shared-target".into(),
+            age_days: 90,
+        });
+        for i in 0..50u64 {
+            gcroots.push(StaleAutoGcroot {
+                symlink_target_path: PathBuf::from(format!("/home/u/p{}/result", i)),
+                resolved_store_path: format!("/nix/store/{:04}-pkg", i),
+                age_days: 15 + i,
+            });
+        }
+
+        let selected = select_stale_gcroot_targets(&gcroots, MAX_STALE_GCROOTS_ATTRIBUTION);
+        assert_eq!(selected.len(), MAX_STALE_GCROOTS_ATTRIBUTION);
+        assert_eq!(selected[0].age_days, 90);
+        assert_eq!(
+            selected[0].symlink_target_path,
+            PathBuf::from("/home/u/proj-a/result")
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|s| s.resolved_store_path == "/nix/store/shared-target")
+                .count(),
+            1
+        );
+        assert!(selected.windows(2).all(|w| w[0].age_days >= w[1].age_days));
+    }
+
+    #[test]
+    fn extract_store_root_path_handles_store_roots_subpaths_and_non_store() {
+        assert_eq!(
+            extract_store_root_path(Path::new("/nix/store/abc123-my-pkg")),
+            Some("/nix/store/abc123-my-pkg".to_string())
+        );
+        assert_eq!(
+            extract_store_root_path(Path::new("/nix/store/abc123-my-pkg/bin/tool")),
+            Some("/nix/store/abc123-my-pkg".to_string())
+        );
+        assert_eq!(extract_store_root_path(Path::new("/nix/store")), None);
+        assert_eq!(extract_store_root_path(Path::new("/home/user/result")), None);
+    }
 }

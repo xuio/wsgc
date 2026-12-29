@@ -1,0 +1,495 @@
+use crate::collectors::{
+    CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id, run_cmd_with_timeout,
+};
+use crate::config::CollectorAction;
+use crate::planner::explain::format_bytes;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MAX_BTRFS_JSON_AGE_SECS: i64 = 6 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsHealthCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub btrfs_health_json_path: Option<PathBuf>,
+    #[serde(default = "default_btrfs_min_unallocated_gib")]
+    pub btrfs_min_unallocated_gib: u64,
+    #[serde(default = "default_snapshot_min_age_days")]
+    pub snapshot_min_age_days: u64,
+    #[serde(default = "default_true")]
+    pub check_apfs_snapshots: bool,
+}
+
+impl Default for FsHealthCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            btrfs_health_json_path: None,
+            btrfs_min_unallocated_gib: default_btrfs_min_unallocated_gib(),
+            snapshot_min_age_days: default_snapshot_min_age_days(),
+            check_apfs_snapshots: default_true(),
+        }
+    }
+}
+
+fn default_btrfs_min_unallocated_gib() -> u64 {
+    5
+}
+
+fn default_snapshot_min_age_days() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtrfsHealthSnapshotRow {
+    pub id: u64,
+    pub otime: String, // e.g. "2026-08-27 00:24:21"
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtrfsHealthJson {
+    #[serde(default)]
+    pub captured_at: Option<String>,
+    pub mount_point: String,
+    pub device_size_bytes: u64,
+    pub device_allocated_bytes: u64,
+    pub device_unallocated_bytes: u64,
+    pub free_estimated_bytes: u64,
+    pub data_allocated_bytes: u64,
+    pub data_used_bytes: u64,
+    pub metadata_allocated_bytes: u64,
+    pub metadata_used_bytes: u64,
+    #[serde(default)]
+    pub snapshots: Vec<BtrfsHealthSnapshotRow>,
+}
+
+/// Strictly read-only collector for filesystem-level health hazards:
+/// - Linux btrfs chunk-allocation pressure and aged snapshots (from pre-captured root-telemetry JSON)
+/// - macOS APFS local snapshots (`tmutil listlocalsnapshots /`) that can pin freed space
+///
+/// SECURITY INVARIANT: Always emits `eligible = false`, `action = CollectorAction::Report`,
+/// and `prune_op = CollectorPruneOp::None`. Never balances, deletes snapshots, or invokes sudo.
+pub fn collect(
+    cfg: &FsHealthCollectorConfig,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    let mut items = Vec::new();
+    let mut details = Vec::new();
+    let mut ok = true;
+
+    // 1. Optional pre-captured btrfs health JSON (produced by root telemetry timer).
+    if let Some(ref raw_path) = cfg.btrfs_health_json_path {
+        let json_path = crate::config::expand_tilde(raw_path);
+        match std::fs::symlink_metadata(&json_path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                let age_secs = (now.timestamp() - meta.mtime()).abs();
+                if age_secs <= MAX_BTRFS_JSON_AGE_SECS {
+                    match std::fs::read_to_string(&json_path) {
+                        Ok(raw) if !raw.trim().is_empty() => {
+                            match evaluate_btrfs_health_json(&raw, cfg, now, next_id) {
+                                Ok((mut found, summary)) => {
+                                    items.append(&mut found);
+                                    details.push(summary);
+                                }
+                                Err(err) => {
+                                    ok = false;
+                                    details.push(format!("btrfs_health_parse_err={}", err));
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            details.push("btrfs_health_json empty".into());
+                        }
+                        Err(e) => {
+                            ok = false;
+                            details.push(format!("btrfs_health_read_err={}", e));
+                        }
+                    }
+                } else {
+                    details.push(format!(
+                        "btrfs_health_json stale ({}h old)",
+                        age_secs / 3600
+                    ));
+                }
+            }
+            Ok(_) => {
+                details.push("btrfs_health_json refused (symlink or non-regular file)".into());
+            }
+            Err(_) => {
+                details.push("btrfs_health_json unavailable".into());
+            }
+        }
+    }
+
+    // 2. macOS APFS local snapshots (`tmutil listlocalsnapshots /`).
+    if cfg!(target_os = "macos") && cfg.check_apfs_snapshots {
+        let tmutil_bin = if Path::new("/usr/bin/tmutil").is_file() {
+            "/usr/bin/tmutil"
+        } else {
+            "tmutil"
+        };
+        match run_cmd_with_timeout(
+            tmutil_bin,
+            &["listlocalsnapshots", "/"],
+            Duration::from_secs(10),
+        ) {
+            Ok(out) if out.success => {
+                let snaps = parse_tmutil_local_snapshots(&out.stdout);
+                details.push(format!("apfs_local_snapshots={}", snaps.len()));
+                for snap in snaps {
+                    let date_arg = extract_tm_snapshot_date(&snap).unwrap_or(snap.as_str());
+                    items.push(CollectorItem {
+                        id: next_collector_id(next_id),
+                        collector: "fs_health".into(),
+                        kind: "apfs_local_snapshot".into(),
+                        label: format!(
+                            "APFS local snapshot {} (run `tmutil deletelocalsnapshots {}` if freed disk space is not showing up)",
+                            snap, date_arg
+                        ),
+                        path: Some(PathBuf::from("/")),
+                        size_bytes: 0,
+                        reclaimable_bytes: 0,
+                        idle_hours: None,
+                        eligible: false,
+                        action: CollectorAction::Report,
+                        prune_op: CollectorPruneOp::None,
+                        block_reasons: vec![format!(
+                            "report-only: APFS local snapshot may pin freed space; run `tmutil deletelocalsnapshots {}` explicitly if needed",
+                            date_arg
+                        )],
+                    });
+                }
+            }
+            Ok(out) => {
+                details.push(format!("tmutil_err={}", out.stderr.trim()));
+            }
+            Err(err) => {
+                details.push(format!("tmutil_err={}", err));
+            }
+        }
+    }
+
+    let total_bytes = items.iter().map(|i| i.size_bytes).sum();
+
+    CollectorReport {
+        name: "fs_health".into(),
+        enabled: true,
+        ok,
+        detail: if details.is_empty() {
+            "ok".into()
+        } else {
+            details.join("; ")
+        },
+        total_bytes,
+        reclaimable_bytes: 0,
+        items,
+    }
+}
+
+/// Pure helper: evaluate pre-captured btrfs health telemetry JSON for chunk-allocation pressure
+/// and snapshots older than `cfg.snapshot_min_age_days`.
+pub fn evaluate_btrfs_health_json(
+    raw: &str,
+    cfg: &FsHealthCollectorConfig,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+) -> std::result::Result<(Vec<CollectorItem>, String), String> {
+    let health: BtrfsHealthJson = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("failed to parse btrfs health json: {}", e))?;
+
+    let mut items = Vec::new();
+    let min_unalloc_bytes = cfg.btrfs_min_unallocated_gib.saturating_mul(GIB);
+
+    if health.device_unallocated_bytes < min_unalloc_bytes {
+        let slack_bytes = health
+            .data_allocated_bytes
+            .saturating_sub(health.data_used_bytes);
+        items.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "fs_health".into(),
+            kind: "btrfs_chunk_pressure".into(),
+            label: format!(
+                "Btrfs low unallocated space on {} ({} unallocated < {} GiB; {} data chunk slack — run: sudo btrfs balance start -dusage=20 {})",
+                health.mount_point,
+                format_bytes(health.device_unallocated_bytes),
+                cfg.btrfs_min_unallocated_gib,
+                format_bytes(slack_bytes),
+                health.mount_point
+            ),
+            path: Some(PathBuf::from(&health.mount_point)),
+            size_bytes: slack_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: None,
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![format!(
+                "report-only: rebalance btrfs chunks explicitly with `sudo btrfs balance start -dusage=20 {}`",
+                health.mount_point
+            )],
+        });
+    }
+
+    let min_age_secs = (cfg.snapshot_min_age_days as i64).saturating_mul(86_400);
+    let mut old_snapshot_count = 0usize;
+
+    for snap in &health.snapshots {
+        let Some(created_at) = parse_btrfs_otime(&snap.otime) else {
+            continue;
+        };
+        let age_secs = now.timestamp().saturating_sub(created_at.timestamp());
+        if age_secs > min_age_secs {
+            old_snapshot_count += 1;
+            let age_days = (age_secs / 86_400) as u64;
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "fs_health".into(),
+                kind: "btrfs_old_snapshot".into(),
+                label: format!(
+                    "Old btrfs snapshot {} (id={}, age {}d > {}d)",
+                    snap.path, snap.id, age_days, cfg.snapshot_min_age_days
+                ),
+                path: Some(PathBuf::from(&snap.path)),
+                size_bytes: 0,
+                reclaimable_bytes: 0,
+                idle_hours: Some((age_secs as f64) / 3600.0),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: review CoW shared extents before removing old btrfs snapshot with `sudo btrfs subvolume delete`"
+                        .into(),
+                ],
+            });
+        }
+    }
+
+    let summary = format!(
+        "btrfs({}: unalloc={}, free_est={}, snapshots={}, old_snapshots={})",
+        health.mount_point,
+        format_bytes(health.device_unallocated_bytes),
+        format_bytes(health.free_estimated_bytes),
+        health.snapshots.len(),
+        old_snapshot_count
+    );
+    Ok((items, summary))
+}
+
+/// Pure helper: parse non-OS local snapshot names from `tmutil listlocalsnapshots /` output,
+/// skipping headers and Apple's sealed OS root snapshots (`com.apple.os.update-*`).
+pub fn parse_tmutil_local_snapshots(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Snapshots for ")
+            || trimmed.ends_with(':')
+            || trimmed.contains(char::is_whitespace)
+        {
+            continue;
+        }
+        if trimmed.starts_with("com.apple.os.update-") {
+            continue;
+        }
+        if trimmed.contains('.') {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn extract_tm_snapshot_date(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("com.apple.TimeMachine.")?;
+    let date = rest.strip_suffix(".local").unwrap_or(rest);
+    if date.is_empty() { None } else { Some(date) }
+}
+
+fn parse_btrfs_otime(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(naive.and_utc());
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Some(naive.and_utc());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn evaluate_btrfs_health_json_flags_chunk_pressure_and_old_snapshots() {
+        let raw = r#"{
+            "captured_at": "2026-12-29T12:00:00Z",
+            "mount_point": "/",
+            "device_size_bytes": 1099511627776,
+            "device_allocated_bytes": 1097364144128,
+            "device_unallocated_bytes": 2147483648,
+            "free_estimated_bytes": 214748364800,
+            "data_allocated_bytes": 1073741824000,
+            "data_used_bytes": 858993459200,
+            "metadata_allocated_bytes": 23622320128,
+            "metadata_used_bytes": 10737418240,
+            "snapshots": [
+                {"id": 301, "otime": "2026-08-27 00:24:21", "path": "snapshots/old-win11"},
+                {"id": 405, "otime": "2026-12-20 10:00:00", "path": "snapshots/recent-win11"}
+            ]
+        }"#;
+
+        let cfg = FsHealthCollectorConfig {
+            enabled: true,
+            btrfs_min_unallocated_gib: 5,
+            snapshot_min_age_days: 30,
+            ..Default::default()
+        };
+        let now = DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut next_id = 1usize;
+
+        let (items, summary) = evaluate_btrfs_health_json(raw, &cfg, now, &mut next_id).unwrap();
+        assert!(summary.contains("old_snapshots=1"));
+        assert_eq!(items.len(), 2);
+
+        let chunk = items
+            .iter()
+            .find(|i| i.kind == "btrfs_chunk_pressure")
+            .expect("missing btrfs_chunk_pressure item");
+        assert!(!chunk.eligible);
+        assert_eq!(chunk.action, CollectorAction::Report);
+        assert!(matches!(chunk.prune_op, CollectorPruneOp::None));
+        assert_eq!(chunk.reclaimable_bytes, 0);
+        assert_eq!(chunk.size_bytes, 1_073_741_824_000 - 858_993_459_200);
+        assert!(
+            chunk
+                .label
+                .contains("sudo btrfs balance start -dusage=20 /")
+        );
+
+        let snap = items
+            .iter()
+            .find(|i| i.kind == "btrfs_old_snapshot")
+            .expect("missing btrfs_old_snapshot item");
+        assert!(!snap.eligible);
+        assert_eq!(snap.action, CollectorAction::Report);
+        assert!(matches!(snap.prune_op, CollectorPruneOp::None));
+        assert!(snap.label.contains("snapshots/old-win11"));
+        assert!(snap.label.contains("id=301"));
+        assert!(snap.label.contains("124d"));
+    }
+
+    #[test]
+    fn evaluate_btrfs_health_json_silent_when_healthy() {
+        let raw = r#"{
+            "mount_point": "/",
+            "device_size_bytes": 1099511627776,
+            "device_allocated_bytes": 549755813888,
+            "device_unallocated_bytes": 549755813888,
+            "free_estimated_bytes": 600000000000,
+            "data_allocated_bytes": 536870912000,
+            "data_used_bytes": 500000000000,
+            "metadata_allocated_bytes": 12884901888,
+            "metadata_used_bytes": 6000000000,
+            "snapshots": [
+                {"id": 500, "otime": "2026-12-25 00:00:00", "path": "snapshots/fresh"}
+            ]
+        }"#;
+
+        let cfg = FsHealthCollectorConfig::default();
+        let now = DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut next_id = 1usize;
+
+        let (items, summary) = evaluate_btrfs_health_json(raw, &cfg, now, &mut next_id).unwrap();
+        assert!(items.is_empty());
+        assert!(summary.contains("old_snapshots=0"));
+    }
+
+    #[test]
+    fn parse_tmutil_local_snapshots_skips_header_and_os_updates() {
+        let sample = "\
+Snapshots for disk /:
+com.apple.os.update-B4D9F8E7A6C51234567890
+com.apple.TimeMachine.2026-12-28-120000.local
+com.apple.TimeMachine.2026-12-29-093015.local
+";
+        let snaps = parse_tmutil_local_snapshots(sample);
+        assert_eq!(
+            snaps,
+            vec![
+                "com.apple.TimeMachine.2026-12-28-120000.local".to_string(),
+                "com.apple.TimeMachine.2026-12-29-093015.local".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_tm_snapshot_date(&snaps[0]),
+            Some("2026-12-28-120000")
+        );
+    }
+
+    #[test]
+    fn collect_reads_fresh_btrfs_json_and_refuses_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let json_path = tmp.path().join("btrfs-health.json");
+        std::fs::write(
+            &json_path,
+            r#"{
+                "mount_point": "/",
+                "device_size_bytes": 100000000000,
+                "device_allocated_bytes": 99000000000,
+                "device_unallocated_bytes": 1000000000,
+                "free_estimated_bytes": 20000000000,
+                "data_allocated_bytes": 95000000000,
+                "data_used_bytes": 75000000000,
+                "metadata_allocated_bytes": 4000000000,
+                "metadata_used_bytes": 2000000000,
+                "snapshots": []
+            }"#,
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let mut next_id = 1usize;
+        let cfg = FsHealthCollectorConfig {
+            enabled: true,
+            btrfs_health_json_path: Some(json_path.clone()),
+            btrfs_min_unallocated_gib: 5,
+            snapshot_min_age_days: 30,
+            check_apfs_snapshots: false,
+        };
+        let rep = collect(&cfg, now, &mut next_id);
+        assert!(rep.ok);
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.items[0].kind, "btrfs_chunk_pressure");
+
+        // Symlinked JSON path MUST be refused.
+        let sym = tmp.path().join("sym.json");
+        std::os::unix::fs::symlink(&json_path, &sym).unwrap();
+        let sym_cfg = FsHealthCollectorConfig {
+            btrfs_health_json_path: Some(sym),
+            ..cfg
+        };
+        let rep_sym = collect(&sym_cfg, now, &mut next_id);
+        assert!(rep_sym.items.is_empty());
+        assert!(rep_sym.detail.contains("refused"));
+    }
+}

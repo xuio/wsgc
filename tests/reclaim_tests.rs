@@ -9,14 +9,16 @@ use tempfile::TempDir;
 use wsgc::config::{
     ArtifactClass, Mode, Policy, QuarantineConfig, RootConfig, RootKind, T3Config, VolumeConfig,
 };
+use wsgc::detectors::ActivityState;
+use wsgc::detectors::git::{is_safe_regenerable_ignored, verdict_for_worktree_prune};
 use wsgc::detectors::lease::create_hold_lease;
 use wsgc::detectors::process::ProcessSnapshot;
 use wsgc::fs::{DirStats, FileIdentity, sanitize_basename};
 use wsgc::planner::{Candidate, Plan};
 use wsgc::radar::{RadarEntry, RadarReport};
 use wsgc::reclaim::compress::{
-    apply_cold_compression, compute_compressible_ratio, plan_cold_compression,
-    render_cold_compression,
+    apply_cold_compression, compute_compressible_ratio, evaluate_already_compressed_ratio,
+    plan_cold_compression, render_cold_compression,
 };
 use wsgc::reclaim::inode_prune::{prune_stale_tmp_entries, render_inode_prune};
 use wsgc::reclaim::worktrees::{WorktreeDisposition, audit_worktrees, render_worktrees_audit};
@@ -795,4 +797,307 @@ fn prune_stale_tmp_entries_dry_run_vs_apply_enforces_safety_gates() {
     let rendered = render_inode_prune(&batch2);
     assert!(rendered.contains("Stale Temp Inode Prune"));
     assert!(rendered.contains("pruned_entries:"));
+}
+
+#[test]
+fn audit_worktrees_allows_verified_dotnet_python_caches_but_blocks_random_bin_env_and_raw_results() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote.git");
+    let projects = tmp.path().join("projects");
+    let repo = projects.join("baldower-controller");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git(&remote, &["init", "--bare", "-b", "main"]);
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+    run_git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+
+    std::fs::write(
+        repo.join(".gitignore"),
+        "bin/\nobj/\n__pycache__/\n*.pyc\n.env\nresults/\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("src/Controller")).unwrap();
+    std::fs::write(
+        repo.join("src/Controller/Foo.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("py/pkg")).unwrap();
+    std::fs::write(repo.join("py/pkg/mod.py"), "x = 1\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial commit"]);
+    run_git(&repo, &["push", "-u", "origin", "main"]);
+
+    let pool_dir = repo.join(".codex-worktrees");
+    std::fs::create_dir_all(&pool_dir).unwrap();
+
+    // (1) Clean pushed worktree containing ONLY verified .NET bin/ & obj/ (next to Foo.csproj)
+    //     and Python __pycache__/ -> MUST classify as CleanPushed with safe_ignored_count > 0!
+    let wt_safe = pool_dir.join("wt-dotnet-python");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/dotnet-py",
+            wt_safe.to_str().unwrap(),
+            "main",
+        ],
+    );
+    run_git(&wt_safe, &["push", "-u", "origin", "feat/dotnet-py"]);
+    std::fs::create_dir_all(wt_safe.join("src/Controller/bin/Debug/net8.0")).unwrap();
+    std::fs::write(
+        wt_safe.join("src/Controller/bin/Debug/net8.0/Controller.dll"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt_safe.join("src/Controller/obj/Debug/net8.0")).unwrap();
+    std::fs::write(
+        wt_safe.join("src/Controller/obj/Debug/net8.0/project.assets.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt_safe.join("py/pkg/__pycache__")).unwrap();
+    std::fs::write(
+        wt_safe.join("py/pkg/__pycache__/mod.cpython-312.pyc"),
+        b"bytecode",
+    )
+    .unwrap();
+
+    assert!(is_safe_regenerable_ignored(
+        &wt_safe,
+        "src/Controller/bin/"
+    ));
+    assert!(is_safe_regenerable_ignored(
+        &wt_safe,
+        "src/Controller/obj/"
+    ));
+    assert!(is_safe_regenerable_ignored(&wt_safe, "py/pkg/__pycache__/"));
+
+    let verdict = verdict_for_worktree_prune(&wt_safe);
+    assert_eq!(verdict.state, ActivityState::Idle, "verdict: {:?}", verdict);
+    assert!(
+        verdict.reason.contains("regenerable ignored cache(s)"),
+        "expected transparent safe-ignored note in verdict reason, got: {}",
+        verdict.reason
+    );
+    assert!(verdict.reason.contains("bin/"));
+    assert!(verdict.reason.contains("obj/"));
+    assert!(verdict.reason.contains("__pycache__/"));
+
+    // (2) Random `bin/` WITHOUT a sibling `*.csproj`/`*.fsproj`/`*.vbproj` -> MUST be DirtyOrRisky!
+    let wt_random_bin = pool_dir.join("wt-random-bin");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/random-bin",
+            wt_random_bin.to_str().unwrap(),
+            "main",
+        ],
+    );
+    run_git(&wt_random_bin, &["push", "-u", "origin", "feat/random-bin"]);
+    std::fs::create_dir_all(wt_random_bin.join("bin")).unwrap();
+    std::fs::write(wt_random_bin.join("bin/custom-helper"), "#!/bin/sh\n").unwrap();
+    assert!(!is_safe_regenerable_ignored(&wt_random_bin, "bin/"));
+
+    // (3) `.env` file -> MUST be DirtyOrRisky!
+    let wt_env = pool_dir.join("wt-env");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/env",
+            wt_env.to_str().unwrap(),
+            "main",
+        ],
+    );
+    run_git(&wt_env, &["push", "-u", "origin", "feat/env"]);
+    std::fs::write(wt_env.join(".env"), "API_KEY=supersecret\n").unwrap();
+    assert!(!is_safe_regenerable_ignored(&wt_env, ".env"));
+
+    // (4) `results/dump.raw` -> MUST be DirtyOrRisky!
+    let wt_results = pool_dir.join("wt-results");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/results",
+            wt_results.to_str().unwrap(),
+            "main",
+        ],
+    );
+    run_git(&wt_results, &["push", "-u", "origin", "feat/results"]);
+    std::fs::create_dir_all(wt_results.join("results")).unwrap();
+    std::fs::write(wt_results.join("results/dump.raw"), vec![1u8; 2048]).unwrap();
+    assert!(!is_safe_regenerable_ignored(&wt_results, "results/"));
+    assert!(!is_safe_regenerable_ignored(&wt_results, "results/dump.raw"));
+
+    let policy = make_base_policy(tmp.path());
+    let report = audit_worktrees(&policy).unwrap();
+    assert_eq!(report.total_worktrees, 4);
+
+    let find_item = |p: &Path| {
+        let canon = std::fs::canonicalize(p).unwrap();
+        report
+            .items
+            .iter()
+            .find(|i| std::fs::canonicalize(&i.worktree_path).unwrap() == canon)
+            .unwrap_or_else(|| panic!("missing audit item for {}", p.display()))
+    };
+
+    let safe_item = find_item(&wt_safe);
+    assert_eq!(safe_item.disposition, WorktreeDisposition::CleanPushed);
+    assert_eq!(safe_item.safe_ignored_count, 3);
+    assert!(safe_item.suggested_command.is_some());
+
+    let random_bin_item = find_item(&wt_random_bin);
+    assert_eq!(
+        random_bin_item.disposition,
+        WorktreeDisposition::DirtyOrRisky
+    );
+    assert_eq!(random_bin_item.safe_ignored_count, 0);
+    assert!(random_bin_item.suggested_command.is_none());
+
+    let env_item = find_item(&wt_env);
+    assert_eq!(env_item.disposition, WorktreeDisposition::DirtyOrRisky);
+    assert!(env_item.suggested_command.is_none());
+
+    let results_item = find_item(&wt_results);
+    assert_eq!(results_item.disposition, WorktreeDisposition::DirtyOrRisky);
+    assert!(results_item.suggested_command.is_none());
+
+    let rendered = render_worktrees_audit(&report);
+    assert!(
+        rendered.contains("safe_ignored=3"),
+        "expected safe_ignored count in rendered output:\n{}",
+        rendered
+    );
+}
+
+#[test]
+fn compress_cold_detects_already_compressed_files_and_blocks_redundant_recompression() {
+    // Pure helper unit assertions.
+    assert_eq!(evaluate_already_compressed_ratio(0, 0), 0.0);
+    assert_eq!(evaluate_already_compressed_ratio(0, 100_000), 0.0);
+    assert!((evaluate_already_compressed_ratio(85_000, 100_000) - 0.85).abs() < 1e-9);
+    assert_eq!(evaluate_already_compressed_ratio(100_000, 100_000), 1.0);
+    assert_eq!(evaluate_already_compressed_ratio(120_000, 100_000), 1.0);
+
+    let tmp = TempDir::new().unwrap();
+    let now = Utc::now();
+    let old_ts = now.timestamp() - 40 * 86400;
+
+    // Create a cold compressible directory with >= 64 KiB regular `.log` files.
+    let src_dir = tmp.path().join("cold-already-comp");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let payload = "INFO 2026-01-01 solver converged residual=1.23e-12 ok\n".repeat(2500);
+    assert!(payload.len() >= 64 * 1024);
+    std::fs::write(src_dir.join("sim_a.log"), &payload).unwrap();
+    std::fs::write(src_dir.join("sim_b.log"), &payload).unwrap();
+    set_mtime_secs(&src_dir.join("sim_a.log"), old_ts);
+    set_mtime_secs(&src_dir.join("sim_b.log"), old_ts);
+    set_mtime_secs(&src_dir, old_ts);
+
+    let total_size = (payload.len() * 2) as u64;
+    let make_plan = |dir: &Path| Plan {
+        schema: 1,
+        plan_id: "plan-already-comp".into(),
+        created_at: now,
+        mode: Mode::Report,
+        ups_blocked: false,
+        timing_lease_veto: None,
+        detectors: Vec::new(),
+        volumes: BTreeMap::new(),
+        roots: Vec::new(),
+        candidates: Vec::new(),
+        collectors: Vec::new(),
+        radar: RadarReport {
+            enabled: true,
+            min_size_gib: 0,
+            zones: Vec::new(),
+            entries: vec![RadarEntry {
+                id: "rad_comp_1".into(),
+                zone: "scratch".into(),
+                path: dir.to_path_buf(),
+                sanitized_name: sanitize_basename(dir),
+                size_bytes: total_size,
+                file_count: 2,
+                idle_hours: 40.0 * 24.0,
+                is_git_repo: false,
+                has_worktrees: false,
+                has_cachedir_tag: false,
+                t3_state: "idle".into(),
+                t3_detail: "idle".into(),
+                markers: Vec::new(),
+                top_extensions: vec![(".log".into(), total_size)],
+            }],
+        },
+        provenance: Default::default(),
+    };
+
+    let policy = make_base_policy(tmp.path());
+    let before_rep = plan_cold_compression(&policy, &make_plan(&src_dir), 14, 0);
+    assert_eq!(before_rep.candidates.len(), 1);
+    let before_c = &before_rep.candidates[0];
+    assert!(
+        before_c.already_compressed_ratio < 0.85,
+        "freshly written files should not appear already compressed, got {}",
+        before_c.already_compressed_ratio
+    );
+    let rendered_before = render_cold_compression(&before_rep);
+    assert!(rendered_before.contains("already_comp="));
+    assert!(rendered_before.contains("uncomp="));
+
+    // On macOS APFS, run real `ditto --hfsCompression` to set `UF_COMPRESSED` and verify
+    // `plan_cold_compression` detects >= 85% already-compressed bytes and blocks re-compression!
+    if cfg!(target_os = "macos") && before_rep.backend == "apfs_ditto_hfs" {
+        assert!(before_c.eligible);
+        let compressed_dir = tmp.path().join("cold-already-comp-ditto");
+        let st = Command::new("/usr/bin/ditto")
+            .args(["--hfsCompression", "--noclone"])
+            .arg(&src_dir)
+            .arg(&compressed_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ditto --hfsCompression failed");
+        set_mtime_secs(&compressed_dir.join("sim_a.log"), old_ts);
+        set_mtime_secs(&compressed_dir.join("sim_b.log"), old_ts);
+        set_mtime_secs(&compressed_dir, old_ts);
+
+        let after_rep = plan_cold_compression(&policy, &make_plan(&compressed_dir), 14, 0);
+        assert_eq!(after_rep.candidates.len(), 1);
+        let after_c = &after_rep.candidates[0];
+        assert!(
+            after_c.already_compressed_ratio >= 0.85,
+            "expected UF_COMPRESSED ratio >= 0.85 after ditto --hfsCompression, got {}",
+            after_c.already_compressed_ratio
+        );
+        assert_eq!(after_c.estimated_uncompressed_bytes, 0);
+        assert!(
+            !after_c.eligible,
+            "already-compressed dir MUST be marked ineligible"
+        );
+        assert!(
+            after_c
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("already compressed on disk")),
+            "expected already-compressed block reason, got: {:?}",
+            after_c.block_reasons
+        );
+        let rendered_after = render_cold_compression(&after_rep);
+        assert!(rendered_after.contains("already_comp=100.0%"));
+        assert!(rendered_after.contains("uncomp="));
+    }
 }

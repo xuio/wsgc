@@ -50,14 +50,14 @@ impl HashCache {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 3000;
-             CREATE TABLE IF NOT EXISTS file_hashes (
+             CREATE TABLE IF NOT EXISTS file_hashes_blake3 (
                  dev INTEGER NOT NULL,
                  ino INTEGER NOT NULL,
                  size INTEGER NOT NULL,
                  mtime_secs INTEGER NOT NULL,
                  ctime_secs INTEGER NOT NULL,
-                 partial_sha256 BLOB,
-                 full_sha256 BLOB,
+                 partial_blake3 BLOB,
+                 full_blake3 BLOB,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY(dev, ino)
              );",
@@ -68,7 +68,7 @@ impl HashCache {
 
     fn get_partial_batch(&self, cands: &[FileCand]) -> Vec<Option<[u8; 32]>> {
         let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT partial_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
+            "SELECT partial_blake3 FROM file_hashes_blake3 WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
         ) else {
             return vec![None; cands.len()];
         };
@@ -89,7 +89,7 @@ impl HashCache {
 
     fn get_full_batch(&self, cands: &[FileCand]) -> Vec<Option<[u8; 32]>> {
         let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT full_sha256 FROM file_hashes WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
+            "SELECT full_blake3 FROM file_hashes_blake3 WHERE dev=?1 AND ino=?2 AND size=?3 AND mtime_secs=?4 AND ctime_secs=?5",
         ) else {
             return vec![None; cands.len()];
         };
@@ -119,18 +119,18 @@ impl HashCache {
             return;
         };
         if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT INTO file_hashes (dev, ino, size, mtime_secs, ctime_secs, partial_sha256, full_sha256, updated_at)
+            "INSERT INTO file_hashes_blake3 (dev, ino, size, mtime_secs, ctime_secs, partial_blake3, full_blake3, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
              ON CONFLICT(dev, ino) DO UPDATE SET
                size = excluded.size,
                mtime_secs = excluded.mtime_secs,
                ctime_secs = excluded.ctime_secs,
-               partial_sha256 = excluded.partial_sha256,
-               full_sha256 = CASE
-                 WHEN file_hashes.size = excluded.size
-                  AND file_hashes.mtime_secs = excluded.mtime_secs
-                  AND file_hashes.ctime_secs = excluded.ctime_secs
-                 THEN file_hashes.full_sha256
+               partial_blake3 = excluded.partial_blake3,
+               full_blake3 = CASE
+                 WHEN file_hashes_blake3.size = excluded.size
+                  AND file_hashes_blake3.mtime_secs = excluded.mtime_secs
+                  AND file_hashes_blake3.ctime_secs = excluded.ctime_secs
+                 THEN file_hashes_blake3.full_blake3
                  ELSE NULL
                END,
                updated_at = excluded.updated_at",
@@ -161,13 +161,13 @@ impl HashCache {
             return;
         };
         if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT INTO file_hashes (dev, ino, size, mtime_secs, ctime_secs, partial_sha256, full_sha256, updated_at)
+            "INSERT INTO file_hashes_blake3 (dev, ino, size, mtime_secs, ctime_secs, partial_blake3, full_blake3, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
              ON CONFLICT(dev, ino) DO UPDATE SET
                size = excluded.size,
                mtime_secs = excluded.mtime_secs,
                ctime_secs = excluded.ctime_secs,
-               full_sha256 = excluded.full_sha256,
+               full_blake3 = excluded.full_blake3,
                updated_at = excluded.updated_at",
         ) {
             for (c, hash) in rows {
@@ -189,7 +189,7 @@ impl HashCache {
         let cutoff = now_ts - 30 * 86400;
         let _ = self
             .conn
-            .execute("DELETE FROM file_hashes WHERE updated_at < ?1", params![cutoff]);
+            .execute("DELETE FROM file_hashes_blake3 WHERE updated_at < ?1", params![cutoff]);
     }
 }
 
@@ -197,9 +197,10 @@ impl HashCache {
 ///
 /// Pipeline (zero false positives, bounded I/O):
 /// 1. Group regular files `>= min_file_mib` by `(dev, size)`, deduplicating hardlinks `(dev, ino)`.
-/// 2. Compute 3-window partial SHA-256 (head + mid + tail 64 KiB) in parallel for cache misses.
-/// 3. Compute full streaming SHA-256 in parallel for colliding partial hashes, batching SQLite
-///    `hash_cache.sqlite` updates in a single `BEGIN IMMEDIATE ... COMMIT` transaction per stage.
+/// 2. Compute 3-window partial BLAKE3 (head + mid + tail 64 KiB) in parallel for cache misses.
+/// 3. Compute full streaming BLAKE3 in parallel for colliding partial hashes, batching SQLite
+///    `hash_cache.sqlite` (`file_hashes_blake3`) updates in a single `BEGIN IMMEDIATE ... COMMIT`
+///    transaction per stage.
 /// 4. Filter out files that are ALREADY CoW clones on APFS (`F_LOG2PHYS`) or Linux btrfs/xfs (`FIEMAP`).
 ///
 /// Suggests both zero-data-loss CoW deduplication (`cp -c` / `cp --reflink=always`)
@@ -404,12 +405,12 @@ pub fn collect_with_extra_candidates(
     let newly_partial: Vec<(FileCand, [u8; 32])> = if partial_misses.len() > 1 {
         partial_misses
             .into_par_iter()
-            .filter_map(|cand| partial_sha256(&cand.path, cand.size).ok().map(|h| (cand, h)))
+            .filter_map(|cand| partial_blake3(&cand.path, cand.size).ok().map(|h| (cand, h)))
             .collect()
     } else {
         partial_misses
             .into_iter()
-            .filter_map(|cand| partial_sha256(&cand.path, cand.size).ok().map(|h| (cand, h)))
+            .filter_map(|cand| partial_blake3(&cand.path, cand.size).ok().map(|h| (cand, h)))
             .collect()
     };
 
@@ -420,7 +421,7 @@ pub fn collect_with_extra_candidates(
         partial_buckets.entry((cand.dev, ph)).or_default().push(cand);
     }
 
-    // Stage 3: Full streaming SHA-256 on partial-hash collisions + LIVE physical extent check!
+    // Stage 3: Full streaming BLAKE3 on partial-hash collisions + LIVE physical extent check!
     // SAFETY INVARIANT: physical extent offset is NEVER cached so external CoW clones/reflinks
     // are always detected immediately, and `cow_deduplicate_group` always re-hashes live.
     let mut stage3_cands: Vec<FileCand> = Vec::new();
@@ -449,12 +450,12 @@ pub fn collect_with_extra_candidates(
     let newly_full: Vec<(FileCand, [u8; 32])> = if full_misses.len() > 1 {
         full_misses
             .into_par_iter()
-            .filter_map(|cand| full_sha256(&cand.path).ok().map(|h| (cand, h)))
+            .filter_map(|cand| full_blake3(&cand.path).ok().map(|h| (cand, h)))
             .collect()
     } else {
         full_misses
             .into_iter()
-            .filter_map(|cand| full_sha256(&cand.path).ok().map(|h| (cand, h)))
+            .filter_map(|cand| full_blake3(&cand.path).ok().map(|h| (cand, h)))
             .collect()
     };
     full_hashed += newly_full.len();
@@ -607,7 +608,7 @@ pub fn collect_with_extra_candidates(
 
 /// Zero-data-loss CoW deduplication: replace each duplicate file with an atomic
 /// APFS clone (`cp -c`) or Linux btrfs/xfs reflink (`cp --reflink=always`) of `canonical`,
-/// after verifying both files still have identical full SHA-256 and no open FDs.
+/// after verifying both files still have identical live full BLAKE3 hashes and no open FDs.
 pub fn cow_deduplicate_group(
     canonical: &Path,
     duplicates: &[PathBuf],
@@ -620,7 +621,7 @@ pub fn cow_deduplicate_group(
     if !canon_meta.is_file() || canon_meta.file_type().is_symlink() || canon_meta.dev() != expected_dev {
         return Err("canonical file changed or crossed device".into());
     }
-    let canon_hash = full_sha256(canonical).map_err(|e| e.to_string())?;
+    let canon_hash = full_blake3(canonical).map_err(|e| e.to_string())?;
     let mut deduped = 0usize;
 
     for dup in duplicates {
@@ -636,7 +637,7 @@ pub fn cow_deduplicate_group(
         if crate::detectors::process::has_open_files_now(dup).unwrap_or(true) {
             continue;
         }
-        let Ok(dh) = full_sha256(dup) else {
+        let Ok(dh) = full_blake3(dup) else {
             continue;
         };
         if dh != canon_hash {
@@ -683,10 +684,10 @@ pub fn cow_deduplicate_group(
     Ok(format!("CoW-deduplicated {} duplicate file(s)", deduped))
 }
 
-fn partial_sha256(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+fn partial_blake3(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
     const WINDOW: usize = 64 * 1024;
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; WINDOW];
 
     // Head 64 KiB
@@ -708,21 +709,23 @@ fn partial_sha256(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
 
-    Ok(hasher.finalize())
+    Ok(*hasher.finalize().as_bytes())
 }
 
-pub fn full_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+pub fn full_blake3(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize())
+    Ok(*hasher.finalize().as_bytes())
 }
 
 /// Query physical disk offset of byte 0 to detect already-CoW-cloned files on APFS (`F_LOG2PHYS`)
@@ -805,160 +808,29 @@ fn build_excludes(extra: &[String]) -> GlobSet {
     b.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
-/// Self-contained FIPS 180-4 SHA-256 implementation (zero external crate dependencies).
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
-impl Sha256 {
-    pub fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            let pad = [0u8; 64];
-            let rem = 64 - self.buf_len;
-            self.update(&pad[..rem]);
-        }
-        let pad = [0u8; 56];
-        let rem = 56 - self.buf_len;
-        self.update(&pad[..rem]);
-        self.update(&bit_len.to_be_bytes());
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-}
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_nist_test_vectors() {
-        let mut h = Sha256::new();
-        h.update(b"abc");
-        let hex: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    fn blake3_matches_official_test_vectors() {
+        let empty_hex = blake3::hash(b"").to_hex().to_string();
         assert_eq!(
-            hex,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            empty_hex,
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
 
-        let h2 = Sha256::new();
-        let hex2: String = h2.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        let abc_hex = blake3::hash(b"abc").to_hex().to_string();
         assert_eq!(
-            hex2,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            abc_hex,
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let f = tmp.path().join("abc.txt");
+        std::fs::write(&f, b"abc").unwrap();
+        let digest = full_blake3(&f).unwrap();
+        let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(hex, abc_hex);
     }
 }

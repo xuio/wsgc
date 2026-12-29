@@ -1,5 +1,6 @@
 pub mod containers;
 pub mod dedup;
+pub mod fs_health;
 pub mod nix_store;
 pub mod package_caches;
 pub mod system_junk;
@@ -142,10 +143,12 @@ pub fn collect_all_with_profile(
         let h_pkg = policy.collectors.package_caches.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                package_caches::collect(
+                let pkg_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
+                package_caches::collect_with_cache(
                     &policy.collectors.package_caches,
                     now,
                     proc_snap,
+                    pkg_cache.as_ref(),
                     &mut local_id,
                 )
             })
@@ -185,9 +188,15 @@ pub fn collect_all_with_profile(
                 system_junk::collect(&policy.collectors.system_junk, now, &mut local_id)
             })
         });
+        let h_fs_health = policy.collectors.fs_health.enabled.then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                fs_health::collect(&policy.collectors.fs_health, now, &mut local_id)
+            })
+        });
 
-        let mut out = Vec::with_capacity(8);
-        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 8] = [
+        let mut out = Vec::with_capacity(9);
+        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 9] = [
             ("nix_store", h_nix),
             ("containers", h_containers),
             ("xcode_simulators", h_xcode),
@@ -196,6 +205,7 @@ pub fn collect_all_with_profile(
             ("vm_storage", h_vm),
             ("dedup", h_dedup),
             ("system_junk", h_junk),
+            ("fs_health", h_fs_health),
         ];
 
         for (name, handle) in handles {

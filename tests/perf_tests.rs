@@ -4,17 +4,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use wsgc::collectors::{ScanProfile, collect_all_with_profile, dedup, tmp_scratch};
+use wsgc::collectors::{ScanProfile, collect_all_with_profile, dedup, package_caches, tmp_scratch};
 use wsgc::config::{
-    CollectorAction, DedupCollectorConfig, Mode, Policy, QuarantineConfig, RadarZoneConfig,
+    ArtifactClass, ClassAction, ClassPolicy, CollectorAction, DedupCollectorConfig, Mode,
+    PackageCachesCollectorConfig, Policy, QuarantineConfig, RadarZoneConfig, RootConfig, RootKind,
     T3Config, TmpScratchCollectorConfig, VolumeConfig,
 };
-use wsgc::detectors::process::ProcessSnapshot;
+use wsgc::detectors::process::{ProcessSnapshot, is_uv_mutator_active, is_uv_mutator_cmdline};
+use wsgc::detectors::{ActivityState, DetectorVerdict};
 use wsgc::detectors::t3::T3Snapshot;
 use wsgc::fs::{
     DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
-    measure_directory, measure_directory_cached,
+    measure_directory, measure_directory_cached, measure_directory_jwalk,
 };
+use wsgc::planner::build_plan;
 use wsgc::radar::scan_radar_cached;
 
 fn idle_proc_snap() -> ProcessSnapshot {
@@ -723,4 +726,868 @@ fn dedup_parallel_batch_cache_and_extra_candidates() {
     let ids2: Vec<&str> = rep2.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids1, vec!["col_0001", "col_0002", "col_0003", "col_0004"]);
     assert_eq!(ids1, ids2);
+}
+
+fn set_path_mtime(path: &Path, mtime_secs: i64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let tv = [
+        libc::timeval {
+            tv_sec: mtime_secs as libc::time_t,
+            tv_usec: 0,
+        },
+        libc::timeval {
+            tv_sec: mtime_secs as libc::time_t,
+            tv_usec: 0,
+        },
+    ];
+    let rc = unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) };
+    assert_eq!(
+        rc,
+        0,
+        "utimes failed on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn set_tree_mtime(root: &Path, mtime_secs: i64) {
+    // Post-order traversal so modifying child mtimes does not overwrite parent directory mtime.
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            dirs.push(cur.clone());
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for entry in rd.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else {
+            set_path_mtime(&cur, mtime_secs);
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        set_path_mtime(&dir, mtime_secs);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_recursive_getattrlistbulk_matches_jwalk_dir_stats() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("tree");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Outside large file pointed to by symlinks -> MUST NOT be followed or counted!
+    let outside_file = outside.join("huge_secret.bin");
+    std::fs::write(&outside_file, vec![0xAA; 2 * 1024 * 1024]).unwrap();
+
+    // Top-level markers
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"bulk\"\n").unwrap();
+    std::fs::write(
+        root.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // Varied regular files (0B, tiny, uppercase ext, multi-dot, no ext, UTF-8)
+    std::fs::write(root.join("empty.dat"), b"").unwrap();
+    std::fs::write(root.join("tiny.RS"), b"fn x(){}").unwrap();
+    std::fs::write(root.join("Makefile"), b"all:\n\techo ok\n").unwrap();
+    std::fs::write(root.join("bundle.tar.gz"), vec![3u8; 32 * 1024]).unwrap();
+    std::fs::write(root.join("caf\u{00e9}-\u{03bb}.txt"), b"unicode content").unwrap();
+
+    // Sparse file (2 MiB logical with 4 KiB allocated at start)
+    let sparse_path = root.join("sparse.img");
+    {
+        let mut f = std::fs::File::create(&sparse_path).unwrap();
+        f.write_all(&[1u8; 4096]).unwrap();
+        f.seek(SeekFrom::Start(2 * 1024 * 1024 - 1)).unwrap();
+        f.write_all(&[2u8]).unwrap();
+    }
+
+    // Nested dirs with nested marker (should NOT appear in top-level markers) + deep tree
+    let deep = root.join("a/b/c/d");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(root.join("a/package.json"), "{}\n").unwrap();
+    std::fs::write(deep.join("leaf.o"), vec![7u8; 16 * 1024]).unwrap();
+    std::fs::write(root.join("a/b/mid.rs"), b"pub const X: u32 = 1;\n").unwrap();
+
+    // 30 empty directories (fast-skipped by ATTR_DIR_ENTRYCOUNT == Some(0))
+    for i in 0..30 {
+        std::fs::create_dir(root.join(format!("empty_dir_{:02}", i))).unwrap();
+    }
+
+    // Symlinks (file, dir, dangling) -> MUST be skipped identically!
+    symlink(&outside_file, root.join("link_to_outside.bin")).unwrap();
+    symlink(&outside, root.join("link_to_outside_dir")).unwrap();
+    symlink(root.join("does_not_exist"), root.join("dangling_link")).unwrap();
+
+    // Set an explicitly newer mtime on a deep leaf so `newest_mtime_secs` must recurse.
+    let now_ts = Utc::now().timestamp();
+    set_tree_mtime(&root, now_ts - 86_400);
+    set_path_mtime(&deep.join("leaf.o"), now_ts - 60);
+
+    let dev = std::fs::symlink_metadata(&root).unwrap().dev();
+    let bulk_stats = measure_directory(&root, dev).unwrap();
+    let jwalk_stats = measure_directory_jwalk(&root, dev).unwrap();
+
+    assert_eq!(bulk_stats.total_bytes, jwalk_stats.total_bytes);
+    assert_eq!(bulk_stats.file_count, jwalk_stats.file_count);
+    assert_eq!(bulk_stats.newest_mtime_secs, jwalk_stats.newest_mtime_secs);
+    assert_eq!(bulk_stats.extension_bytes, jwalk_stats.extension_bytes);
+    assert_eq!(bulk_stats.markers, jwalk_stats.markers);
+    assert_eq!(bulk_stats.newest_mtime_secs, now_ts - 60);
+    assert_eq!(
+        bulk_stats.markers,
+        vec!["CACHEDIR.TAG", "Cargo.toml", ".git"]
+    );
+    assert_eq!(bulk_stats.file_count, 12);
+
+    // Also verify invoking `measure_directory` from inside a Rayon thread does not deadlock
+    // and returns identical results.
+    use jwalk::rayon::prelude::*;
+    let par_results: Vec<_> = (0..4)
+        .into_par_iter()
+        .map(|_| measure_directory(&root, dev).unwrap())
+        .collect();
+    for st in par_results {
+        assert_eq!(st.total_bytes, jwalk_stats.total_bytes);
+        assert_eq!(st.file_count, jwalk_stats.file_count);
+        assert_eq!(st.extension_bytes, jwalk_stats.extension_bytes);
+        assert_eq!(st.markers, jwalk_stats.markers);
+    }
+}
+
+#[test]
+fn hierarchical_dir_size_cache_reuses_cold_children_when_depth0_is_hot_and_caches_git_verdicts() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let parent = tmp.path().join("mono_project");
+    let cold_sub = parent.join("cold_artifacts");
+    let hot_sub = parent.join("hot_logs");
+    let empty_sub = parent.join("empty_sub");
+    std::fs::create_dir_all(&cold_sub).unwrap();
+    std::fs::create_dir_all(&hot_sub).unwrap();
+    std::fs::create_dir_all(&empty_sub).unwrap();
+
+    std::fs::write(parent.join("Cargo.toml"), "[package]\nname = \"mono\"\n").unwrap();
+    // 40 files in cold_sub (>= CHILD_CACHE_MIN_FILES) so it is persisted in SQLite.
+    for i in 0..40usize {
+        std::fs::write(
+            cold_sub.join(format!("obj_{:03}.o", i)),
+            vec![(i % 251) as u8; 4096],
+        )
+        .unwrap();
+    }
+    std::fs::write(hot_sub.join("latest.log"), b"live build log\n").unwrap();
+
+    let now_ts = Utc::now().timestamp();
+    let cold_ts = now_ts - 15 * 86_400;
+    let hot_ts = now_ts - 120;
+    set_tree_mtime(&cold_sub, cold_ts);
+    set_tree_mtime(&empty_sub, cold_ts);
+    set_path_mtime(&parent.join("Cargo.toml"), cold_ts);
+    set_tree_mtime(&hot_sub, hot_ts);
+    set_path_mtime(&parent, hot_ts);
+
+    let dev = std::fs::symlink_metadata(&parent).unwrap().dev();
+    let cache = DirSizeCache::open(&state_dir).unwrap();
+
+    // Run 1: depth-0 is hot -> misses depth 0, walks depth 1, persists cold_sub + parent in 1 tx.
+    let s1 = measure_directory_cached(
+        Some(&cache),
+        &parent,
+        dev,
+        now_ts,
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    )
+    .unwrap();
+    let live1 = measure_directory(&parent, dev).unwrap();
+    assert_eq!(cache.stats(), (0, 1));
+    assert_eq!(cache.child_hits(), 0);
+    assert_eq!(s1.total_bytes, live1.total_bytes);
+    assert_eq!(s1.file_count, 42);
+    assert_eq!(s1.extension_bytes, live1.extension_bytes);
+    assert_eq!(s1.markers, vec!["Cargo.toml"]);
+
+    // Touch a sibling file at depth 0 (changes depth-0 top_mtime, keeps cold_sub untouched!).
+    std::fs::write(parent.join("hot_status.txt"), b"updated\n").unwrap();
+    set_path_mtime(&parent.join("hot_status.txt"), now_ts - 30);
+    set_path_mtime(&parent, now_ts - 30);
+
+    // Run 2: depth 0 misses, cold_sub HITS depth-1 cache in O(1)!
+    let s2 = measure_directory_cached(
+        Some(&cache),
+        &parent,
+        dev,
+        now_ts + 60,
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    )
+    .unwrap();
+    let live2 = measure_directory(&parent, dev).unwrap();
+    assert_eq!(cache.stats(), (0, 2));
+    assert_eq!(
+        cache.child_hits(),
+        1,
+        "cold_sub must be served from depth-1 SQLite cache when depth-0 sibling is hot"
+    );
+    assert_eq!(s2.total_bytes, live2.total_bytes);
+    assert_eq!(s2.file_count, 43);
+    assert_eq!(s2.extension_bytes, live2.extension_bytes);
+    assert_eq!(s2.markers, vec!["Cargo.toml"]);
+
+    // Stale-proof proof: inject a sentinel size into cold_sub's SQLite row and verify Run 3
+    // returns it WITHOUT touching cold_sub on disk!
+    let sentinel_bytes: i64 = 123_456_789;
+    {
+        let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                rusqlite::params![sentinel_bytes, cold_sub.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1, "cold_sub row must exist in dir_sizes");
+    }
+    let s3 = measure_directory_cached(
+        Some(&cache),
+        &parent,
+        dev,
+        now_ts + 120,
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    )
+    .unwrap();
+    assert_eq!(cache.child_hits(), 2);
+    assert!(
+        s3.total_bytes >= sentinel_bytes as u64,
+        "expected cold_sub to be served from SQLite without re-walking disk (got {} bytes)",
+        s3.total_bytes
+    );
+
+    // Mutate cold_sub itself -> MUST immediately invalidate cold_sub and drop the sentinel!
+    std::fs::write(cold_sub.join("fresh.o"), vec![9u8; 4096]).unwrap();
+    set_path_mtime(&cold_sub, now_ts - 10);
+    let s4 = measure_directory_cached(
+        Some(&cache),
+        &parent,
+        dev,
+        now_ts + 180,
+        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        DEFAULT_DIR_CACHE_TTL_SECS,
+    )
+    .unwrap();
+    let live4 = measure_directory(&parent, dev).unwrap();
+    assert_eq!(
+        cache.child_hits(),
+        2,
+        "mutated cold_sub must miss depth-1 cache"
+    );
+    assert_eq!(s4.total_bytes, live4.total_bytes);
+    assert_eq!(s4.file_count, 44);
+
+    // Verify `git_verdicts` table semantics (4-mtime + cold + 12h TTL).
+    let wt_path = tmp.path().join("fake_wt");
+    let verdict = DetectorVerdict {
+        detector: "git_safety".into(),
+        state: ActivityState::Idle,
+        reason: "clean git worktree (main) with HEAD pushed to remote".into(),
+    };
+    cache.put_git_verdict(&wt_path, 100, 200, 300, 400, now_ts, &verdict);
+    // Warm worktree (`is_cold == false`) MUST NOT hit!
+    assert!(
+        cache
+            .get_git_verdict(
+                &wt_path,
+                100,
+                200,
+                300,
+                400,
+                now_ts + 60,
+                DEFAULT_DIR_CACHE_TTL_SECS,
+                false
+            )
+            .is_none()
+    );
+    // Cold + matching 4 mtimes + within 12h TTL -> HIT!
+    let hit = cache
+        .get_git_verdict(
+            &wt_path,
+            100,
+            200,
+            300,
+            400,
+            now_ts + 60,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            true,
+        )
+        .expect("expected git_verdicts cache hit");
+    assert_eq!(hit.state, ActivityState::Idle);
+    assert_eq!(hit.reason, verdict.reason);
+    // Any single mtime mismatch -> MISS!
+    for (t, i, h, p) in [
+        (101, 200, 300, 400),
+        (100, 201, 300, 400),
+        (100, 200, 301, 400),
+        (100, 200, 300, 401),
+    ] {
+        assert!(
+            cache
+                .get_git_verdict(
+                    &wt_path,
+                    t,
+                    i,
+                    h,
+                    p,
+                    now_ts + 60,
+                    DEFAULT_DIR_CACHE_TTL_SECS,
+                    true
+                )
+                .is_none()
+        );
+    }
+    // Expired TTL -> MISS!
+    assert!(
+        cache
+            .get_git_verdict(
+                &wt_path,
+                100,
+                200,
+                300,
+                400,
+                now_ts + DEFAULT_DIR_CACHE_TTL_SECS + 1,
+                DEFAULT_DIR_CACHE_TTL_SECS,
+                true
+            )
+            .is_none()
+    );
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "wsgc-test")
+        .env("GIT_AUTHOR_EMAIL", "wsgc@example.com")
+        .env("GIT_COMMITTER_NAME", "wsgc-test")
+        .env("GIT_COMMITTER_EMAIL", "wsgc@example.com")
+        .output()
+        .expect("git failed to spawn");
+    assert!(
+        status.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[test]
+fn parallel_scan_root_deterministic_ids_and_no_double_walk_on_cold_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let origin_bare = tmp.path().join("origin.git");
+    let main_repo = projects_root.join("alpha_repo");
+    std::fs::create_dir_all(&origin_bare).unwrap();
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    // Initialize bare origin + main_repo + 3 linked worktrees in .codex-worktrees/
+    run_git(&origin_bare, &["init", "--bare"]);
+    run_git(&main_repo, &["init", "-b", "main"]);
+    std::fs::write(main_repo.join("README.md"), "# alpha\n").unwrap();
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "initial"]);
+    run_git(
+        &main_repo,
+        &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+    );
+    run_git(&main_repo, &["push", "-u", "origin", "main"]);
+
+    let pool = main_repo.join(".codex-worktrees");
+    std::fs::create_dir_all(&pool).unwrap();
+    let wt_specs: &[(&str, usize)] = &[
+        ("wt_small", 1200 * 1024),
+        ("wt_large", 3200 * 1024),
+        ("wt_medium", 2200 * 1024),
+    ];
+    let mut wt_paths = Vec::new();
+    for (name, bytes) in wt_specs {
+        let wt = pool.join(name);
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                name,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wt.join("payload.bin"), vec![5u8; *bytes]).unwrap();
+        run_git(&wt, &["add", "payload.bin"]);
+        run_git(&wt, &["commit", "-m", name]);
+        run_git(&wt, &["push", "-u", "origin", name]);
+        wt_paths.push(wt);
+    }
+
+    // Add 2 additional projects with verified build caches so `scan_root` parallelizes across projects!
+    for (proj_name, bytes) in [("beta_proj", 1800 * 1024), ("gamma_proj", 1500 * 1024)] {
+        let proj = projects_root.join(proj_name);
+        let target = proj.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(target.join("lib.rlib"), vec![3u8; bytes]).unwrap();
+    }
+
+    // Backdate everything to 10 days ago so worktrees & caches are genuinely cold (>= 7d).
+    let cold_ts = Utc::now().timestamp() - 10 * 86_400;
+    set_tree_mtime(&projects_root, cold_ts);
+
+    let mut policy = minimal_policy(tmp.path());
+    policy.unknown_large_mib = 1;
+    let mut classes = BTreeMap::new();
+    classes.insert(
+        ArtifactClass::BuildCache,
+        ClassPolicy {
+            enabled: true,
+            idle_hours: 48,
+            action: ClassAction::Report,
+            keep_last: 0,
+            patterns: Vec::new(),
+            pin_markers: Vec::new(),
+            require_collected: false,
+            require_lease_done: false,
+        },
+    );
+    classes.insert(
+        ArtifactClass::WorktreePrune,
+        ClassPolicy {
+            enabled: true,
+            idle_hours: 168,
+            action: ClassAction::Report,
+            keep_last: 0,
+            patterns: Vec::new(),
+            pin_markers: Vec::new(),
+            require_collected: false,
+            require_lease_done: false,
+        },
+    );
+    policy.roots.insert(
+        "projects".into(),
+        RootConfig {
+            volume: "testvol".into(),
+            path: projects_root.clone(),
+            kind: RootKind::Projects,
+            budget_gib: None,
+            allow_project_config: false,
+            require_lease: false,
+            opt_in_subdirs: Vec::new(),
+            protect: Vec::new(),
+            classes,
+        },
+    );
+
+    // Run 1: populates dir_sizes & git_verdicts in parallel.
+    let p1 = build_plan(&policy).unwrap();
+    assert_eq!(p1.candidates.len(), 5, "expected 3 worktrees + 2 caches: {:?}", p1.candidates);
+    let ids1: Vec<&str> = p1.candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids1,
+        vec!["cand_0001", "cand_0002", "cand_0003", "cand_0004", "cand_0005"]
+    );
+    let names1: Vec<&str> = p1
+        .candidates
+        .iter()
+        .map(|c| c.sanitized_name.as_str())
+        .collect();
+    // Largest first: wt_large (3.2M), wt_medium (2.2M), beta target (1.8M), gamma target (1.5M), wt_small (1.2M)
+    assert_eq!(
+        names1,
+        vec!["wt_large", "wt_medium", "target", "target", "wt_small"]
+    );
+    // All 3 pushed clean cold worktrees should be eligible!
+    for c in p1
+        .candidates
+        .iter()
+        .filter(|c| c.class == ArtifactClass::WorktreePrune)
+    {
+        assert!(
+            c.eligible,
+            "clean pushed cold worktree {} should be eligible, blocks: {:?}",
+            c.sanitized_name, c.block_reasons
+        );
+    }
+
+    // Verify `git_verdicts` cached all 3 cold worktrees!
+    let db_path = policy.state_dir.join("dir_cache.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let git_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM git_verdicts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(git_rows, 3, "expected 3 cached git verdicts for cold worktrees");
+    }
+
+    // Run 2: prove `evaluate_candidate` does NOT double-walk cold cached worktrees!
+    // Replace wt_small's cached `size_bytes` with 9 MiB in SQLite (leaving top_mtime/top_ctime intact).
+    // If `evaluate_candidate` mistakenly called un-cached `measure_directory()`, wt_small would
+    // revert to 1.2 MiB instead of staying 9 MiB from `precomputed_stats`!
+    let sentinel_wt_bytes: u64 = 9 * 1024 * 1024;
+    let wt_small_path = &wt_paths[0];
+    let orig_wt_small_bytes: i64;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        orig_wt_small_bytes = conn
+            .query_row(
+                "SELECT size_bytes FROM dir_sizes WHERE path = ?1",
+                [wt_small_path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+            rusqlite::params![sentinel_wt_bytes as i64, wt_small_path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+
+    let p2 = build_plan(&policy).unwrap();
+    assert_eq!(
+        p2.candidates[0].sanitized_name, "wt_small",
+        "wt_small should use cached precomputed_stats without double-walking disk"
+    );
+    assert_eq!(p2.candidates[0].stats.total_bytes, sentinel_wt_bytes);
+    assert_eq!(p2.candidates[0].id, "cand_0001");
+
+    // Restore original cached bytes and verify Run 3 matches Run 1 deterministically!
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+            rusqlite::params![orig_wt_small_bytes, wt_small_path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+    let p3 = build_plan(&policy).unwrap();
+    let pairs1: Vec<(&str, &Path, u64)> = p1
+        .candidates
+        .iter()
+        .map(|c| (c.id.as_str(), c.path.as_path(), c.stats.total_bytes))
+        .collect();
+    let pairs3: Vec<(&str, &Path, u64)> = p3
+        .candidates
+        .iter()
+        .map(|c| (c.id.as_str(), c.path.as_path(), c.stats.total_bytes))
+        .collect();
+    assert_eq!(pairs1, pairs3, "parallel scan_root must be 100% deterministic");
+}
+
+#[test]
+fn blake3_dedup_isolates_cache_table_and_skips_cow_clones() {
+    let tmp = TempDir::new().unwrap();
+    let scan_dir = tmp.path().join("dedup_b3");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed a legacy `file_hashes` SHA-256 table to verify strict cache table isolation!
+    {
+        let conn = Connection::open(state_dir.join("hash_cache.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE file_hashes (
+                 dev INTEGER NOT NULL,
+                 ino INTEGER NOT NULL,
+                 size INTEGER NOT NULL,
+                 mtime_secs INTEGER NOT NULL,
+                 ctime_secs INTEGER NOT NULL,
+                 partial_sha256 BLOB,
+                 full_sha256 BLOB,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY(dev, ino)
+             );
+             INSERT INTO file_hashes VALUES (1, 1, 999, 10, 10, X'00', X'00', 10);",
+        )
+        .unwrap();
+    }
+
+    let len = 1536 * 1024;
+    let payload: Vec<u8> = (0..len).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let dup_a = scan_dir.join("model_a.bin");
+    let dup_b = scan_dir.join("model_b.bin");
+    std::fs::write(&dup_a, &payload).unwrap();
+    std::fs::write(&dup_b, &payload).unwrap();
+
+    // On macOS APFS, create an already-CoW-cloned pair using `/bin/cp -c` and verify it is skipped!
+    #[cfg(target_os = "macos")]
+    let cow_created = {
+        let clone_src = scan_dir.join("cloned_a.bin");
+        let clone_dst = scan_dir.join("cloned_b.bin");
+        let cow_payload: Vec<u8> = (0..(2048 * 1024)).map(|i| ((i * 29 + 7) % 241) as u8).collect();
+        std::fs::write(&clone_src, &cow_payload).unwrap();
+        std::process::Command::new("/bin/cp")
+            .args(["-c"])
+            .arg(&clone_src)
+            .arg(&clone_dst)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    let cfg = DedupCollectorConfig {
+        enabled: true,
+        action: CollectorAction::Report,
+        dirs: vec![scan_dir],
+        min_file_mib: 1,
+        max_depth: 4,
+        max_files_hashed: 100,
+        exclude: Vec::new(),
+    };
+    let proc_snap = idle_proc_snap();
+
+    let mut next_id = 1usize;
+    let rep1 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut next_id);
+    assert!(rep1.ok);
+    assert_eq!(
+        rep1.items.len(),
+        1,
+        "expected only the non-cloned duplicate pair, got: {:?}",
+        rep1.items
+    );
+    assert_eq!(rep1.items[0].reclaimable_bytes, len as u64);
+
+    #[cfg(target_os = "macos")]
+    if cow_created {
+        assert!(
+            rep1.detail.contains("1 already CoW-cloned skipped"),
+            "expected APFS CoW clone to be skipped, got detail: {}",
+            rep1.detail
+        );
+    }
+
+    // Verify `file_hashes_blake3` contains exact BLAKE3 digests and legacy `file_hashes` is untouched!
+    let expected_b3 = dedup::full_blake3(&dup_a).unwrap();
+    let meta_a = std::fs::symlink_metadata(&dup_a).unwrap();
+    {
+        let conn = Connection::open(state_dir.join("hash_cache.sqlite")).unwrap();
+        let stored: Vec<u8> = conn
+            .query_row(
+                "SELECT full_blake3 FROM file_hashes_blake3 WHERE dev = ?1 AND ino = ?2",
+                rusqlite::params![meta_a.dev() as i64, meta_a.ino() as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_slice(), expected_b3.as_slice());
+
+        let legacy_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_hashes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            legacy_count, 1,
+            "legacy SHA-256 file_hashes table must remain untouched"
+        );
+    }
+
+    // Run 2 hits `file_hashes_blake3` with zero full re-hashing!
+    let mut next_id2 = 1usize;
+    let rep2 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut next_id2);
+    assert_eq!(rep2.items.len(), 1);
+    assert!(
+        rep2.detail.contains("full_hashed=0"),
+        "expected warm BLAKE3 cache hit, got: {}",
+        rep2.detail
+    );
+}
+
+#[test]
+fn package_caches_parallel_collection_caching_and_smart_uv_mutator_parser() {
+    // 1. Smart uv mutator cmdline parser checks
+    assert!(!is_uv_mutator_cmdline(
+        "uv tool uvx unifi-network-mcp@latest"
+    ));
+    assert!(!is_uv_mutator_cmdline(
+        "/opt/homebrew/bin/uv tool uvx --from mcp-server-fetch mcp-server-fetch"
+    ));
+    assert!(!is_uv_mutator_cmdline("uvx unifi-network-mcp@latest"));
+    assert!(is_uv_mutator_cmdline("uv sync"));
+    assert!(is_uv_mutator_cmdline("uv pip install numpy"));
+    assert!(is_uv_mutator_cmdline("/opt/homebrew/bin/uv --directory /tmp add requests"));
+    assert!(is_uv_mutator_cmdline("uv tool install ruff"));
+    assert!(is_uv_mutator_cmdline("uv cache prune --ci"));
+
+    // 2. Parallel package_caches collection with DirSizeCache in a hermetic home dir
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("fake_home");
+    let state_dir = tmp.path().join("state");
+
+    let uv_archive = home.join(".cache/uv/archive-v0/mcp123/bin");
+    let npm_dir = home.join(".npm/_cacache");
+    let pip_dir = home.join(".cache/pip");
+    let cargo_dir = home.join(".cargo/registry/cache");
+    let brew_dir = home.join("Library/Caches/Homebrew");
+    let shipit_dir = home.join("Library/Caches/com.example.App.ShipIt");
+    for d in [
+        &uv_archive,
+        &npm_dir,
+        &pip_dir,
+        &cargo_dir,
+        &brew_dir,
+        &shipit_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("cache.blob"), vec![4u8; 1300 * 1024]).unwrap();
+    }
+
+    let cfg = PackageCachesCollectorConfig {
+        enabled: true,
+        action: CollectorAction::Prune,
+        idle_hours: 168,
+        native_prune_cooldown_hours: 1,
+        min_size_mib: 1,
+        targets: vec![
+            "uv".into(),
+            "homebrew".into(),
+            "npm".into(),
+            "pip".into(),
+            "cargo_cache".into(),
+            "shipit_updaters".into(),
+        ],
+    };
+
+    // Simulate active "npm" process AND a read-only `uvx` MCP server holding an open file
+    // inside `~/.cache/uv/archive-v0/` plus `"uv"` in `running_comms`.
+    let mut proc_snap = idle_proc_snap();
+    proc_snap.running_comms.insert("npm".into());
+    proc_snap.running_comms.insert("uv".into());
+    let uv_open = std::fs::canonicalize(&uv_archive)
+        .unwrap_or(uv_archive.clone())
+        .join("cache.blob");
+    proc_snap.proc_active_paths.push(uv_open.clone());
+    proc_snap
+        .proc_path_comms
+        .push((uv_open, "python3".into()));
+
+    let cold_now = Utc::now() + Duration::days(10);
+    let cache = DirSizeCache::open(&state_dir).unwrap();
+
+    // Run 1 (populates DirSizeCache in parallel across all 6 targets)
+    let mut id1 = 1usize;
+    let r1 = package_caches::collect_with_cache_in_home(
+        &cfg,
+        &home,
+        cold_now,
+        &proc_snap,
+        Some(&cache),
+        &mut id1,
+    );
+    assert!(r1.ok);
+    assert_eq!(r1.items.len(), 6, "unexpected items: {:?}", r1.items);
+    let kinds1: Vec<&str> = r1.items.iter().map(|i| i.kind.as_str()).collect();
+    assert_eq!(
+        kinds1,
+        vec![
+            "uv_cache",
+            "homebrew_cache",
+            "npm_cache",
+            "pip_cache",
+            "cargo_registry_cache",
+            "app_updater_cache"
+        ]
+    );
+    let ids1: Vec<&str> = r1.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        ids1,
+        vec![
+            "col_0001", "col_0002", "col_0003", "col_0004", "col_0005", "col_0006"
+        ]
+    );
+
+    // `npm` (RemoveDirChecked) MUST still be blocked by running_comms `"npm"`!
+    let npm_item = r1.items.iter().find(|i| i.kind == "npm_cache").unwrap();
+    assert!(!npm_item.eligible);
+    assert!(
+        npm_item
+            .block_reasons
+            .iter()
+            .any(|b| b.contains("active tool process"))
+    );
+
+    // `pip`, `cargo_registry_cache`, `homebrew_cache`, and `app_updater_cache` are eligible.
+    for kind in [
+        "homebrew_cache",
+        "pip_cache",
+        "cargo_registry_cache",
+        "app_updater_cache",
+    ] {
+        let item = r1.items.iter().find(|i| i.kind == kind).unwrap();
+        assert!(
+            item.eligible,
+            "expected {} to be eligible, blocks: {:?}",
+            kind, item.block_reasons
+        );
+    }
+
+    // `uv` MUST NOT be blocked by `running_comms: "uv"` or open FD in `archive-v0/`!
+    let uv_item = r1.items.iter().find(|i| i.kind == "uv_cache").unwrap();
+    assert!(
+        !uv_item
+            .block_reasons
+            .iter()
+            .any(|b| b.contains("os_process") || b.contains("active tool process")),
+        "uv should ignore archive-v0 uvx FD and raw running_comms, got: {:?}",
+        uv_item.block_reasons
+    );
+    if !is_uv_mutator_active() {
+        assert!(
+            uv_item.eligible,
+            "uv should be eligible when no mutating uv command is active, blocks: {:?}",
+            uv_item.block_reasons
+        );
+    }
+
+    // Run 2: all 6 cold caches hit DirSizeCache and produce identical deterministic IDs/sizes!
+    let (hits_before, misses_before) = cache.stats();
+    let mut id2 = 1usize;
+    let r2 = package_caches::collect_with_cache_in_home(
+        &cfg,
+        &home,
+        cold_now + Duration::seconds(60),
+        &proc_snap,
+        Some(&cache),
+        &mut id2,
+    );
+    let (hits_after, misses_after) = cache.stats();
+    assert_eq!(
+        hits_after - hits_before,
+        6,
+        "all 6 cold package caches should hit DirSizeCache on Run 2"
+    );
+    assert_eq!(misses_after, misses_before);
+    for (a, b) in r1.items.iter().zip(r2.items.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.size_bytes, b.size_bytes);
+    }
 }

@@ -67,6 +67,8 @@ pub enum CollectorAction {
     Prune,
 }
 
+pub use crate::collectors::fs_health::FsHealthCollectorConfig;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollectorsConfig {
     #[serde(default)]
@@ -85,6 +87,8 @@ pub struct CollectorsConfig {
     pub dedup: DedupCollectorConfig,
     #[serde(default)]
     pub system_junk: SystemJunkCollectorConfig,
+    #[serde(default)]
+    pub fs_health: FsHealthCollectorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -884,6 +888,9 @@ impl Policy {
             *p = expand_tilde(p);
         }
         if let Some(ref mut p) = self.collectors.containers.root_df_json_path {
+            *p = expand_tilde(p);
+        }
+        if let Some(ref mut p) = self.collectors.fs_health.btrfs_health_json_path {
             *p = expand_tilde(p);
         }
         for d in &mut self.collectors.dedup.dirs {

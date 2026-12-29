@@ -11,9 +11,12 @@ use crate::detectors::{ActivityState, DetectorHealth, DetectorVerdict, aggregate
 use crate::error::Result;
 use crate::fs::volume::{VolumeStatus, inspect_volume};
 use crate::fs::{
-    DirStats, FileIdentity, is_hard_denied_path, measure_directory, sanitize_basename,
+    DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, DirStats,
+    FileIdentity, git_worktree_mtimes, is_hard_denied_path, measure_directory_cached,
+    sanitize_basename,
 };
 use chrono::{DateTime, Utc};
+use jwalk::rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -102,7 +105,6 @@ pub fn build_plan_with_profile(
 
     let mut roots_summary = Vec::new();
     let mut candidates = Vec::new();
-    let mut next_id = 1usize;
 
     for (rname, rcfg) in &policy.roots {
         let vol = &volumes[&rcfg.volume];
@@ -170,7 +172,6 @@ pub fn build_plan_with_profile(
             &lease_store,
             &ext_queues,
             dir_cache.as_ref(),
-            &mut next_id,
         )?;
 
         let total_candidate_bytes: u64 = root_cands.iter().map(|c| c.stats.total_bytes).sum();
@@ -204,13 +205,18 @@ pub fn build_plan_with_profile(
         candidates.extend(root_cands);
     }
 
-    // Sort deterministically: largest first within each root.
+    // Sort deterministically: largest first, then path asc, then class asc, and assign
+    // deterministic sequential candidate IDs (`cand_0001..`) AFTER parallel scanning.
     candidates.sort_by(|a, b| {
         b.stats
             .total_bytes
             .cmp(&a.stats.total_bytes)
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.class.cmp(&b.class))
     });
+    for (idx, cand) in candidates.iter_mut().enumerate() {
+        cand.id = format!("cand_{:04}", idx + 1);
+    }
 
     // Run opt-in tool-native system collectors in parallel (100% read-only during planning).
     let collectors =
@@ -284,13 +290,11 @@ fn scan_root(
     proc_snap: &ProcessSnapshot,
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
-    dir_cache: Option<&crate::fs::DirSizeCache>,
-    next_id: &mut usize,
+    dir_cache: Option<&DirSizeCache>,
 ) -> Result<Vec<Candidate>> {
-    let mut out = Vec::new();
     let entries = match std::fs::read_dir(&rcfg.path) {
         Ok(e) => e,
-        Err(_) => return Ok(out),
+        Err(_) => return Ok(Vec::new()),
     };
 
     let queue_min_idle = ext_queues.min_idle_hours_for_root(root_name);
@@ -327,24 +331,25 @@ fn scan_root(
         }
     }
 
-    for (proj_dir, dir_name) in scan_dirs {
-        if dir_name == policy.quarantine.dir_name || is_hard_denied_path(&proj_dir) {
-            continue;
+    let scan_one = |(proj_dir, dir_name): &(PathBuf, String)| -> Result<Vec<Candidate>> {
+        let mut out = Vec::new();
+        if dir_name == &policy.quarantine.dir_name || is_hard_denied_path(proj_dir) {
+            return Ok(out);
         }
-        if !rcfg.opt_in_subdirs.is_empty() && !rcfg.opt_in_subdirs.iter().any(|o| o == &dir_name) {
-            continue;
+        if !rcfg.opt_in_subdirs.is_empty() && !rcfg.opt_in_subdirs.iter().any(|o| o == dir_name) {
+            return Ok(out);
         }
 
         let proj_cfg = if rcfg.allow_project_config {
-            ProjectConfig::load_optional(&proj_dir).ok().flatten()
+            ProjectConfig::load_optional(proj_dir).ok().flatten()
         } else {
             None
         };
         let eff = ProjectConfig::tighten(proj_cfg.as_ref(), &rcfg.protect, &rcfg.classes)?;
 
         // If the entire project dir is protected by host/project glob, skip it.
-        if eff.protect_globs.is_match(&dir_name) {
-            continue;
+        if eff.protect_globs.is_match(dir_name) {
+            return Ok(out);
         }
 
         let is_linked_wt = rcfg.kind == RootKind::Worktrees || proj_dir.join(".git").is_file();
@@ -357,10 +362,10 @@ fn scan_root(
         };
 
         let mut discovered_any = false;
-        let cache_dirs = find_verified_build_caches(&proj_dir, expected_dev);
+        let cache_dirs = find_verified_build_caches(proj_dir, expected_dev);
         for cache_path in cache_dirs {
             let rel = cache_path
-                .strip_prefix(&proj_dir)
+                .strip_prefix(proj_dir)
                 .unwrap_or(&cache_path)
                 .to_string_lossy();
             if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(&cache_path) {
@@ -381,11 +386,10 @@ fn scan_root(
             };
 
             if let Ok(cand) = evaluate_candidate(
-                next_id,
                 root_name,
                 &rcfg.volume,
                 &cache_path,
-                &proj_dir,
+                proj_dir,
                 cache_class,
                 expected_dev,
                 now,
@@ -399,6 +403,8 @@ fn scan_root(
                 proc_snap,
                 lease_store,
                 ext_queues,
+                dir_cache,
+                None,
             ) {
                 out.push(cand);
             }
@@ -408,9 +414,9 @@ fn scan_root(
         // .claude/worktrees, *-worktrees, *_worktrees) inside normal project roots!
         let mut discovered_pools: Vec<PathBuf> = Vec::new();
         if !is_linked_wt {
-            for pool_dir in find_repo_worktree_pools(&proj_dir, expected_dev) {
+            for pool_dir in find_repo_worktree_pools(proj_dir, expected_dev) {
                 let rel_pool = pool_dir
-                    .strip_prefix(&proj_dir)
+                    .strip_prefix(proj_dir)
                     .unwrap_or(&pool_dir)
                     .to_string_lossy();
                 if eff.protect_globs.is_match(rel_pool.as_ref()) || is_hard_denied_path(&pool_dir) {
@@ -429,140 +435,171 @@ fn scan_root(
                     ClassAction::Report
                 };
 
-                let mut pool_captured_bytes = 0u64;
+                let mut wt_dirs: Vec<PathBuf> = Vec::new();
                 if let Ok(wt_entries) = std::fs::read_dir(&pool_dir) {
                     for wte in wt_entries.flatten() {
                         let wt_dir = wte.path();
-                        if !is_same_dev_dir(&wt_dir, expected_dev) || is_hard_denied_path(&wt_dir) {
-                            continue;
-                        }
-                        let mut wt_cache_bytes = 0u64;
-                        for wt_cache in find_verified_build_caches(&wt_dir, expected_dev) {
-                            discovered_any = true;
-                            let cp = rcfg.classes.get(&ArtifactClass::WorktreeDehydrate);
-                            let enabled = cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
-                            let req_idle = cp
-                                .map(|c| c.idle_hours)
-                                .unwrap_or(24)
-                                .max(queue_min_idle);
-                            let action = if enabled {
-                                cp.map(|c| c.action).unwrap_or(ClassAction::Report)
-                            } else {
-                                ClassAction::Report
-                            };
-                            if let Ok(cand) = evaluate_candidate(
-                                next_id,
-                                root_name,
-                                &rcfg.volume,
-                                &wt_cache,
-                                &wt_dir,
-                                ArtifactClass::WorktreeDehydrate,
-                                expected_dev,
-                                now,
-                                req_idle,
-                                action,
-                                enabled,
-                                false,
-                                rcfg.require_lease,
-                                false,
-                                t3_snap,
-                                proc_snap,
-                                lease_store,
-                                ext_queues,
-                            ) {
-                                wt_cache_bytes = wt_cache_bytes.saturating_add(cand.stats.total_bytes);
-                                pool_captured_bytes = pool_captured_bytes.saturating_add(cand.stats.total_bytes);
-                                out.push(cand);
-                            }
-                        }
-
-                        // Always inspect each individual worktree directory in the pool:
-                        // even if an inner cache matched, a stale 14-15 GiB `.codex-worktrees/<wt>`
-                        // checkout must never hide behind a tiny `.pytest_cache`!
-                        if let Ok(wt_stats) = crate::fs::measure_directory_cached(
-                            dir_cache,
-                            &wt_dir,
-                            expected_dev,
-                            now.timestamp(),
-                            crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                            crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
-                        ) {
-                            let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
-                            if residual >= unknown_threshold_bytes {
-                                discovered_any = true;
-                                pool_captured_bytes = pool_captured_bytes.saturating_add(residual);
-                                if wt_dir.join(".git").is_file() {
-                                    // Evaluate FULL Git + T3 + process safety gates so review mode
-                                    // immediately shows which repo-local AI worktrees are clean+pushed vs dirty/unpushed!
-                                    if let Ok(mut cand) = evaluate_candidate(
-                                        next_id,
-                                        root_name,
-                                        &rcfg.volume,
-                                        &wt_dir,
-                                        &wt_dir,
-                                        ArtifactClass::WorktreePrune,
-                                        expected_dev,
-                                        now,
-                                        wt_prune_idle,
-                                        wt_prune_action,
-                                        wt_prune_enabled,
-                                        true,
-                                        rcfg.require_lease,
-                                        false,
-                                        t3_snap,
-                                        proc_snap,
-                                        lease_store,
-                                        ext_queues,
-                                    ) {
-                                        // Subtract already-emitted inner caches so totals are strictly additive.
-                                        cand.stats.total_bytes = residual;
-                                        out.push(cand);
-                                    }
-                                } else if let Ok(identity) = FileIdentity::capture(&wt_dir) {
-                                    let id = format!("cand_{:04}", *next_id);
-                                    *next_id += 1;
-                                    let idle_hours =
-                                        ((now.timestamp() - wt_stats.newest_mtime_secs).max(0) as f64)
-                                            / 3600.0;
-                                    let mut adj_stats = wt_stats;
-                                    adj_stats.total_bytes = residual;
-                                    out.push(Candidate {
-                                        id,
-                                        root: root_name.to_string(),
-                                        volume: rcfg.volume.clone(),
-                                        path: wt_dir.clone(),
-                                        sanitized_name: sanitize_basename(&wt_dir),
-                                        class: ArtifactClass::UnknownLarge,
-                                        identity,
-                                        stats: adj_stats,
-                                        idle_hours,
-                                        required_idle_hours: u64::MAX,
-                                        intended_action: ClassAction::Report,
-                                        eligible: false,
-                                        verdicts: Vec::new(),
-                                        block_reasons: vec![
-                                            "repo-local agent worktree dir (report/review-only; verify before removing)".into(),
-                                        ],
-                                    });
-                                }
-                            }
+                        if is_same_dev_dir(&wt_dir, expected_dev) && !is_hard_denied_path(&wt_dir) {
+                            wt_dirs.push(wt_dir);
                         }
                     }
                 }
+
+                let eval_wt = |wt_dir: &PathBuf| -> (Vec<Candidate>, u64, bool) {
+                    let mut local_cands = Vec::new();
+                    let mut wt_cache_bytes = 0u64;
+                    let mut local_captured = 0u64;
+                    let mut local_discovered = false;
+
+                    for wt_cache in find_verified_build_caches(wt_dir, expected_dev) {
+                        local_discovered = true;
+                        let cp = rcfg.classes.get(&ArtifactClass::WorktreeDehydrate);
+                        let enabled =
+                            cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
+                        let req_idle = cp
+                            .map(|c| c.idle_hours)
+                            .unwrap_or(24)
+                            .max(queue_min_idle);
+                        let action = if enabled {
+                            cp.map(|c| c.action).unwrap_or(ClassAction::Report)
+                        } else {
+                            ClassAction::Report
+                        };
+                        if let Ok(cand) = evaluate_candidate(
+                            root_name,
+                            &rcfg.volume,
+                            &wt_cache,
+                            wt_dir,
+                            ArtifactClass::WorktreeDehydrate,
+                            expected_dev,
+                            now,
+                            req_idle,
+                            action,
+                            enabled,
+                            false,
+                            rcfg.require_lease,
+                            false,
+                            t3_snap,
+                            proc_snap,
+                            lease_store,
+                            ext_queues,
+                            dir_cache,
+                            None,
+                        ) {
+                            wt_cache_bytes =
+                                wt_cache_bytes.saturating_add(cand.stats.total_bytes);
+                            local_captured =
+                                local_captured.saturating_add(cand.stats.total_bytes);
+                            local_cands.push(cand);
+                        }
+                    }
+
+                    // Always inspect each individual worktree directory in the pool:
+                    // even if an inner cache matched, a stale 14-15 GiB `.codex-worktrees/<wt>`
+                    // checkout must never hide behind a tiny `.pytest_cache`!
+                    if let Ok(wt_stats) = measure_directory_cached(
+                        dir_cache,
+                        wt_dir,
+                        expected_dev,
+                        now.timestamp(),
+                        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                        DEFAULT_DIR_CACHE_TTL_SECS,
+                    ) {
+                        let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
+                        if residual >= unknown_threshold_bytes {
+                            local_discovered = true;
+                            local_captured = local_captured.saturating_add(residual);
+                            if wt_dir.join(".git").is_file() {
+                                // Pass `Some(wt_stats)` so `evaluate_candidate` NEVER re-walks
+                                // this worktree directory a second time!
+                                if let Ok(mut cand) = evaluate_candidate(
+                                    root_name,
+                                    &rcfg.volume,
+                                    wt_dir,
+                                    wt_dir,
+                                    ArtifactClass::WorktreePrune,
+                                    expected_dev,
+                                    now,
+                                    wt_prune_idle,
+                                    wt_prune_action,
+                                    wt_prune_enabled,
+                                    true,
+                                    rcfg.require_lease,
+                                    false,
+                                    t3_snap,
+                                    proc_snap,
+                                    lease_store,
+                                    ext_queues,
+                                    dir_cache,
+                                    Some(wt_stats),
+                                ) {
+                                    // Subtract already-emitted inner caches so totals are strictly additive.
+                                    cand.stats.total_bytes = residual;
+                                    local_cands.push(cand);
+                                }
+                            } else if let Ok(identity) = FileIdentity::capture(wt_dir) {
+                                let idle_hours =
+                                    ((now.timestamp() - wt_stats.newest_mtime_secs).max(0) as f64)
+                                        / 3600.0;
+                                let mut adj_stats = wt_stats;
+                                adj_stats.total_bytes = residual;
+                                local_cands.push(Candidate {
+                                    id: String::new(),
+                                    root: root_name.to_string(),
+                                    volume: rcfg.volume.clone(),
+                                    path: wt_dir.clone(),
+                                    sanitized_name: sanitize_basename(wt_dir),
+                                    class: ArtifactClass::UnknownLarge,
+                                    identity,
+                                    stats: adj_stats,
+                                    idle_hours,
+                                    required_idle_hours: u64::MAX,
+                                    intended_action: ClassAction::Report,
+                                    eligible: false,
+                                    verdicts: Vec::new(),
+                                    block_reasons: vec![
+                                        "repo-local agent worktree dir (report/review-only; verify before removing)".into(),
+                                    ],
+                                });
+                            }
+                        }
+                    }
+
+                    (local_cands, local_captured, local_discovered)
+                };
+
+                let wt_results: Vec<(Vec<Candidate>, u64, bool)> = if wt_dirs.len() > 1 {
+                    wt_dirs.par_iter().map(eval_wt).collect()
+                } else {
+                    wt_dirs.iter().map(eval_wt).collect()
+                };
+
+                let mut pool_captured_bytes = 0u64;
+                for (cands, captured, disc) in wt_results {
+                    out.extend(cands);
+                    pool_captured_bytes = pool_captured_bytes.saturating_add(captured);
+                    discovered_any |= disc;
+                }
+
                 // If the pool as a whole still holds >= unknown_large_mib of unaccounted smaller
                 // worktrees (e.g. many 200 MiB worktrees adding up to >1 GiB), surface the pool.
                 if pool_captured_bytes == 0
-                    && let Ok(stats) = measure_directory(&pool_dir, expected_dev)
+                    && let Ok(stats) = measure_directory_cached(
+                        dir_cache,
+                        &pool_dir,
+                        expected_dev,
+                        now.timestamp(),
+                        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                        DEFAULT_DIR_CACHE_TTL_SECS,
+                    )
                     && stats.total_bytes >= unknown_threshold_bytes
                     && let Ok(identity) = FileIdentity::capture(&pool_dir)
                 {
                     discovered_any = true;
-                    let id = format!("cand_{:04}", *next_id);
-                    *next_id += 1;
                     let idle_hours =
                         ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
                     out.push(Candidate {
-                        id,
+                        id: String::new(),
                         root: root_name.to_string(),
                         volume: rcfg.volume.clone(),
                         path: pool_dir.clone(),
@@ -588,7 +625,7 @@ fn scan_root(
             && sim_cp.enabled
         {
             let mut sim_matches = find_declared_sim_outputs(
-                &proj_dir,
+                proj_dir,
                 expected_dev,
                 &sim_cp.patterns,
                 &eff.sim_rules,
@@ -604,7 +641,7 @@ fn scan_root(
                     continue; // Newest keep_last runs are strictly preserved.
                 }
                 let rel = sim_path
-                    .strip_prefix(&proj_dir)
+                    .strip_prefix(proj_dir)
                     .unwrap_or(&sim_path)
                     .to_string_lossy();
                 if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(&sim_path) {
@@ -616,11 +653,10 @@ fn scan_root(
                 discovered_any = true;
                 let req_idle = sim_cp.idle_hours.max(queue_min_idle);
                 if let Ok(cand) = evaluate_candidate(
-                    next_id,
                     root_name,
                     &rcfg.volume,
                     &sim_path,
-                    &proj_dir,
+                    proj_dir,
                     ArtifactClass::SimOutput,
                     expected_dev,
                     now,
@@ -634,6 +670,8 @@ fn scan_root(
                     proc_snap,
                     lease_store,
                     ext_queues,
+                    dir_cache,
+                    None,
                 ) {
                     out.push(cand);
                 }
@@ -648,11 +686,10 @@ fn scan_root(
             discovered_any = true;
             let req_idle = wt_cp.idle_hours.max(queue_min_idle);
             if let Ok(cand) = evaluate_candidate(
-                next_id,
                 root_name,
                 &rcfg.volume,
-                &proj_dir,
-                &proj_dir,
+                proj_dir,
+                proj_dir,
                 ArtifactClass::WorktreePrune,
                 expected_dev,
                 now,
@@ -666,6 +703,8 @@ fn scan_root(
                 proc_snap,
                 lease_store,
                 ext_queues,
+                dir_cache,
+                None,
             ) {
                 out.push(cand);
             }
@@ -673,26 +712,24 @@ fn scan_root(
 
         // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
         if !discovered_any {
-            if let Ok(stats) = crate::fs::measure_directory_cached(
+            if let Ok(stats) = measure_directory_cached(
                 dir_cache,
-                &proj_dir,
+                proj_dir,
                 expected_dev,
                 now.timestamp(),
-                crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
+                DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                DEFAULT_DIR_CACHE_TTL_SECS,
             )
                 && stats.total_bytes >= unknown_threshold_bytes
-                && let Ok(identity) = FileIdentity::capture(&proj_dir)
+                && let Ok(identity) = FileIdentity::capture(proj_dir)
             {
-                let id = format!("cand_{:04}", *next_id);
-                *next_id += 1;
                 let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
                 out.push(Candidate {
-                    id,
+                    id: String::new(),
                     root: root_name.to_string(),
                     volume: rcfg.volume.clone(),
                     path: proj_dir.clone(),
-                    sanitized_name: sanitize_basename(&proj_dir),
+                    sanitized_name: sanitize_basename(proj_dir),
                     class: ArtifactClass::UnknownLarge,
                     identity,
                     stats,
@@ -707,7 +744,7 @@ fn scan_root(
                 });
             }
         } else if !is_linked_wt
-            && let Ok(sub_rd) = std::fs::read_dir(&proj_dir)
+            && let Ok(sub_rd) = std::fs::read_dir(proj_dir)
         {
             // Even when a project had a tiny `.pytest_cache` or `node_modules` discovered,
             // never hide multi-GB non-cache subdirectories (e.g. `hardware/`, `artifacts/`,
@@ -715,9 +752,10 @@ fn scan_root(
             // with zero double-counting!
             let already_emitted: Vec<PathBuf> = out
                 .iter()
-                .filter(|c| c.path.starts_with(&proj_dir))
+                .filter(|c| c.path.starts_with(proj_dir))
                 .map(|c| c.path.clone())
                 .collect();
+            let mut sub_candidates: Vec<PathBuf> = Vec::new();
             for entry in sub_rd.flatten() {
                 let child = entry.path();
                 if !is_same_dev_dir(&child, expected_dev) || is_hard_denied_path(&child) {
@@ -740,51 +778,74 @@ fn scan_root(
                 {
                     continue;
                 }
-                if let Ok(stats) = crate::fs::measure_directory_cached(
+                sub_candidates.push(child);
+            }
+
+            let inspect_sub = |child: &PathBuf| -> Option<Candidate> {
+                let stats = measure_directory_cached(
                     dir_cache,
-                    &child,
+                    child,
                     expected_dev,
                     now.timestamp(),
-                    crate::fs::DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                    crate::fs::DEFAULT_DIR_CACHE_TTL_SECS,
+                    DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                    DEFAULT_DIR_CACHE_TTL_SECS,
                 )
-                    && stats.total_bytes >= unknown_threshold_bytes
-                    && let Ok(identity) = FileIdentity::capture(&child)
-                {
-                    let id = format!("cand_{:04}", *next_id);
-                    *next_id += 1;
-                    let idle_hours =
-                        ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-                    out.push(Candidate {
-                        id,
-                        root: root_name.to_string(),
-                        volume: rcfg.volume.clone(),
-                        path: child.clone(),
-                        sanitized_name: sanitize_basename(&child),
-                        class: ArtifactClass::UnknownLarge,
-                        identity,
-                        stats,
-                        idle_hours,
-                        required_idle_hours: u64::MAX,
-                        intended_action: ClassAction::Report,
-                        eligible: false,
-                        verdicts: Vec::new(),
-                        block_reasons: vec![
-                            "unclassified large project subdir (report/advise-only; never auto-cleaned)"
-                                .into(),
-                        ],
-                    });
+                .ok()?;
+                if stats.total_bytes < unknown_threshold_bytes {
+                    return None;
                 }
-            }
-        }
-    }
+                let identity = FileIdentity::capture(child).ok()?;
+                let idle_hours =
+                    ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                Some(Candidate {
+                    id: String::new(),
+                    root: root_name.to_string(),
+                    volume: rcfg.volume.clone(),
+                    path: child.clone(),
+                    sanitized_name: sanitize_basename(child),
+                    class: ArtifactClass::UnknownLarge,
+                    identity,
+                    stats,
+                    idle_hours,
+                    required_idle_hours: u64::MAX,
+                    intended_action: ClassAction::Report,
+                    eligible: false,
+                    verdicts: Vec::new(),
+                    block_reasons: vec![
+                        "unclassified large project subdir (report/advise-only; never auto-cleaned)"
+                            .into(),
+                    ],
+                })
+            };
 
-    Ok(out)
+            let sub_out: Vec<Candidate> = if sub_candidates.len() > 1 {
+                sub_candidates.par_iter().filter_map(inspect_sub).collect()
+            } else {
+                sub_candidates.iter().filter_map(inspect_sub).collect()
+            };
+            out.extend(sub_out);
+        }
+
+        Ok(out)
+    };
+
+    let per_dir: Vec<Vec<Candidate>> = if scan_dirs.len() > 1 {
+        scan_dirs
+            .par_iter()
+            .map(scan_one)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        scan_dirs
+            .iter()
+            .map(scan_one)
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    Ok(per_dir.into_iter().flatten().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
-    next_id: &mut usize,
     root_name: &str,
     volume_name: &str,
     target_path: &Path,
@@ -802,11 +863,24 @@ fn evaluate_candidate(
     proc_snap: &ProcessSnapshot,
     lease_store: &LeaseStore,
     ext_queues: &ExternalQueuesSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    precomputed_stats: Option<DirStats>,
 ) -> Result<Candidate> {
     let identity = FileIdentity::capture(target_path)?;
-    let stats = measure_directory(target_path, expected_dev)?;
+    let stats = match precomputed_stats {
+        Some(s) => s,
+        None => measure_directory_cached(
+            dir_cache,
+            target_path,
+            expected_dev,
+            now.timestamp(),
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+        )?,
+    };
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
 
+    // SAFETY INVARIANT: Live process, T3, lease, and external-queue detectors are NEVER cached.
     let mut verdicts = vec![
         t3_snap.check_path(target_path, is_worktree_removal),
         proc_snap.check_path(target_path),
@@ -815,7 +889,47 @@ fn evaluate_candidate(
     ];
 
     if is_worktree_removal {
-        verdicts.push(git::verdict_for_worktree_prune(parent_project));
+        let is_cold = idle_hours >= (DEFAULT_DIR_CACHE_COLD_IDLE_SECS as f64 / 3600.0);
+        let cached_git = if is_cold {
+            dir_cache.and_then(|dc| {
+                let (top_m, idx_m, head_m, packed_m) = git_worktree_mtimes(parent_project)?;
+                dc.get_git_verdict(
+                    parent_project,
+                    top_m,
+                    idx_m,
+                    head_m,
+                    packed_m,
+                    now.timestamp(),
+                    DEFAULT_DIR_CACHE_TTL_SECS,
+                    true,
+                )
+            })
+        } else {
+            None
+        };
+        let git_verdict = match cached_git {
+            Some(v) => v,
+            None => {
+                let v = git::verdict_for_worktree_prune(parent_project);
+                if is_cold
+                    && let Some(dc) = dir_cache
+                    && let Some((top_m, idx_m, head_m, packed_m)) =
+                        git_worktree_mtimes(parent_project)
+                {
+                    dc.put_git_verdict(
+                        parent_project,
+                        top_m,
+                        idx_m,
+                        head_m,
+                        packed_m,
+                        now.timestamp(),
+                        &v,
+                    );
+                }
+                v
+            }
+        };
+        verdicts.push(git_verdict);
     } else {
         verdicts.push(git::verdict_for_cache_dehydration(parent_project));
     }
@@ -854,11 +968,8 @@ fn evaluate_candidate(
         && idle_hours >= required_idle_hours as f64
         && (stats.file_count > 0 || stats.total_bytes > 0);
 
-    let id = format!("cand_{:04}", *next_id);
-    *next_id += 1;
-
     Ok(Candidate {
-        id,
+        id: String::new(),
         root: root_name.to_string(),
         volume: volume_name.to_string(),
         path: target_path.to_path_buf(),
@@ -1111,8 +1222,10 @@ fn find_declared_sim_outputs(
     };
 
     // Match depth 1..=2 subdirectories inside proj_dir without following symlinks.
+    // Run serially because `scan_root` already parallelizes across projects via Rayon.
     let mut matches = Vec::new();
     for entry in jwalk::WalkDir::new(proj_dir)
+        .parallelism(jwalk::Parallelism::Serial)
         .max_depth(2)
         .min_depth(1)
         .follow_links(false)

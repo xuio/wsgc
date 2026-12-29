@@ -113,7 +113,7 @@ in
           Nice = 10;
           IOSchedulingClass = "idle";
           CPUQuota = "25%";
-          MemoryMax = "768M";
+          MemoryMax = "1G";
           NoNewPrivileges = true;
           PrivateTmp = !(cfg.settings.collectors.tmp_scratch.enabled or false);
         };

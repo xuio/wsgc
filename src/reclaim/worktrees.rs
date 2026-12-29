@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::fs::{is_hard_denied_path, measure_directory, sanitize_basename};
 use crate::planner::explain::format_bytes;
 use chrono::{DateTime, Utc};
+use jwalk::rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -47,6 +48,8 @@ pub struct WorktreeAuditItem {
     pub size_bytes: u64,
     pub idle_hours: f64,
     pub disposition: WorktreeDisposition,
+    #[serde(default)]
+    pub safe_ignored_count: usize,
     pub reasons: Vec<String>,
     pub suggested_command: Option<String>,
     pub bundle_backup_command: Option<String>,
@@ -144,20 +147,37 @@ fn audit_worktrees_with_git_threshold(
         }
     }
 
-    let mut items = Vec::with_capacity(discovered.len());
-    for wt in discovered {
-        if let Some(item) = classify_worktree(
-            policy,
-            &wt,
-            now,
-            &t3_snap,
-            &proc_snap,
-            &lease_store,
-            &ext_queues,
-        ) {
-            items.push(item);
-        }
-    }
+    let mut items: Vec<WorktreeAuditItem> = if discovered.len() <= 1 {
+        discovered
+            .iter()
+            .filter_map(|wt| {
+                classify_worktree(
+                    policy,
+                    wt,
+                    now,
+                    &t3_snap,
+                    &proc_snap,
+                    &lease_store,
+                    &ext_queues,
+                )
+            })
+            .collect()
+    } else {
+        discovered
+            .par_iter()
+            .filter_map(|wt| {
+                classify_worktree(
+                    policy,
+                    wt,
+                    now,
+                    &t3_snap,
+                    &proc_snap,
+                    &lease_store,
+                    &ext_queues,
+                )
+            })
+            .collect()
+    };
 
     items.sort_by(|a, b| {
         b.size_bytes
@@ -429,6 +449,7 @@ fn classify_worktree(
             size_bytes: stats.total_bytes,
             idle_hours,
             disposition: WorktreeDisposition::ActiveProtected,
+            safe_ignored_count: git_info.safe_ignored_count,
             reasons: active_reasons,
             suggested_command: None,
             bundle_backup_command: None,
@@ -479,6 +500,7 @@ fn classify_worktree(
             size_bytes: stats.total_bytes,
             idle_hours,
             disposition: WorktreeDisposition::DirtyOrRisky,
+            safe_ignored_count: git_info.safe_ignored_count,
             reasons: dirty_reasons,
             suggested_command: None,
             bundle_backup_command: None,
@@ -497,6 +519,20 @@ fn classify_worktree(
             "clean working tree ({}); HEAD reachable from a remote tracking ref",
             git_info.branch.as_deref().unwrap_or("detached HEAD")
         )];
+        if git_info.safe_ignored_count > 0 {
+            if git_info.safe_ignored_examples.is_empty() {
+                reasons.push(format!(
+                    "+{} regenerable ignored cache(s)",
+                    git_info.safe_ignored_count
+                ));
+            } else {
+                reasons.push(format!(
+                    "+{} regenerable ignored cache(s): {}",
+                    git_info.safe_ignored_count,
+                    git_info.safe_ignored_examples.join(", ")
+                ));
+            }
+        }
         if git_info.stash_count > 0 {
             reasons.push(format!(
                 "note: repo has {} stash entry/entries (preserved in main .git)",
@@ -512,6 +548,7 @@ fn classify_worktree(
             size_bytes: stats.total_bytes,
             idle_hours,
             disposition: WorktreeDisposition::CleanPushed,
+            safe_ignored_count: git_info.safe_ignored_count,
             reasons,
             suggested_command: Some(remove_cmd),
             bundle_backup_command: None,
@@ -547,6 +584,20 @@ fn classify_worktree(
             "clean working tree on local-only branch '{}'; git worktree remove preserves the branch ref in .git",
             branch_name
         )];
+        if git_info.safe_ignored_count > 0 {
+            if git_info.safe_ignored_examples.is_empty() {
+                reasons.push(format!(
+                    "+{} regenerable ignored cache(s)",
+                    git_info.safe_ignored_count
+                ));
+            } else {
+                reasons.push(format!(
+                    "+{} regenerable ignored cache(s): {}",
+                    git_info.safe_ignored_count,
+                    git_info.safe_ignored_examples.join(", ")
+                ));
+            }
+        }
         if git_info.stash_count > 0 {
             reasons.push(format!(
                 "note: repo has {} stash entry/entries (preserved in main .git)",
@@ -562,6 +613,7 @@ fn classify_worktree(
             size_bytes: stats.total_bytes,
             idle_hours,
             disposition: WorktreeDisposition::CleanLocalOnly,
+            safe_ignored_count: git_info.safe_ignored_count,
             reasons,
             suggested_command: Some(remove_cmd),
             bundle_backup_command: Some(bundle_cmd),
@@ -578,6 +630,7 @@ fn classify_worktree(
         size_bytes: stats.total_bytes,
         idle_hours,
         disposition: WorktreeDisposition::DirtyOrRisky,
+        safe_ignored_count: git_info.safe_ignored_count,
         reasons: vec!["unclassified git worktree state (fail-closed)".into()],
         suggested_command: None,
         bundle_backup_command: None,
@@ -616,13 +669,19 @@ pub fn render_worktrees_audit(rep: &WorktreesAuditReport) -> String {
                 (None, true) => "(detached)",
                 (None, false) => "(unknown)",
             };
+            let safe_ignored_suffix = if item.safe_ignored_count > 0 {
+                format!("  safe_ignored={}", item.safe_ignored_count)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {:>10}  {:16}  {:15}  idle={:>6.1}h  branch={}  {}\n",
+                "  {:>10}  {:16}  {:15}  idle={:>6.1}h  branch={}{}  {}\n",
                 format_bytes(item.size_bytes),
                 item.disposition.as_str(),
                 item.pool_kind,
                 item.idle_hours,
                 branch_disp,
+                safe_ignored_suffix,
                 item.worktree_path.display()
             ));
             for r in &item.reasons {
