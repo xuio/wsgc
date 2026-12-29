@@ -233,15 +233,38 @@ fn scan_root(
     let queue_min_idle = ext_queues.min_idle_hours_for_root(root_name);
     let unknown_threshold_bytes = policy.unknown_large_mib * 1024 * 1024;
 
+    // Collect top-level project/worktree directories. For `RootKind::Worktrees`,
+    // support both flat `<root>/<wt>` and T3's nested `<root>/<project>/<wt>` layout.
+    let mut scan_dirs: Vec<(PathBuf, String)> = Vec::new();
     for entry in entries.flatten() {
-        let proj_dir = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&proj_dir) else {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
         if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
             continue;
         }
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if rcfg.kind == RootKind::Worktrees && !p.join(".git").exists() {
+            if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if let Ok(sm) = std::fs::symlink_metadata(&sp)
+                        && sm.is_dir()
+                        && !sm.file_type().is_symlink()
+                        && sm.dev() == expected_dev
+                    {
+                        let sname = format!("{}/{}", name, sub.file_name().to_string_lossy());
+                        scan_dirs.push((sp, sname));
+                    }
+                }
+            }
+        } else {
+            scan_dirs.push((p, name));
+        }
+    }
+
+    for (proj_dir, dir_name) in scan_dirs {
         if dir_name == policy.quarantine.dir_name || is_hard_denied_path(&proj_dir) {
             continue;
         }

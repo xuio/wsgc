@@ -8,9 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Hard-coded non-overridable path components that wsgc will NEVER delete or quarantine.
-const DENIED_COMPONENTS: &[&str] = &[
-    ".git", ".ssh", ".gnupg", ".aws", ".kube", ".t3", "secrets", "sops",
-];
+const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets", "sops"];
 
 /// Hard-coded prefixes that can never be declared as a managed cleanup root.
 const DENIED_ROOT_PREFIXES: &[&str] = &[
@@ -88,12 +86,15 @@ pub fn is_hard_denied_root(path: &Path) -> bool {
             "Library",
             ".ssh",
             ".gnupg",
-            ".t3",
+            ".t3/userdata",
         ] {
             let p = home_path.join(personal);
             if path == p || path.starts_with(&p) {
                 return true;
             }
+        }
+        if path == home_path.join(".t3") {
+            return true;
         }
     }
     false
@@ -101,6 +102,10 @@ pub fn is_hard_denied_root(path: &Path) -> bool {
 
 /// Returns true if a path contains any hard-denied directory/file name or sensitive extension.
 pub fn is_hard_denied_path(path: &Path) -> bool {
+    let lossy = path.to_string_lossy();
+    if lossy.contains("/.t3/userdata") || lossy.ends_with("/.t3/userdata") {
+        return true;
+    }
     for comp in path.components() {
         let name = comp.as_os_str().to_string_lossy();
         let lower = name.to_ascii_lowercase();

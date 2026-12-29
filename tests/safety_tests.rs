@@ -95,6 +95,12 @@ fn hard_denied_paths_and_direct_delete_of_sim_output_are_rejected() {
     assert!(is_hard_denied_path(Path::new("/tmp/repo/.env.local")));
     assert!(is_hard_denied_path(Path::new("/tmp/repo/prod-secret.json")));
     assert!(is_hard_denied_path(Path::new("/tmp/repo/server.key")));
+    assert!(is_hard_denied_path(Path::new(
+        "/home/user/.t3/userdata/statev2.sqlite"
+    )));
+    assert!(!is_hard_denied_path(Path::new(
+        "/home/user/.t3/worktrees/proj/wt/target"
+    )));
     assert!(!is_hard_denied_path(Path::new("/tmp/repo/target/debug")));
 
     let raw = r#"
