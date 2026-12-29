@@ -98,7 +98,16 @@ pub fn collect(
         };
         scanned_dirs += 1;
 
+        let mut tiny_idle_count = 0usize;
+        let mut tiny_idle_bytes = 0u64;
+
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                continue;
+            }
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if excludes.is_match(&name) || is_hard_denied_path(&p) {
@@ -114,11 +123,8 @@ pub fn collect(
             if meta.uid() != my_uid {
                 continue;
             }
-            if !meta.is_dir() && !meta.is_file() {
-                continue;
-            }
 
-            let (size_bytes, newest_mtime) = if meta.is_dir() {
+            let (size_bytes, newest_mtime) = if ft.is_dir() {
                 let Ok(stats) = measure_directory_serial(&p, expected_dev) else {
                     continue;
                 };
@@ -134,6 +140,11 @@ pub fn collect(
             };
 
             if size_bytes < min_bytes {
+                let age_h = ((now.timestamp() - newest_mtime).max(0) as f64) / 3600.0;
+                if age_h >= cfg.idle_hours as f64 {
+                    tiny_idle_count += 1;
+                    tiny_idle_bytes = tiny_idle_bytes.saturating_add(size_bytes.max(4096));
+                }
                 continue;
             }
 
@@ -158,7 +169,7 @@ pub fn collect(
             items.push(CollectorItem {
                 id: next_collector_id(next_id),
                 collector: "tmp_scratch".into(),
-                kind: if meta.is_dir() {
+                kind: if ft.is_dir() {
                     "tmp_dir".into()
                 } else {
                     "tmp_file".into()
@@ -179,6 +190,31 @@ pub fn collect(
                     expected_dev,
                 },
                 block_reasons: blocks,
+            });
+        }
+
+        // Surface inode-bomb temp directories (e.g. >10k stale `.tmp*` dirs in macOS $TMPDIR).
+        if tiny_idle_count >= 10_000 {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "tmp_scratch".into(),
+                kind: "tmp_inode_bloat".into(),
+                label: format!(
+                    "{}: {} stale small entries (>{}h idle, inode bloat)",
+                    short_tmp_prefix(dir),
+                    tiny_idle_count,
+                    cfg.idle_hours
+                ),
+                path: Some(resolved_dir.clone()),
+                size_bytes: tiny_idle_bytes,
+                reclaimable_bytes: tiny_idle_bytes,
+                idle_hours: Some(cfg.idle_hours as f64),
+                eligible: false,
+                action: crate::config::CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: bulk inode bloat; prune aged temp entries carefully".into(),
+                ],
             });
         }
     }

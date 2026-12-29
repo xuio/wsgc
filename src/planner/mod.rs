@@ -382,6 +382,7 @@ fn scan_root(
 
         // 1b. Universal repo-local AI worktree pool discovery (.codex-worktrees, .worktrees,
         // .claude/worktrees, *-worktrees, *_worktrees) inside normal project roots!
+        let mut discovered_pools: Vec<PathBuf> = Vec::new();
         if !is_linked_wt {
             for pool_dir in find_repo_worktree_pools(&proj_dir, expected_dev) {
                 let rel_pool = pool_dir
@@ -391,15 +392,28 @@ fn scan_root(
                 if eff.protect_globs.is_match(rel_pool.as_ref()) || is_hard_denied_path(&pool_dir) {
                     continue;
                 }
-                let mut pool_matched_caches = false;
+                discovered_pools.push(pool_dir.clone());
+                let wt_prune_cp = rcfg.classes.get(&ArtifactClass::WorktreePrune);
+                let wt_prune_enabled = wt_prune_cp.map(|c| c.enabled).unwrap_or(false);
+                let wt_prune_idle = wt_prune_cp
+                    .map(|c| c.idle_hours)
+                    .unwrap_or(336)
+                    .max(queue_min_idle);
+                let wt_prune_action = if wt_prune_enabled {
+                    wt_prune_cp.map(|c| c.action).unwrap_or(ClassAction::Report)
+                } else {
+                    ClassAction::Report
+                };
+
+                let mut pool_captured_bytes = 0u64;
                 if let Ok(wt_entries) = std::fs::read_dir(&pool_dir) {
                     for wte in wt_entries.flatten() {
                         let wt_dir = wte.path();
                         if !is_same_dev_dir(&wt_dir, expected_dev) || is_hard_denied_path(&wt_dir) {
                             continue;
                         }
+                        let mut wt_cache_bytes = 0u64;
                         for wt_cache in find_verified_build_caches(&wt_dir, expected_dev) {
-                            pool_matched_caches = true;
                             discovered_any = true;
                             let cp = rcfg.classes.get(&ArtifactClass::WorktreeDehydrate);
                             let enabled = cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
@@ -432,14 +446,81 @@ fn scan_root(
                                 lease_store,
                                 ext_queues,
                             ) {
+                                wt_cache_bytes = wt_cache_bytes.saturating_add(cand.stats.total_bytes);
+                                pool_captured_bytes = pool_captured_bytes.saturating_add(cand.stats.total_bytes);
                                 out.push(cand);
+                            }
+                        }
+
+                        // Always inspect each individual worktree directory in the pool:
+                        // even if an inner cache matched, a stale 14-15 GiB `.codex-worktrees/<wt>`
+                        // checkout must never hide behind a tiny `.pytest_cache`!
+                        if let Ok(wt_stats) = measure_directory(&wt_dir, expected_dev) {
+                            let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
+                            if residual >= unknown_threshold_bytes {
+                                discovered_any = true;
+                                pool_captured_bytes = pool_captured_bytes.saturating_add(residual);
+                                if wt_dir.join(".git").is_file() {
+                                    // Evaluate FULL Git + T3 + process safety gates so review mode
+                                    // immediately shows which repo-local AI worktrees are clean+pushed vs dirty/unpushed!
+                                    if let Ok(mut cand) = evaluate_candidate(
+                                        next_id,
+                                        root_name,
+                                        &rcfg.volume,
+                                        &wt_dir,
+                                        &wt_dir,
+                                        ArtifactClass::WorktreePrune,
+                                        expected_dev,
+                                        now,
+                                        wt_prune_idle,
+                                        wt_prune_action,
+                                        wt_prune_enabled,
+                                        true,
+                                        rcfg.require_lease,
+                                        false,
+                                        t3_snap,
+                                        proc_snap,
+                                        lease_store,
+                                        ext_queues,
+                                    ) {
+                                        // Subtract already-emitted inner caches so totals are strictly additive.
+                                        cand.stats.total_bytes = residual;
+                                        out.push(cand);
+                                    }
+                                } else if let Ok(identity) = FileIdentity::capture(&wt_dir) {
+                                    let id = format!("cand_{:04}", *next_id);
+                                    *next_id += 1;
+                                    let idle_hours =
+                                        ((now.timestamp() - wt_stats.newest_mtime_secs).max(0) as f64)
+                                            / 3600.0;
+                                    let mut adj_stats = wt_stats;
+                                    adj_stats.total_bytes = residual;
+                                    out.push(Candidate {
+                                        id,
+                                        root: root_name.to_string(),
+                                        volume: rcfg.volume.clone(),
+                                        path: wt_dir.clone(),
+                                        sanitized_name: sanitize_basename(&wt_dir),
+                                        class: ArtifactClass::UnknownLarge,
+                                        identity,
+                                        stats: adj_stats,
+                                        idle_hours,
+                                        required_idle_hours: u64::MAX,
+                                        intended_action: ClassAction::Report,
+                                        eligible: false,
+                                        verdicts: Vec::new(),
+                                        block_reasons: vec![
+                                            "repo-local agent worktree dir (report/review-only; verify before removing)".into(),
+                                        ],
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                // Always surface large repo-local worktree pools (>= unknown_large_mib) if their
-                // bulk is not already captured as verified inner caches (e.g. non-cache build artifacts).
-                if !pool_matched_caches
+                // If the pool as a whole still holds >= unknown_large_mib of unaccounted smaller
+                // worktrees (e.g. many 200 MiB worktrees adding up to >1 GiB), surface the pool.
+                if pool_captured_bytes == 0
                     && let Ok(stats) = measure_directory(&pool_dir, expected_dev)
                     && stats.total_bytes >= unknown_threshold_bytes
                     && let Ok(identity) = FileIdentity::capture(&pool_dir)
@@ -560,32 +641,96 @@ fn scan_root(
         }
 
         // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
-        if !discovered_any
-            && let Ok(stats) = measure_directory(&proj_dir, expected_dev)
-            && stats.total_bytes >= unknown_threshold_bytes
-            && let Ok(identity) = FileIdentity::capture(&proj_dir)
+        if !discovered_any {
+            if let Ok(stats) = measure_directory(&proj_dir, expected_dev)
+                && stats.total_bytes >= unknown_threshold_bytes
+                && let Ok(identity) = FileIdentity::capture(&proj_dir)
+            {
+                let id = format!("cand_{:04}", *next_id);
+                *next_id += 1;
+                let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                out.push(Candidate {
+                    id,
+                    root: root_name.to_string(),
+                    volume: rcfg.volume.clone(),
+                    path: proj_dir.clone(),
+                    sanitized_name: sanitize_basename(&proj_dir),
+                    class: ArtifactClass::UnknownLarge,
+                    identity,
+                    stats,
+                    idle_hours,
+                    required_idle_hours: u64::MAX,
+                    intended_action: ClassAction::Report,
+                    eligible: false,
+                    verdicts: Vec::new(),
+                    block_reasons: vec![
+                        "unclassified large directory (report/advise-only; never auto-cleaned)".into(),
+                    ],
+                });
+            }
+        } else if !is_linked_wt
+            && let Ok(sub_rd) = std::fs::read_dir(&proj_dir)
         {
-            let id = format!("cand_{:04}", *next_id);
-            *next_id += 1;
-            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-            out.push(Candidate {
-                id,
-                root: root_name.to_string(),
-                volume: rcfg.volume.clone(),
-                path: proj_dir.clone(),
-                sanitized_name: sanitize_basename(&proj_dir),
-                class: ArtifactClass::UnknownLarge,
-                identity,
-                stats,
-                idle_hours,
-                required_idle_hours: u64::MAX,
-                intended_action: ClassAction::Report,
-                eligible: false,
-                verdicts: Vec::new(),
-                block_reasons: vec![
-                    "unclassified large directory (report/advise-only; never auto-cleaned)".into(),
-                ],
-            });
+            // Even when a project had a tiny `.pytest_cache` or `node_modules` discovered,
+            // never hide multi-GB non-cache subdirectories (e.g. `hardware/`, `artifacts/`,
+            // `graphify-out/`, `out/`). Check immediate non-cache, non-pool, non-`.git` children
+            // with zero double-counting!
+            let already_emitted: Vec<PathBuf> = out
+                .iter()
+                .filter(|c| c.path.starts_with(&proj_dir))
+                .map(|c| c.path.clone())
+                .collect();
+            for entry in sub_rd.flatten() {
+                let child = entry.path();
+                if !is_same_dev_dir(&child, expected_dev) || is_hard_denied_path(&child) {
+                    continue;
+                }
+                let cname = entry.file_name().to_string_lossy().into_owned();
+                if cname == ".git" || cname == policy.quarantine.dir_name {
+                    continue;
+                }
+                if eff.protect_globs.is_match(&cname) {
+                    continue;
+                }
+                if discovered_pools.iter().any(|p| p == &child || child.starts_with(p)) {
+                    continue;
+                }
+                // Skip if this child IS or CONTAINS an already-emitted cache/sim candidate (no double-counting).
+                if already_emitted
+                    .iter()
+                    .any(|p| p == &child || p.starts_with(&child) || child.starts_with(p))
+                {
+                    continue;
+                }
+                if let Ok(stats) = measure_directory(&child, expected_dev)
+                    && stats.total_bytes >= unknown_threshold_bytes
+                    && let Ok(identity) = FileIdentity::capture(&child)
+                {
+                    let id = format!("cand_{:04}", *next_id);
+                    *next_id += 1;
+                    let idle_hours =
+                        ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                    out.push(Candidate {
+                        id,
+                        root: root_name.to_string(),
+                        volume: rcfg.volume.clone(),
+                        path: child.clone(),
+                        sanitized_name: sanitize_basename(&child),
+                        class: ArtifactClass::UnknownLarge,
+                        identity,
+                        stats,
+                        idle_hours,
+                        required_idle_hours: u64::MAX,
+                        intended_action: ClassAction::Report,
+                        eligible: false,
+                        verdicts: Vec::new(),
+                        block_reasons: vec![
+                            "unclassified large project subdir (report/advise-only; never auto-cleaned)"
+                                .into(),
+                        ],
+                    });
+                }
+            }
         }
     }
 

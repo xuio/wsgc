@@ -130,12 +130,101 @@ pub fn is_hard_denied_path(path: &Path) -> bool {
 /// Walk a candidate directory in parallel with `jwalk`, never following symlinks
 /// and never crossing filesystem boundaries (`st_dev != root_dev`).
 pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
-    measure_directory_with_parallelism(path, expected_dev, jwalk::Parallelism::RayonDefaultPool { busy_timeout: std::time::Duration::from_secs(1) })
+    measure_directory_with_parallelism(
+        path,
+        expected_dev,
+        jwalk::Parallelism::RayonDefaultPool {
+            busy_timeout: std::time::Duration::from_secs(1),
+        },
+    )
 }
 
-/// Serial directory walk (avoids spinning up Rayon pools across tens of thousands of tiny `/tmp` dirs).
+/// Zero-pool, lightweight iterative serial directory walk designed for directories
+/// with hundreds of thousands of tiny subdirectories (e.g. macOS `$TMPDIR`).
+/// Never follows symlinks, never crosses filesystem boundaries, and avoids `jwalk`
+/// allocations and extra marker `stat()` calls.
 pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirStats> {
-    measure_directory_with_parallelism(path, expected_dev, jwalk::Parallelism::Serial)
+    let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(WsgcError::SafetyViolation(format!(
+            "refusing to measure symlink: {}",
+            path.display()
+        )));
+    }
+    if root_meta.dev() != expected_dev {
+        return Err(WsgcError::SafetyViolation(format!(
+            "cross-device boundary encountered at {} (expected dev {}, got {})",
+            path.display(),
+            expected_dev,
+            root_meta.dev()
+        )));
+    }
+
+    let mut stats = DirStats {
+        newest_mtime_secs: root_meta.mtime(),
+        ..Default::default()
+    };
+
+    let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(path.to_path_buf(), true)];
+    while let Some((cur, is_top)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if is_top {
+                let fname = entry.file_name();
+                if let Some(name) = fname.to_str()
+                    && matches!(
+                        name,
+                        "CACHEDIR.TAG"
+                            | ".rustc_info.json"
+                            | "Cargo.toml"
+                            | "package.json"
+                            | "pyproject.toml"
+                            | ".git"
+                            | ".wsgc.toml"
+                            | ".keep"
+                            | ".fs-commit"
+                    )
+                {
+                    stats.markers.push(name.to_string());
+                }
+            }
+            let ep = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.dev() != expected_dev {
+                continue;
+            }
+            if meta.mtime() > stats.newest_mtime_secs {
+                stats.newest_mtime_secs = meta.mtime();
+            }
+            if ft.is_dir() {
+                stack.push((ep, false));
+            } else if ft.is_file() {
+                let allocated = meta.blocks().saturating_mul(512);
+                let bytes = if allocated > 0 && allocated < meta.len() {
+                    allocated
+                } else {
+                    meta.len()
+                };
+                stats.total_bytes = stats.total_bytes.saturating_add(bytes);
+                stats.file_count = stats.file_count.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(stats)
 }
 
 fn measure_directory_with_parallelism(

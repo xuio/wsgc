@@ -5,9 +5,20 @@ use crate::config::{CollectorAction, VmStorageCollectorConfig};
 use crate::detectors::process::ProcessSnapshot;
 use crate::fs::measure_directory;
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Debug, Deserialize)]
+struct RootTelemetryEntry {
+    kind: String,
+    label: String,
+    path: Option<PathBuf>,
+    size_bytes: u64,
+    #[serde(default)]
+    idle_hours: Option<f64>,
+}
 
 /// Strictly read-only collector for VM disks, Lima VMs, Linux Nix builders,
 /// Parallels/UTM/libvirt images, and btrfs VM snapshots.
@@ -85,6 +96,39 @@ pub fn collect(
         }
     }
 
+    // 3b. Claude Desktop local VM bundles (~/Library/Application Support/Claude/vm_bundles)
+    if cfg.scan_claude_vm {
+        let claude_vm = crate::config::expand_tilde(&PathBuf::from(
+            "~/Library/Application Support/Claude/vm_bundles",
+        ));
+        if let Ok(meta) = std::fs::symlink_metadata(&claude_vm)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && let Ok(stats) = measure_directory(&claude_vm, meta.dev())
+            && stats.total_bytes >= min_bytes
+        {
+            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "vm_storage".into(),
+                kind: "claude_vm_bundles".into(),
+                label: "Claude Desktop local VM bundles (report-only)".into(),
+                path: Some(claude_vm),
+                size_bytes: stats.total_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_hours),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "Claude Desktop VM bundle is report-only; inspect or remove via Claude Desktop"
+                        .into(),
+                ],
+            });
+            details.push("claude_vm=1".into());
+        }
+    }
+
     // 4. Extra VM image directories (e.g. /var/lib/libvirt/images)
     for dir in &cfg.extra_vm_dirs {
         let count = scan_vm_entries_or_files(
@@ -136,6 +180,51 @@ pub fn collect(
                 ],
             });
             details.push(format!("readonly_vm={}", name));
+        }
+    }
+
+    // 7. Optional pre-captured read-only manifest from host root-telemetry service
+    // (exposes root-owned libvirt/snapshots/fpga-build dirs without granting wsgc sudo).
+    if let Some(ref mpath) = cfg.root_manifest_path
+        && let Ok(meta) = std::fs::symlink_metadata(mpath)
+        && meta.is_file()
+        && !meta.file_type().is_symlink()
+        && (now.timestamp() - meta.mtime()).abs() <= 6 * 3600
+        && let Ok(raw) = std::fs::read_to_string(mpath)
+        && let Ok(entries) = serde_json::from_str::<Vec<RootTelemetryEntry>>(&raw)
+    {
+        let mut added = 0usize;
+        for e in entries {
+            if e.size_bytes < min_bytes {
+                continue;
+            }
+            // Avoid duplicating an entry already scanned directly via extra_vm_dirs/snapshot_dirs.
+            if let Some(ref ep) = e.path
+                && items.iter().any(|existing| existing.path.as_ref() == Some(ep))
+            {
+                continue;
+            }
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "vm_storage".into(),
+                kind: e.kind,
+                label: e.label,
+                path: e.path,
+                size_bytes: e.size_bytes,
+                reclaimable_bytes: 0,
+                idle_hours: e.idle_hours,
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "root-owned VM/storage telemetry (strictly report-only; wsgc never mutates as root)"
+                        .into(),
+                ],
+            });
+            added += 1;
+        }
+        if added > 0 {
+            details.push(format!("root_manifest={}", added));
         }
     }
 

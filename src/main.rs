@@ -47,6 +47,8 @@ enum Commands {
         #[arg(long, default_value = "all")]
         origin: String,
         #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
         json: bool,
     },
     /// Safely mark a scratch directory inside a managed root/tmp dir as disposable (no deletion)
@@ -64,6 +66,11 @@ enum Commands {
         cwd: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect agent hook status or print ready-to-enable Claude/Codex/shell hook snippets (read-only)
+    Hooks {
+        #[command(subcommand)]
+        action: HooksCmd,
     },
     /// Explain every safety verdict and block reason for a candidate, collector, or radar ID
     Explain {
@@ -165,6 +172,17 @@ enum AdviseCmd {
     Validate { proposal_file: PathBuf },
 }
 
+#[derive(Debug, Subcommand)]
+enum HooksCmd {
+    /// Check whether Claude Code / Codex hooks and helper scripts are installed (read-only)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print ready-to-enable Claude Code, shell/Codex, and CLAUDE.md/AGENTS.md hook snippets
+    Print,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -212,7 +230,11 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                Commands::Provenance { origin, json } => {
+                Commands::Provenance {
+                    origin,
+                    limit,
+                    json,
+                } => {
                     let filter = match origin.to_ascii_lowercase().as_str() {
                         "ai" | "ai_agent" => Some(provenance::ArtifactOrigin::AiAgent),
                         "human" | "human_or_unknown" => {
@@ -220,7 +242,10 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                         }
                         _ => None,
                     };
-                    let recs = provenance::list_records(&policy.state_dir, filter)?;
+                    let mut recs = provenance::list_records(&policy.state_dir, filter)?;
+                    if let Some(n) = limit {
+                        recs.truncate(n);
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&recs)?);
                     } else if recs.is_empty() {
@@ -250,6 +275,40 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
+                Commands::Hooks { action } => match action {
+                    HooksCmd::Status { json } => {
+                        let st = provenance::inspect_hooks_status(&policy);
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&st)?);
+                        } else {
+                            println!("wsgc agent hooks status (read-only):");
+                            println!("  nudge_mode:           {}", st.nudge_mode);
+                            println!("  active_nudges:        {}", st.active_nudges_count);
+                            println!(
+                                "  helper_script:        {} ({})",
+                                st.helper_script_path.display(),
+                                if st.helper_script_present { "installed" } else { "not installed" }
+                            );
+                            println!(
+                                "  claude_code hook:     {} ({})",
+                                if st.claude_hook_wired { "ENABLED" } else { "disabled (not wired)" },
+                                st.claude_settings_path.display()
+                            );
+                            println!(
+                                "  codex hook:           {} ({})",
+                                if st.codex_hook_wired { "ENABLED" } else { "disabled (not wired)" },
+                                st.codex_config_path.display()
+                            );
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    HooksCmd::Print => {
+                        let bin = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("wsgc"));
+                        print!("{}", provenance::render_hooks_snippets(&cli.config, &bin));
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
                 Commands::SelfTag {
                     path,
                     reason,

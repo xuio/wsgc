@@ -515,7 +515,14 @@ pub fn self_tag_disposable(
 
 /// Ultra-fast (<5ms) check designed for Claude Code / Codex / shell hooks:
 /// reads `<state_dir>/active-nudges.json` and returns matching nudge messages for `--cwd`.
+/// Respects kill-switch `WSGC_HOOK_DISABLE=1`.
 pub fn hook_check(state_dir: &Path, cwd: &Path) -> Vec<AgentNudge> {
+    if std::env::var("WSGC_HOOK_DISABLE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
     let path = state_dir.join("active-nudges.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -528,9 +535,103 @@ pub fn hook_check(state_dir: &Path, cwd: &Path) -> Vec<AgentNudge> {
         .into_iter()
         .filter(|n| {
             let np = std::fs::canonicalize(&n.path).unwrap_or_else(|_| n.path.clone());
-            canon_cwd.starts_with(&np) || np.starts_with(&canon_cwd)
+            canon_cwd == np || canon_cwd.starts_with(&np) || np.starts_with(&canon_cwd)
         })
         .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HooksStatus {
+    pub nudge_mode: String,
+    pub active_nudges_count: usize,
+    pub claude_settings_path: PathBuf,
+    pub claude_hook_wired: bool,
+    pub codex_config_path: PathBuf,
+    pub codex_hook_wired: bool,
+    pub helper_script_path: PathBuf,
+    pub helper_script_present: bool,
+}
+
+/// Strictly read-only inspection of whether Claude Code / Codex hooks are wired on this host.
+pub fn inspect_hooks_status(policy: &Policy) -> HooksStatus {
+    let claude_path = crate::config::expand_tilde(&PathBuf::from("~/.claude/settings.json"));
+    let claude_wired = std::fs::read_to_string(&claude_path)
+        .map(|s| s.contains("wsgc") && s.contains("hook-check"))
+        .unwrap_or(false);
+
+    let codex_path = crate::config::expand_tilde(&PathBuf::from("~/.codex/config.toml"));
+    let codex_wired = std::fs::read_to_string(&codex_path)
+        .map(|s| s.contains("wsgc") && s.contains("hook-check"))
+        .unwrap_or(false);
+
+    let helper_script_path = PathBuf::from("/etc/wsgc/agent-hook.sh");
+    let helper_script_present = helper_script_path.is_file();
+
+    let active_nudges_count = std::fs::read_to_string(policy.state_dir.join("active-nudges.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<AgentNudge>>(&raw).ok())
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    let nudge_mode = match policy.provenance.nudge_mode {
+        NudgeMode::Off => "off",
+        NudgeMode::DryRun => "dry_run",
+        NudgeMode::Notify => "notify",
+    }
+    .to_string();
+
+    HooksStatus {
+        nudge_mode,
+        active_nudges_count,
+        claude_settings_path: claude_path,
+        claude_hook_wired: claude_wired,
+        codex_config_path: codex_path,
+        codex_hook_wired: codex_wired,
+        helper_script_path,
+        helper_script_present,
+    }
+}
+
+/// Render ready-to-enable hook snippets for Claude Code, shell/Codex, and CLAUDE.md/AGENTS.md
+/// WITHOUT modifying any user config files.
+pub fn render_hooks_snippets(config_path: &Path, wsgc_bin: &Path) -> String {
+    let bin = wsgc_bin.display();
+    let cfg = config_path.display();
+    format!(
+        r#"# wsgc Agent Hook Snippets (NOT enabled automatically — paste/enable explicitly when ready)
+# Kill-switch at any time: export WSGC_HOOK_DISABLE=1
+
+## 1. Claude Code (~/.claude/settings.json -> "hooks")
+{{
+  "hooks": {{
+    "UserPromptSubmit": [
+      {{
+        "hooks": [
+          {{
+            "type": "command",
+            "command": "{bin} --config {cfg} hook-check --cwd \"$PWD\" || true",
+            "timeout": 3
+          }}
+        ]
+      }}
+    ]
+  }}
+}}
+
+## 2. Shell / Codex wrapper (e.g. ~/.zshrc or /etc/wsgc/agent-hook.sh)
+wsgc_hook_check() {{
+  [ "${{WSGC_HOOK_DISABLE:-0}}" = "1" ] && return 0
+  command -v wsgc >/dev/null 2>&1 || return 0
+  "{bin}" --config "{cfg}" hook-check --cwd "$PWD" 2>/dev/null || true
+}}
+
+## 3. Agent prompt guidance (CLAUDE.md / AGENTS.md)
+When creating large throwaway simulation/build/scratch output directories inside a workspace:
+- Tag disposable scratch directories with:
+  `wsgc --config {cfg} self-tag --path <dir> --write-cachedir-tag --reason "throwaway scratch"`
+- Never delete files outside your current task; rely on `wsgc` review/quarantine for shared caches.
+"#
+    )
 }
 
 struct Attribution {

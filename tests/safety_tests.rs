@@ -769,6 +769,18 @@ fn dedup_collector_detects_exact_large_duplicates_and_reports_savings() {
     assert_eq!(dedup.items.len(), 1, "expected 1 duplicate group, got {:?}", dedup.items);
     assert_eq!(dedup.items[0].reclaimable_bytes, 2 * 1024 * 1024);
     assert_eq!(dedup.items[0].size_bytes, 4 * 1024 * 1024);
+    assert!(dedup.detail.contains("full_hashed=2"), "unexpected detail: {}", dedup.detail);
+
+    // Second scan on unchanged files MUST hit SQLite hash_cache.sqlite with 0 full re-hashes!
+    let plan2 = build_plan(&policy).unwrap();
+    let dedup2 = plan2
+        .collectors
+        .iter()
+        .find(|c| c.name == "dedup")
+        .unwrap();
+    assert_eq!(dedup2.items.len(), 1);
+    assert!(dedup2.detail.contains("full_hashed=0"), "expected hash cache hit, got: {}", dedup2.detail);
+    assert!(dedup2.detail.contains("hash_cache_hits="));
 
     // Strictly report-only in Mode::Report -> both files untouched!
     let rep = apply_plan(&policy, &plan).unwrap();
@@ -903,4 +915,87 @@ fn self_tag_enforces_root_boundaries_and_writes_cachedir_tag() {
     assert!(tagged.join("CACHEDIR.TAG").is_file());
     let recs = wsgc::provenance::list_records(&policy.state_dir, None).unwrap();
     assert!(recs.iter().any(|r| r.path == tagged && r.agent_tagged_disposable));
+}
+
+#[test]
+fn repo_local_worktree_pool_and_residual_subdirs_not_hidden_by_tiny_cache() {
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("projects/big-hardware-repo");
+    let tiny_cache = proj.join(".codex-worktrees/lane-oct/.pytest_cache");
+    let wt_bulk = proj.join(".codex-worktrees/lane-oct/hardware_blobs");
+    let proj_bulk = proj.join("hardware");
+    std::fs::create_dir_all(&tiny_cache).unwrap();
+    std::fs::create_dir_all(&wt_bulk).unwrap();
+    std::fs::create_dir_all(&proj_bulk).unwrap();
+    std::fs::write(proj.join(".codex-worktrees/lane-oct/pyproject.toml"), "[project]\nname='x'\n").unwrap();
+    std::fs::write(tiny_cache.join("v"), b"tiny").unwrap();
+    std::fs::write(wt_bulk.join("bitstream.bin"), vec![5u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(proj_bulk.join("pcb.bin"), vec![6u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.unknown_large_mib = 1; // 1 MiB threshold for test
+
+    let plan = build_plan(&policy).unwrap();
+    let paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
+    assert!(
+        paths.contains(&proj.join(".codex-worktrees/lane-oct")),
+        "175G-class worktree hidden behind tiny .pytest_cache! paths={:?}",
+        paths
+    );
+    assert!(
+        paths.contains(&proj_bulk),
+        "large project subdir hidden behind tiny cache! paths={:?}",
+        paths
+    );
+}
+
+#[test]
+fn radar_descends_into_parent_of_managed_root_without_double_counting() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let managed_projects = fake_home.join("dev/projects");
+    let unmanaged_sibling = fake_home.join("dev/llm-db");
+    std::fs::create_dir_all(&managed_projects).unwrap();
+    std::fs::create_dir_all(&unmanaged_sibling).unwrap();
+    std::fs::write(managed_projects.join("proj.bin"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(unmanaged_sibling.join("weights.bin"), vec![2u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.roots.get_mut("projects").unwrap().path = managed_projects.clone();
+    policy.radar.enabled = true;
+    policy.radar.min_size_gib = 0;
+    policy.radar.zones = vec![wsgc::config::RadarZoneConfig {
+        name: "home".into(),
+        path: fake_home,
+        max_depth: 1,
+        exclude: Vec::new(),
+    }];
+
+    let plan = build_plan(&policy).unwrap();
+    let rpaths: Vec<PathBuf> = plan.radar.entries.iter().map(|e| e.path.clone()).collect();
+    assert!(
+        rpaths.contains(&unmanaged_sibling),
+        "radar missed unmanaged sibling ~/dev/llm-db: {:?}",
+        rpaths
+    );
+    assert!(
+        !rpaths.contains(&managed_projects),
+        "radar double-counted managed root ~/dev/projects: {:?}",
+        rpaths
+    );
+}
+
+#[test]
+fn hooks_status_and_snippets_are_read_only() {
+    let tmp = TempDir::new().unwrap();
+    let policy = base_policy(tmp.path(), Mode::Report);
+    let st = wsgc::provenance::inspect_hooks_status(&policy);
+    assert_eq!(st.nudge_mode, "dry_run");
+    let snippets = wsgc::provenance::render_hooks_snippets(
+        Path::new("/etc/wsgc/policy.toml"),
+        Path::new("/usr/local/bin/wsgc"),
+    );
+    assert!(snippets.contains("WSGC_HOOK_DISABLE"));
+    assert!(snippets.contains("hook-check --cwd"));
+    assert!(snippets.contains("self-tag --path"));
 }

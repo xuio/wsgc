@@ -36,6 +36,21 @@ in
 
     environment.systemPackages = [ cfg.package ];
     environment.etc."wsgc/policy.toml".source = cfg.policyFile;
+    environment.etc."wsgc/agent-hook.sh" = {
+      mode = "0755";
+      text = ''
+        #!/usr/bin/env bash
+        set -euo pipefail
+        ${if cfg.agentHooks.enable then ''
+        [ "''${WSGC_HOOK_DISABLE:-0}" = "1" ] && exit 0
+        exec ${lib.getExe cfg.package} --config ${lib.escapeShellArg (toString cfg.policyFile)} hook-check --cwd "''${1:-$PWD}" || true
+        '' else ''
+        # wsgc agent hook helper is staged but DISABLED (services.wsgc.agentHooks.enable = false).
+        # Run `wsgc hooks print` to view the ready-to-enable Claude/Codex snippets.
+        exit 0
+        ''}
+      '';
+    };
 
     launchd.user.agents.wsgc = {
       serviceConfig = {

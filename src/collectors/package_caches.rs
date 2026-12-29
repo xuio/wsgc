@@ -162,6 +162,24 @@ pub fn collect(
                     }
                 }
             }
+            "pip" => {
+                for p in ["~/.cache/pip", "~/Library/Caches/pip"] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        "pip_cache",
+                        "pip wheel/HTTP download cache",
+                        &["pip", "pip3", "python", "python3"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        next_id,
+                        &mut items,
+                    ) {
+                        matched_targets += 1;
+                    }
+                }
+            }
             "playwright" => {
                 for p in ["~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"] {
                     if inspect_removable_cache_dir(
@@ -263,6 +281,126 @@ pub fn collect(
                 ) {
                     matched_targets += 1;
                 }
+            }
+            "codex_app_cache" => {
+                if inspect_removable_cache_dir(
+                    "~/Library/Caches/com.openai.codex",
+                    "codex_app_cache",
+                    "Codex app download/runtime cache",
+                    &["codex", "Codex"],
+                    cfg,
+                    min_bytes,
+                    now,
+                    proc_snap,
+                    next_id,
+                    &mut items,
+                ) {
+                    matched_targets += 1;
+                }
+            }
+            "claude_app_cache" => {
+                // Strictly ONLY Chromium HTTP/Code/GPU cache subdirs — NEVER sessions, settings, or vm_bundles.
+                for (p, label) in [
+                    (
+                        "~/Library/Application Support/Claude/Cache",
+                        "Claude Desktop HTTP cache",
+                    ),
+                    (
+                        "~/Library/Application Support/Claude/Code Cache",
+                        "Claude Desktop JS code cache",
+                    ),
+                    (
+                        "~/Library/Application Support/Claude/GPUCache",
+                        "Claude Desktop GPU shader cache",
+                    ),
+                ] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        "claude_app_cache",
+                        label,
+                        &["Claude"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        next_id,
+                        &mut items,
+                    ) {
+                        matched_targets += 1;
+                    }
+                }
+            }
+            "lima_cache" => {
+                for p in ["~/Library/Caches/lima", "~/.cache/lima"] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        "lima_image_cache",
+                        "Lima downloaded VM image cache",
+                        &["limactl", "qemu-system-aarch64", "vz"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        next_id,
+                        &mut items,
+                    ) {
+                        matched_targets += 1;
+                    }
+                }
+            }
+            "spotify_cache" => {
+                if inspect_removable_cache_dir(
+                    "~/Library/Caches/com.spotify.client",
+                    "spotify_cache",
+                    "Spotify audio streaming cache",
+                    &["Spotify"],
+                    cfg,
+                    min_bytes,
+                    now,
+                    proc_snap,
+                    next_id,
+                    &mut items,
+                ) {
+                    matched_targets += 1;
+                }
+            }
+            "arc_cache" => {
+                if inspect_removable_cache_dir(
+                    "~/Library/Caches/Arc",
+                    "browser_cache",
+                    "Arc browser HTTP/media cache",
+                    &["Arc"],
+                    cfg,
+                    min_bytes,
+                    now,
+                    proc_snap,
+                    next_id,
+                    &mut items,
+                ) {
+                    matched_targets += 1;
+                }
+            }
+            "platformio" => {
+                // Report-only: PlatformIO toolchains/packages can be large & slow to re-download.
+                if inspect_report_only_cache_dir(
+                    "~/.platformio",
+                    "platformio_toolchains",
+                    "PlatformIO toolchains & caches (report-only)",
+                    min_bytes,
+                    now,
+                    next_id,
+                    &mut items,
+                ) {
+                    matched_targets += 1;
+                }
+            }
+            "xdg_cache_untracked" => {
+                matched_targets += inspect_untracked_xdg_caches(
+                    min_bytes.max(512 * 1024 * 1024),
+                    now,
+                    next_id,
+                    &mut items,
+                );
             }
             "cargo_cache" => {
                 // Strictly ONLY registry/cache and git/checkouts — NEVER ~/.cargo/bin or credentials!
@@ -386,14 +524,29 @@ fn inspect_cache_dir(
     }
 
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    // Tool-native self-pruning caches (`uv cache prune --ci`, `pnpm store prune`,
+    // `brew cleanup --prune=N`) preserve active/recent packages internally; they only
+    // need a short cooldown + no active tool process rather than 7 days of zero touches.
+    let is_native_self_pruner = matches!(
+        prune_op,
+        CollectorPruneOp::UvCachePrune
+            | CollectorPruneOp::PnpmStorePrune
+            | CollectorPruneOp::BrewCleanup { .. }
+    );
+    let required_idle = if is_native_self_pruner {
+        cfg.native_prune_cooldown_hours
+    } else {
+        cfg.idle_hours
+    };
+
     let mut blocks = Vec::new();
     if proc_snap.any_process_named(active_procs) {
         blocks.push(format!("active tool process ({:?}) detected", active_procs));
     }
-    if idle_hours < cfg.idle_hours as f64 {
+    if idle_hours < required_idle as f64 {
         blocks.push(format!(
             "idle {:.1}h < required {}h",
-            idle_hours, cfg.idle_hours
+            idle_hours, required_idle
         ));
     }
     let pv = proc_snap.check_path(&path);
@@ -483,4 +636,112 @@ fn is_valid_shipit_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p)
         .map(|m| m.is_dir() && !m.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+fn inspect_report_only_cache_dir(
+    raw_path: &str,
+    kind: &str,
+    label: &str,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+) -> bool {
+    let path = crate::config::expand_tilde(&PathBuf::from(raw_path));
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(stats) = measure_directory(&path, meta.dev()) else {
+        return false;
+    };
+    if stats.total_bytes < min_bytes {
+        return false;
+    }
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    out.push(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "package_caches".into(),
+        kind: kind.into(),
+        label: label.into(),
+        path: Some(path),
+        size_bytes: stats.total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec!["report-only cache/toolchain directory".into()],
+    });
+    true
+}
+
+/// Discover any other large (`>= min_bytes`) directories under `~/.cache/*` not covered
+/// by named targets (e.g. `spice-ccache`, `fw4b-g1`, `bazel`, etc.) strictly report-only.
+fn inspect_untracked_xdg_caches(
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    const NAMED_XDG_CACHES: &[&str] = &[
+        "uv",
+        "esphome",
+        "go-build",
+        "pip",
+        "ms-playwright",
+        "camoufox",
+        "rattler",
+        "torch",
+        "huggingface",
+        "codex-runtimes",
+        "lima",
+        "nix",
+    ];
+    let base = crate::config::expand_tilde(&PathBuf::from("~/.cache"));
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || NAMED_XDG_CACHES.contains(&name.as_str()) {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(stats) = measure_directory(&p, meta.dev()) else {
+            continue;
+        };
+        if stats.total_bytes < min_bytes {
+            continue;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        out.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "package_caches".into(),
+            kind: "xdg_cache_untracked".into(),
+            label: format!(
+                "Untracked ~/.cache/{} (report-only)",
+                crate::fs::sanitize_basename(&p)
+            ),
+            path: Some(p),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec!["unclassified ~/.cache subdir (report-only)".into()],
+        });
+        count += 1;
+    }
+    count
 }

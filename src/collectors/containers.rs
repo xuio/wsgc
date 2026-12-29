@@ -109,32 +109,42 @@ fn collect_podman(
     via_sudo_readonly: bool,
     next_id: &mut usize,
 ) -> std::result::Result<(Vec<CollectorItem>, String), String> {
-    let out = if via_sudo_readonly {
-        run_cmd_with_timeout(
-            "sudo",
-            &["-n", "podman", "system", "df", "--format", "json"],
-            Duration::from_secs(20),
-        )?
+    let raw_json = if via_sudo_readonly {
+        // Prefer pre-captured root-telemetry JSON file (works cleanly under `NoNewPrivileges = true`
+        // without granting wsgc sudo!). Fall back to `sudo -n podman` only if no fresh file exists.
+        if let Some(ref p) = cfg.root_df_json_path
+            && let Ok(meta) = std::fs::symlink_metadata(p)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && (chrono::Utc::now().timestamp() - meta.mtime()).abs() <= 6 * 3600
+            && let Ok(text) = std::fs::read_to_string(p)
+            && !text.trim().is_empty()
+        {
+            text
+        } else {
+            let out = run_cmd_with_timeout(
+                "sudo",
+                &["-n", "podman", "system", "df", "--format", "json"],
+                Duration::from_secs(20),
+            )?;
+            if !out.success {
+                return Err("podman(root) unavailable".into());
+            }
+            out.stdout
+        }
     } else {
-        run_cmd_with_timeout(
+        let out = run_cmd_with_timeout(
             "podman",
             &["system", "df", "--format", "json"],
             Duration::from_secs(20),
-        )?
+        )?;
+        if !out.success {
+            return Err("podman unavailable".into());
+        }
+        out.stdout
     };
 
-    if !out.success {
-        return Err(format!(
-            "{} unavailable",
-            if via_sudo_readonly {
-                "podman(root)"
-            } else {
-                "podman"
-            }
-        ));
-    }
-
-    let rows = parse_podman_df_json(&out.stdout)?;
+    let rows = parse_podman_df_json(&raw_json)?;
     let scope = if via_sudo_readonly {
         "podman (root, read-only)"
     } else {
@@ -312,33 +322,44 @@ fn collect_docker(
             Ok((items, "docker: ok".into()))
         }
         _ => {
-            // On macOS, report offline Docker Desktop VM disk usage purely for visibility.
+            // On macOS, report offline Docker Desktop VM disk + installer payload purely for visibility.
             let mut items = Vec::new();
-            let desktop_dir =
-                crate::config::expand_tilde(&PathBuf::from("~/Library/Containers/com.docker.docker"));
-            if desktop_dir.is_dir()
-                && let Ok(meta) = std::fs::symlink_metadata(&desktop_dir)
-                && !meta.file_type().is_symlink()
-                && let Ok(stats) = measure_directory(&desktop_dir, meta.dev())
-                && stats.total_bytes >= 256 * 1024 * 1024
-            {
-                items.push(CollectorItem {
-                    id: next_collector_id(next_id),
-                    collector: "containers".into(),
-                    kind: "docker_desktop_offline".into(),
-                    label: "Docker Desktop disk image (daemon stopped)".into(),
-                    path: Some(desktop_dir),
-                    size_bytes: stats.total_bytes,
-                    reclaimable_bytes: 0,
-                    idle_hours: None,
-                    eligible: false,
-                    action: crate::config::CollectorAction::Report,
-                    prune_op: CollectorPruneOp::None,
-                    block_reasons: vec![
-                        "Docker daemon not running; start Docker to inspect live reclaimable layers"
-                            .into(),
-                    ],
-                });
+            for (raw_dir, kind, label) in [
+                (
+                    "~/Library/Containers/com.docker.docker",
+                    "docker_desktop_offline",
+                    "Docker Desktop disk image (daemon stopped)",
+                ),
+                (
+                    "~/Library/Application Support/com.docker.install",
+                    "docker_installer_cache",
+                    "Docker Desktop cached installer payload",
+                ),
+            ] {
+                let desktop_dir = crate::config::expand_tilde(&PathBuf::from(raw_dir));
+                if desktop_dir.is_dir()
+                    && let Ok(meta) = std::fs::symlink_metadata(&desktop_dir)
+                    && !meta.file_type().is_symlink()
+                    && let Ok(stats) = measure_directory(&desktop_dir, meta.dev())
+                    && stats.total_bytes >= 256 * 1024 * 1024
+                {
+                    items.push(CollectorItem {
+                        id: next_collector_id(next_id),
+                        collector: "containers".into(),
+                        kind: kind.into(),
+                        label: label.into(),
+                        path: Some(desktop_dir),
+                        size_bytes: stats.total_bytes,
+                        reclaimable_bytes: 0,
+                        idle_hours: None,
+                        eligible: false,
+                        action: crate::config::CollectorAction::Report,
+                        prune_op: CollectorPruneOp::None,
+                        block_reasons: vec![
+                            "Docker daemon not running; inspect or prune explicitly".into(),
+                        ],
+                    });
+                }
             }
             Ok((items, "docker: daemon not running".into()))
         }

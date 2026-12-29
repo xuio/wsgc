@@ -2,6 +2,7 @@ pub mod containers;
 pub mod dedup;
 pub mod nix_store;
 pub mod package_caches;
+pub mod system_junk;
 pub mod tmp_scratch;
 pub mod vm_storage;
 pub mod xcode;
@@ -138,7 +139,15 @@ pub fn collect_all(
     if policy.collectors.dedup.enabled {
         reports.push(dedup::collect(
             &policy.collectors.dedup,
+            &policy.state_dir,
             proc_snap,
+            &mut next_id,
+        ));
+    }
+    if policy.collectors.system_junk.enabled {
+        reports.push(system_junk::collect(
+            &policy.collectors.system_junk,
+            now,
             &mut next_id,
         ));
     }

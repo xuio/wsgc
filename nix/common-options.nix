@@ -52,5 +52,17 @@ in
       default = null;
       description = "Optional Prometheus node_exporter textfile path written atomically after each run.";
     };
+
+    agentHooks = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether to enable live agent hook notifications in /etc/wsgc/agent-hook.sh.
+          Defaults to false (no-op helper script staged on disk; ~/.claude and ~/.codex
+          are never modified automatically).
+        '';
+      };
+    };
   };
 }

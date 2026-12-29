@@ -266,8 +266,17 @@ fn collect_zone_dirs(
             }
         }
         // If a managed root is strictly INSIDE `p` (e.g. zone=`~`, root=`~/dev/projects`),
-        // skip `p` itself to avoid double-counting the root.
+        // descend into `p`'s unmanaged sibling directories (e.g. `~/dev/llm-db`) rather than
+        // dropping all of `p`, while still skipping the managed roots themselves!
         if known_paths.iter().any(|k| k.starts_with(&p)) {
+            collect_zone_dirs(
+                &p,
+                target_depth.max(cur_depth + 1),
+                cur_depth + 1,
+                excludes,
+                known_paths,
+                out,
+            );
             continue;
         }
         out.push(p);

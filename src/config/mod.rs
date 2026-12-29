@@ -83,6 +83,8 @@ pub struct CollectorsConfig {
     pub vm_storage: VmStorageCollectorConfig,
     #[serde(default)]
     pub dedup: DedupCollectorConfig,
+    #[serde(default)]
+    pub system_junk: SystemJunkCollectorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +162,11 @@ pub struct ContainersCollectorConfig {
     pub prune_containers: bool,
     #[serde(default)]
     pub prune_volumes: bool,
+    /// Optional read-only JSON file containing pre-captured `podman system df --format json`
+    /// output from a root-owned telemetry timer (lets unprivileged `NoNewPrivileges` wsgc
+    /// inspect root Podman storage without sudo).
+    #[serde(default)]
+    pub root_df_json_path: Option<PathBuf>,
 }
 
 impl Default for ContainersCollectorConfig {
@@ -173,6 +180,7 @@ impl Default for ContainersCollectorConfig {
             prune_build_cache: true,
             prune_containers: true,
             prune_volumes: false,
+            root_df_json_path: None,
         }
     }
 }
@@ -235,6 +243,11 @@ pub struct PackageCachesCollectorConfig {
     pub action: CollectorAction,
     #[serde(default = "default_collector_cache_idle_hours")]
     pub idle_hours: u64,
+    /// Cooldown in hours for tool-native self-pruning caches (`uv cache prune --ci`,
+    /// `pnpm store prune`, `brew cleanup --prune=<N>`), which preserve hot/active items
+    /// internally and do not require 7 days of total directory inactivity.
+    #[serde(default = "default_native_prune_cooldown_hours")]
+    pub native_prune_cooldown_hours: u64,
     #[serde(default = "default_cache_min_mib")]
     pub min_size_mib: u64,
     #[serde(default = "default_package_cache_targets")]
@@ -247,10 +260,15 @@ impl Default for PackageCachesCollectorConfig {
             enabled: false,
             action: CollectorAction::Report,
             idle_hours: default_collector_cache_idle_hours(),
+            native_prune_cooldown_hours: default_native_prune_cooldown_hours(),
             min_size_mib: default_cache_min_mib(),
             targets: default_package_cache_targets(),
         }
     }
+}
+
+fn default_native_prune_cooldown_hours() -> u64 {
+    1
 }
 
 fn default_cache_min_mib() -> u64 {
@@ -266,14 +284,22 @@ fn default_package_cache_targets() -> Vec<String> {
         "go_build".into(),
         "pnpm".into(),
         "npm".into(),
+        "pip".into(),
         "playwright".into(),
         "camoufox".into(),
         "rattler".into(),
         "torch".into(),
         "huggingface".into(),
         "codex_runtimes".into(),
+        "codex_app_cache".into(),
+        "claude_app_cache".into(),
+        "lima_cache".into(),
+        "spotify_cache".into(),
+        "arc_cache".into(),
+        "platformio".into(),
         "cargo_cache".into(),
         "shipit_updaters".into(),
+        "xdg_cache_untracked".into(),
     ]
 }
 
@@ -321,6 +347,8 @@ pub struct VmStorageCollectorConfig {
     pub scan_parallels: bool,
     #[serde(default = "default_true")]
     pub scan_utm: bool,
+    #[serde(default = "default_true")]
+    pub scan_claude_vm: bool,
     #[serde(default)]
     pub extra_vm_dirs: Vec<PathBuf>,
     #[serde(default)]
@@ -329,6 +357,10 @@ pub struct VmStorageCollectorConfig {
     pub readonly_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub allow_sudo_readonly: bool,
+    /// Optional read-only JSON manifest produced by a host root-telemetry timer
+    /// (exposes root-owned VM images/snapshots/staging dirs without giving wsgc sudo).
+    #[serde(default)]
+    pub root_manifest_path: Option<PathBuf>,
 }
 
 impl Default for VmStorageCollectorConfig {
@@ -339,12 +371,47 @@ impl Default for VmStorageCollectorConfig {
             scan_lima: true,
             scan_parallels: true,
             scan_utm: true,
+            scan_claude_vm: true,
             extra_vm_dirs: Vec::new(),
             snapshot_dirs: Vec::new(),
             readonly_dirs: Vec::new(),
             allow_sudo_readonly: false,
+            root_manifest_path: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemJunkCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub scan_trash: bool,
+    #[serde(default = "default_true")]
+    pub scan_coredumps: bool,
+    #[serde(default = "default_true")]
+    pub scan_systemd_journal: bool,
+    #[serde(default = "default_true")]
+    pub scan_crash_reports: bool,
+    #[serde(default = "default_system_junk_min_mib")]
+    pub min_size_mib: u64,
+}
+
+impl Default for SystemJunkCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scan_trash: true,
+            scan_coredumps: true,
+            scan_systemd_journal: true,
+            scan_crash_reports: true,
+            min_size_mib: default_system_junk_min_mib(),
+        }
+    }
+}
+
+fn default_system_junk_min_mib() -> u64 {
+    256
 }
 
 fn default_vm_min_mib() -> u64 {
@@ -776,6 +843,12 @@ impl Policy {
         }
         for d in &mut self.collectors.vm_storage.readonly_dirs {
             *d = expand_tilde(d);
+        }
+        if let Some(ref mut p) = self.collectors.vm_storage.root_manifest_path {
+            *p = expand_tilde(p);
+        }
+        if let Some(ref mut p) = self.collectors.containers.root_df_json_path {
+            *p = expand_tilde(p);
         }
         for d in &mut self.collectors.dedup.dirs {
             *d = expand_tilde(d);
