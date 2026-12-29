@@ -699,6 +699,35 @@ fn prune_stale_tmp_entries_dry_run_vs_apply_enforces_safety_gates() {
         prune_stale_tmp_entries(Path::new("/etc"), 72, 1024 * 1024, 10, true, &proc_snap).is_err()
     );
     assert!(
+        prune_stale_tmp_entries(Path::new("/nix"), 72, 1024 * 1024, 10, true, &proc_snap).is_err()
+    );
+    assert!(
+        prune_stale_tmp_entries(Path::new("/nix/store"), 72, 1024 * 1024, 10, true, &proc_snap)
+            .is_err()
+    );
+    assert!(
+        prune_stale_tmp_entries(
+            Path::new("/nix/var/nix/profiles"),
+            72,
+            1024 * 1024,
+            10,
+            true,
+            &proc_snap
+        )
+        .is_err()
+    );
+    assert!(
+        prune_stale_tmp_entries(
+            Path::new("/nix/var/nix/builds"),
+            72,
+            1024 * 1024,
+            10,
+            true,
+            &proc_snap
+        )
+        .is_err()
+    );
+    assert!(
         prune_stale_tmp_entries(Path::new("relative/tmp"), 72, 1024 * 1024, 10, true, &proc_snap)
             .is_err()
     );

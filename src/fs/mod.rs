@@ -22,7 +22,14 @@ const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube", 
 
 /// Hard-coded prefixes that can never be declared as a managed cleanup root.
 const DENIED_ROOT_PREFIXES: &[&str] = &[
-    "/nix",
+    "/nix/store",
+    "/nix/var/nix/profiles",
+    "/nix/var/nix/gcroots",
+    "/nix/var/nix/db",
+    "/nix/var/nix/temproots",
+    "/nix/var/nix/daemon-socket",
+    "/nix/var/nix/userpool",
+    "/nix/var/nix/channel-cache",
     "/System",
     "/usr",
     "/bin",
@@ -31,6 +38,16 @@ const DENIED_ROOT_PREFIXES: &[&str] = &[
     "/var/db",
     "/Library",
     "/Applications",
+];
+
+/// Exact Nix hierarchy directories that can never be declared as a cleanup root
+/// (while still permitting ephemeral Darwin Nix sandbox build tempdirs under
+/// `/nix/var/nix/builds/nix-*` during `nix build` checks).
+const DENIED_EXACT_ROOTS: &[&str] = &[
+    "/nix",
+    "/nix/var",
+    "/nix/var/nix",
+    "/nix/var/nix/builds",
 ];
 
 /// Snapshot of a path's filesystem identity used for anti-TOCTOU revalidation.
@@ -74,9 +91,13 @@ pub struct DirStats {
 /// Returns true if the given path is forbidden as a managed cleanup root.
 pub fn is_hard_denied_root(path: &Path) -> bool {
     let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if DENIED_EXACT_ROOTS.contains(&trimmed) {
+        return true;
+    }
     if DENIED_ROOT_PREFIXES
         .iter()
-        .any(|prefix| s == *prefix || s.starts_with(&format!("{}/", prefix)))
+        .any(|prefix| trimmed == *prefix || s.starts_with(&format!("{}/", prefix)))
     {
         return true;
     }
