@@ -50,13 +50,29 @@ pub fn collect_with_delta(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_delta_in_home(cfg, None, now, proc_snap, dir_cache, delta, next_id)
+}
+
+/// Hermetic variant of `collect_with_delta` resolving `~/` paths relative to `home_override`
+/// when provided (for deterministic unit testing).
+pub fn collect_with_delta_in_home(
+    cfg: &VmStorageCollectorConfig,
+    home_override: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details = Vec::new();
+    let default_home_scans =
+        cfg.scan_lima || cfg.scan_parallels || cfg.scan_utm || cfg.scan_claude_vm;
 
     // 1. Lima VMs (~/.lima/*)
     if cfg.scan_lima {
-        let lima_root = crate::config::expand_tilde(&PathBuf::from("~/.lima"));
+        let lima_root = resolve_home_path("~/.lima", home_override);
         let count = scan_vm_children(
             &lima_root,
             "lima_vm",
@@ -77,7 +93,7 @@ pub fn collect_with_delta(
 
     // 2. Parallels VMs (~/Parallels/*)
     if cfg.scan_parallels {
-        let p_root = crate::config::expand_tilde(&PathBuf::from("~/Parallels"));
+        let p_root = resolve_home_path("~/Parallels", home_override);
         let count = scan_vm_children(
             &p_root,
             "parallels_vm",
@@ -98,9 +114,10 @@ pub fn collect_with_delta(
 
     // 3. UTM VMs (~/Library/Containers/com.utmapp.UTM/Data/Documents/*)
     if cfg.scan_utm {
-        let utm_root = crate::config::expand_tilde(&PathBuf::from(
+        let utm_root = resolve_home_path(
             "~/Library/Containers/com.utmapp.UTM/Data/Documents",
-        ));
+            home_override,
+        );
         let count = scan_vm_children(
             &utm_root,
             "utm_vm",
@@ -121,42 +138,105 @@ pub fn collect_with_delta(
 
     // 3b. Claude Desktop local VM bundles (~/Library/Application Support/Claude/vm_bundles)
     if cfg.scan_claude_vm {
-        let claude_vm = crate::config::expand_tilde(&PathBuf::from(
+        let claude_vm = resolve_home_path(
             "~/Library/Application Support/Claude/vm_bundles",
-        ));
-        if let Ok(meta) = std::fs::symlink_metadata(&claude_vm)
-            && meta.is_dir()
-            && !meta.file_type().is_symlink()
-            && let Ok(stats) = measure_directory_cached_with_delta(
-                dir_cache,
-                &claude_vm,
-                meta.dev(),
-                now.timestamp(),
-                RADAR_DIR_CACHE_STABLE_SECS,
-                RADAR_DIR_CACHE_TTL_SECS,
-                delta,
-            )
-            && stats.total_bytes >= min_bytes
-        {
-            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-            items.push(CollectorItem {
-                id: next_collector_id(next_id),
-                collector: "vm_storage".into(),
-                kind: "claude_vm_bundles".into(),
-                label: "Claude Desktop local VM bundles (report-only)".into(),
-                path: Some(claude_vm),
-                size_bytes: stats.total_bytes,
-                reclaimable_bytes: 0,
-                idle_hours: Some(idle_hours),
-                eligible: false,
-                action: CollectorAction::Report,
-                prune_op: CollectorPruneOp::None,
-                block_reasons: vec![
-                    "Claude Desktop VM bundle is report-only; inspect or remove via Claude Desktop"
-                        .into(),
-                ],
-            });
+            home_override,
+        );
+        if scan_single_vm_dir(
+            &claude_vm,
+            "claude_vm_bundles",
+            "Claude Desktop local VM bundles (report-only)",
+            "Claude Desktop VM bundle is report-only; inspect or remove via Claude Desktop",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            next_id,
+            &mut items,
+        ) {
             details.push("claude_vm=1".into());
+        }
+    }
+
+    // 3c. Docker Desktop VM disk storage (~/Library/Containers/com.docker.docker/Data/vms)
+    if cfg.scan_docker_vms.unwrap_or(default_home_scans) {
+        let docker_vms = resolve_home_path(
+            "~/Library/Containers/com.docker.docker/Data/vms",
+            home_override,
+        );
+        if scan_single_vm_dir(
+            &docker_vms,
+            "docker_desktop_vms",
+            "Docker Desktop VM disk storage (report-only)",
+            "Docker Desktop VM disk is report-only; reclaim space via `docker system prune` or Docker Desktop disk settings",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            next_id,
+            &mut items,
+        ) {
+            details.push("docker_vms=1".into());
+        }
+    }
+
+    // 3d. OrbStack VM & container storage (~/OrbStack)
+    if cfg.scan_orbstack.unwrap_or(default_home_scans) {
+        let orbstack = resolve_home_path("~/OrbStack", home_override);
+        if scan_single_vm_dir(
+            &orbstack,
+            "orbstack_vms",
+            "OrbStack VM & container storage (report-only)",
+            "OrbStack storage is report-only; prune unused machines/images via `orb` or OrbStack UI",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            next_id,
+            &mut items,
+        ) {
+            details.push("orbstack=1".into());
+        }
+    }
+
+    // 3e. Colima VM storage (~/.colima)
+    if cfg.scan_colima.unwrap_or(default_home_scans) {
+        let colima = resolve_home_path("~/.colima", home_override);
+        if scan_single_vm_dir(
+            &colima,
+            "colima_vms",
+            "Colima VM storage (~/.colima) (report-only)",
+            "Colima VM storage is report-only; delete unused profiles explicitly via `colima delete`",
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            next_id,
+            &mut items,
+        ) {
+            details.push("colima=1".into());
+        }
+    }
+
+    // 3f. User-owned libvirt disk images (~/.local/share/libvirt/images)
+    if cfg.scan_user_libvirt.unwrap_or(default_home_scans) {
+        let user_libvirt = resolve_home_path("~/.local/share/libvirt/images", home_override);
+        let already_in_extra = cfg.extra_vm_dirs.iter().any(|d| d == &user_libvirt);
+        if !already_in_extra {
+            let count = scan_vm_entries_or_files(
+                &user_libvirt,
+                "user_libvirt_vm",
+                "User libvirt VM disk",
+                min_bytes,
+                now,
+                dir_cache,
+                delta,
+                next_id,
+                &mut items,
+            );
+            if count > 0 {
+                details.push(format!("user_libvirt={}", count));
+            }
         }
     }
 
@@ -278,6 +358,71 @@ pub fn collect_with_delta(
         reclaimable_bytes: 0,
         items,
     }
+}
+
+fn resolve_home_path(raw: &str, home_override: Option<&Path>) -> PathBuf {
+    if let Some(home) = home_override {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else if raw == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(raw)
+        }
+    } else {
+        crate::config::expand_tilde(&PathBuf::from(raw))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_single_vm_dir(
+    dir: &Path,
+    kind: &str,
+    label: &str,
+    block_reason: &str,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(stats) = measure_directory_cached_with_delta(
+        dir_cache,
+        dir,
+        meta.dev(),
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        delta,
+    ) else {
+        return false;
+    };
+    if stats.total_bytes < min_bytes {
+        return false;
+    }
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    out.push(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "vm_storage".into(),
+        kind: kind.into(),
+        label: label.into(),
+        path: Some(dir.to_path_buf()),
+        size_bytes: stats.total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![block_reason.into()],
+    });
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,6 +750,10 @@ mod tests {
             scan_parallels: false,
             scan_utm: false,
             scan_claude_vm: false,
+            scan_docker_vms: Some(false),
+            scan_orbstack: Some(false),
+            scan_colima: Some(false),
+            scan_user_libvirt: Some(false),
             extra_vm_dirs: vec![extra_vm_root],
             snapshot_dirs: vec![snap_root],
             readonly_dirs: Vec::new(),
@@ -638,5 +787,89 @@ mod tests {
         assert_eq!(rep2.items.len(), 2);
         assert_eq!(rep2.total_bytes, rep1.total_bytes);
         assert_eq!(cache.stats(), (2, 2));
+    }
+
+    #[test]
+    fn default_vm_storage_discovers_docker_orbstack_colima_and_user_libvirt_report_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+
+        for rel in [
+            "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            "OrbStack/data/disk.img",
+            ".colima/_lima/colima/diffdisk",
+            ".local/share/libvirt/images/ubuntu.qcow2",
+        ] {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![3u8; 2 * 1024 * 1024]).unwrap();
+        }
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let cfg = VmStorageCollectorConfig {
+            enabled: true,
+            min_size_mib: 1,
+            ..Default::default()
+        };
+
+        let now = Utc::now();
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            now,
+            &proc_snap,
+            Some(&cache),
+            None,
+            &mut id1,
+        );
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 4);
+        for kind in [
+            "docker_desktop_vms",
+            "orbstack_vms",
+            "colima_vms",
+            "user_libvirt_vm",
+        ] {
+            let item = rep1
+                .items
+                .iter()
+                .find(|i| i.kind == kind)
+                .unwrap_or_else(|| panic!("missing expected VM kind {}", kind));
+            assert!(!item.eligible);
+            assert_eq!(item.action, CollectorAction::Report);
+            assert_eq!(item.reclaimable_bytes, 0);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+
+        // Warm scan with clean kernel delta hits DirSizeCache for all 3 directory items!
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            now,
+            &proc_snap,
+            Some(&cache),
+            Some(&clean_delta),
+            &mut id2,
+        );
+        assert_eq!(rep2.items.len(), 4);
+        assert_eq!(rep2.total_bytes, rep1.total_bytes);
+        assert_eq!(cache.stats(), (3, 3));
     }
 }

@@ -7,11 +7,11 @@ use jwalk::WalkDirGeneric;
 use jwalk::rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 /// Default cold-idle threshold (7 days) before `DirSizeCache` will serve a cached directory size.
 /// Directories with any file modified more recently than this are ALWAYS measured live.
@@ -56,6 +56,11 @@ const DEEP_CHILD_CACHE_MIN_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum recursive hierarchical cache depth (caches depth 0, 1, 2, and 3 subdirectories).
 const DEFAULT_MAX_CACHE_DEPTH: usize = 3;
+
+/// Maximum targeted dirty-branch recursion depth when a kernel `FsChangeDelta` proves
+/// only a narrow subtree (e.g. `target/debug/deps/...` or `target/debug/incremental/...`)
+/// changed while sibling directories stay clean.
+const MAX_DIRTY_CACHE_DEPTH: usize = 6;
 
 /// Minimum previously-observed file count for a missed depth >= 1 subdirectory to recurse
 /// another level for finer-grained child caching before falling back to a direct bulk walk.
@@ -241,17 +246,28 @@ pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
     measure_directory_with_parallelism(path, expected_dev, parallelism)
 }
 
-/// Incremental SQLite-backed directory size cache (`<state_dir>/dir_cache.sqlite`).
+/// Incremental SQLite-backed directory size cache (`<state_dir>/dir_cache.sqlite`) with
+/// preloaded in-memory `RwLock` maps and batched deferred SQLite persistence.
 ///
-/// Thread-safe (`Send + Sync`) so parallel scanners (like `radar` and `planner`) can share
-/// a single cache instance while disk walks run lock-free across worker threads.
+/// All rows from `dir_sizes`, `kv_cache`, `git_verdicts`, and `fs_bookmarks` are loaded once
+/// at `open()` (~2–4 ms for 10k rows) so parallel Rayon lookups execute as ~50ns lock-free
+/// memory reads with zero SQLite lock contention. Writes update the in-memory maps immediately
+/// and flush to SQLite in a single `BEGIN IMMEDIATE ... COMMIT` transaction via `flush()`
+/// (also called automatically in `Drop`; no-op when dirty buffers are empty).
 pub struct DirSizeCache {
     conn: Mutex<Connection>,
+    dir_map: RwLock<HashMap<PathBuf, CachedDirRow>>,
+    kv_map: RwLock<HashMap<String, (String, i64)>>,
+    git_map: RwLock<HashMap<String, CachedGitVerdictRow>>,
+    bookmarks_map: RwLock<HashMap<String, fsevents::FsBookmark>>,
+    pending: Mutex<PendingWrites>,
+    last_prune_at: AtomicI64,
     hits: AtomicUsize,
     misses: AtomicUsize,
     child_hits: AtomicUsize,
 }
 
+#[derive(Clone)]
 struct CachedDirRow {
     dev: u64,
     top_mtime: i64,
@@ -262,6 +278,39 @@ struct CachedDirRow {
     cached_at: i64,
     markers_json: String,
     ext_json: String,
+}
+
+#[derive(Clone)]
+struct CachedGitVerdictRow {
+    top_mtime: i64,
+    git_index_mtime: i64,
+    git_head_mtime: i64,
+    git_packed_refs_mtime: i64,
+    cached_at: i64,
+    verdict_json: String,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    dir_upserts: HashMap<PathBuf, CachedDirRow>,
+    kv_upserts: HashMap<String, (String, i64)>,
+    git_upserts: HashMap<String, CachedGitVerdictRow>,
+    bookmark_upserts: HashMap<String, fsevents::FsBookmark>,
+}
+
+impl PendingWrites {
+    fn is_empty(&self) -> bool {
+        self.dir_upserts.is_empty()
+            && self.kv_upserts.is_empty()
+            && self.git_upserts.is_empty()
+            && self.bookmark_upserts.is_empty()
+    }
+}
+
+impl Drop for DirSizeCache {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 impl CachedDirRow {
@@ -351,7 +400,8 @@ struct CacheUpsertRow {
 }
 
 impl DirSizeCache {
-    /// Open (or create) `<state_dir>/dir_cache.sqlite` in WAL mode with `busy_timeout=3000`.
+    /// Open (or create) `<state_dir>/dir_cache.sqlite` in WAL mode with `busy_timeout=5000`,
+    /// and preload all cached rows into in-memory `RwLock` maps for ~50ns lock-free reads.
     pub fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir).map_err(|source| WsgcError::Io {
             path: state_dir.to_path_buf(),
@@ -391,6 +441,11 @@ impl DirSizeCache {
                  overflow_epoch INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
                  full_reconcile_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS kv_cache (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );",
         )?;
         // Forward-compatible migration if a minimal 8-column table already existed.
@@ -402,17 +457,335 @@ impl DirSizeCache {
             "ALTER TABLE dir_sizes ADD COLUMN ext_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+
+        let (dir_map, kv_map, git_map, bookmarks_map) = Self::preload_all(&conn);
+        let last_prune_at = bookmarks_map
+            .get(DIR_CACHE_LAST_PRUNE_KEY)
+            .map(|b| b.updated_at)
+            .unwrap_or(0);
+
         Ok(Self {
             conn: Mutex::new(conn),
+            dir_map: RwLock::new(dir_map),
+            kv_map: RwLock::new(kv_map),
+            git_map: RwLock::new(git_map),
+            bookmarks_map: RwLock::new(bookmarks_map),
+            pending: Mutex::new(PendingWrites::default()),
+            last_prune_at: AtomicI64::new(last_prune_at),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             child_hits: AtomicUsize::new(0),
         })
     }
 
+    #[allow(clippy::type_complexity)]
+    fn preload_all(
+        conn: &Connection,
+    ) -> (
+        HashMap<PathBuf, CachedDirRow>,
+        HashMap<String, (String, i64)>,
+        HashMap<String, CachedGitVerdictRow>,
+        HashMap<String, fsevents::FsBookmark>,
+    ) {
+        let mut dir_map = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
+             FROM dir_sizes",
+        ) && let Ok(rows) = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            Ok((
+                PathBuf::from(path),
+                CachedDirRow {
+                    dev: row.get::<_, i64>(1)? as u64,
+                    top_mtime: row.get(2)?,
+                    top_ctime: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                    file_count: row.get::<_, i64>(5)?.max(0) as u64,
+                    newest_mtime: row.get(6)?,
+                    cached_at: row.get(7)?,
+                    markers_json: row.get(8)?,
+                    ext_json: row.get(9)?,
+                },
+            ))
+        }) {
+            for (k, v) in rows.flatten() {
+                dir_map.insert(k, v);
+            }
+        }
+
+        let mut kv_map = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT key, value_json, updated_at FROM kv_cache")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, String>(1)?, row.get::<_, i64>(2)?),
+                ))
+            })
+        {
+            for (k, v) in rows.flatten() {
+                kv_map.insert(k, v);
+            }
+        }
+
+        let mut git_map = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path, top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
+             FROM git_verdicts",
+        ) && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                CachedGitVerdictRow {
+                    top_mtime: row.get(1)?,
+                    git_index_mtime: row.get(2)?,
+                    git_head_mtime: row.get(3)?,
+                    git_packed_refs_mtime: row.get(4)?,
+                    cached_at: row.get(5)?,
+                    verdict_json: row.get(6)?,
+                },
+            ))
+        }) {
+            for (k, v) in rows.flatten() {
+                git_map.insert(k, v);
+            }
+        }
+
+        let mut bookmarks_map = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+             FROM fs_bookmarks",
+        ) && let Ok(rows) = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            Ok((
+                key.clone(),
+                fsevents::FsBookmark {
+                    key,
+                    volume_uuid_or_boot_id: row.get(1)?,
+                    cursor: row.get::<_, i64>(2)? as u64,
+                    overflow_epoch: row.get::<_, i64>(3)? as u64,
+                    updated_at: row.get(4)?,
+                    full_reconcile_at: row.get(5)?,
+                },
+            ))
+        }) {
+            for (k, v) in rows.flatten() {
+                bookmarks_map.insert(k, v);
+            }
+        }
+
+        (dir_map, kv_map, git_map, bookmarks_map)
+    }
+
+    #[cfg(test)]
+    fn reload_from_db(&self) {
+        self.flush();
+        let (dir_map, kv_map, git_map, bookmarks_map) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            Self::preload_all(&conn)
+        };
+        *self.dir_map.write().unwrap_or_else(|e| e.into_inner()) = dir_map;
+        *self.kv_map.write().unwrap_or_else(|e| e.into_inner()) = kv_map;
+        *self.git_map.write().unwrap_or_else(|e| e.into_inner()) = git_map;
+        *self
+            .bookmarks_map
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bookmarks_map;
+    }
+
     /// Best-effort open for read-only callers that should degrade gracefully if `state_dir` is unwritable.
     pub fn open_optional(state_dir: &Path) -> Option<Self> {
         Self::open(state_dir).ok()
+    }
+
+    /// Flush all buffered `dir_sizes`, `kv_cache`, `git_verdicts`, and `fs_bookmarks` writes
+    /// to SQLite in a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+    ///
+    /// Idempotent and a zero-I/O no-op when no writes are pending. Also invoked automatically
+    /// in `Drop` so callers that do not explicitly call `flush()` still persist cleanly.
+    pub fn flush(&self) {
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+        }
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+
+        if !batch.dir_upserts.is_empty()
+            && let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO dir_sizes (
+                     path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(path) DO UPDATE SET
+                     dev = excluded.dev,
+                     top_mtime = excluded.top_mtime,
+                     top_ctime = excluded.top_ctime,
+                     size_bytes = excluded.size_bytes,
+                     file_count = excluded.file_count,
+                     newest_mtime = excluded.newest_mtime,
+                     cached_at = excluded.cached_at,
+                     markers_json = excluded.markers_json,
+                     ext_json = excluded.ext_json",
+            )
+        {
+            for (path, row) in &batch.dir_upserts {
+                let path_key = path.to_string_lossy();
+                let _ = stmt.execute(params![
+                    path_key.as_ref(),
+                    row.dev as i64,
+                    row.top_mtime,
+                    row.top_ctime,
+                    row.size_bytes as i64,
+                    row.file_count as i64,
+                    row.newest_mtime,
+                    row.cached_at,
+                    row.markers_json,
+                    row.ext_json,
+                ]);
+            }
+        }
+
+        if !batch.kv_upserts.is_empty()
+            && let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO kv_cache (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+            )
+        {
+            for (key, (value_json, updated_at)) in &batch.kv_upserts {
+                let _ = stmt.execute(params![key, value_json, updated_at]);
+            }
+        }
+
+        if !batch.git_upserts.is_empty()
+            && let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO git_verdicts (
+                     path, top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(path) DO UPDATE SET
+                     top_mtime = excluded.top_mtime,
+                     git_index_mtime = excluded.git_index_mtime,
+                     git_head_mtime = excluded.git_head_mtime,
+                     git_packed_refs_mtime = excluded.git_packed_refs_mtime,
+                     cached_at = excluded.cached_at,
+                     verdict_json = excluded.verdict_json",
+            )
+        {
+            for (path_key, row) in &batch.git_upserts {
+                let _ = stmt.execute(params![
+                    path_key,
+                    row.top_mtime,
+                    row.git_index_mtime,
+                    row.git_head_mtime,
+                    row.git_packed_refs_mtime,
+                    row.cached_at,
+                    row.verdict_json,
+                ]);
+            }
+        }
+
+        if !batch.bookmark_upserts.is_empty()
+            && let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO fs_bookmarks (
+                     key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                     volume_uuid_or_boot_id = excluded.volume_uuid_or_boot_id,
+                     cursor = excluded.cursor,
+                     overflow_epoch = excluded.overflow_epoch,
+                     updated_at = excluded.updated_at,
+                     full_reconcile_at = excluded.full_reconcile_at",
+            )
+        {
+            for bm in batch.bookmark_upserts.values() {
+                let _ = stmt.execute(params![
+                    bm.key,
+                    bm.volume_uuid_or_boot_id,
+                    bm.cursor as i64,
+                    bm.overflow_epoch as i64,
+                    bm.updated_at,
+                    bm.full_reconcile_at,
+                ]);
+            }
+        }
+
+        let _ = tx.commit();
+    }
+
+    /// Look up a cached JSON payload from the preloaded in-memory `kv_cache` map (~50ns).
+    /// Returns `Some(value_json)` only when `0 <= now_ts - updated_at <= max_age_secs`.
+    pub fn get_kv(&self, key: &str, max_age_secs: i64, now_ts: i64) -> Option<String> {
+        if max_age_secs < 0 {
+            return None;
+        }
+        let map = self.kv_map.read().unwrap_or_else(|e| e.into_inner());
+        let (val, updated_at) = map.get(key)?;
+        if now_ts >= *updated_at && now_ts.saturating_sub(*updated_at) <= max_age_secs {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Return the most recently cached `DirStats` for `path` on `expected_dev` if cached within
+    /// `max_age_secs` regardless of `top_mtime`/`top_ctime`.
+    ///
+    /// SAFETY: ONLY for directories ALREADY proven `ActivityState::Active` (vetoed) by a live
+    /// process/queue/T3 detector, to avoid spending seconds walking 100k churning compiler files
+    /// inside an actively building `target/` directory that cannot be cleaned anyway.
+    pub fn get_recent_any(
+        &self,
+        path: &Path,
+        expected_dev: u64,
+        now_ts: i64,
+        max_age_secs: i64,
+    ) -> Option<DirStats> {
+        if max_age_secs < 0 {
+            return None;
+        }
+        let map = self.dir_map.read().unwrap_or_else(|e| e.into_inner());
+        let row = map.get(path)?;
+        if row.dev == expected_dev
+            && now_ts >= row.cached_at
+            && now_ts.saturating_sub(row.cached_at) <= max_age_secs
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(row.clone().into_dir_stats())
+        } else {
+            None
+        }
+    }
+
+    /// Insert or update a cached JSON payload in the in-memory `kv_cache` map immediately and
+    /// queue it for batched persistence on `flush()` / `Drop`.
+    pub fn put_kv(&self, key: &str, value_json: String, now_ts: i64) {
+        {
+            let mut map = self.kv_map.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(key.to_string(), (value_json.clone(), now_ts));
+        }
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .kv_upserts
+                .insert(key.to_string(), (value_json, now_ts));
+        }
     }
 
     /// Return `(hits, misses)` recorded for top-level lookups on this cache handle.
@@ -423,104 +796,127 @@ impl DirSizeCache {
         )
     }
 
-    /// Return hierarchical depth-1/depth-2 child directory cache hits recorded on this handle.
+    /// Return hierarchical depth-1..6 child directory cache hits recorded on this handle.
     pub fn child_hits(&self) -> usize {
         self.child_hits.load(Ordering::Relaxed)
     }
 
-    /// Drop cached directory and git-verdict entries older than 30 days relative to `now_ts`.
+    /// Drop cached directory, kv, and git-verdict entries older than 30 days relative to `now_ts`.
     ///
     /// Throttled to at most once per hour via `fs_bookmarks["wsgc:dir_cache_last_prune"]`
     /// so warm scans execute zero SQLite write transactions.
     pub fn prune_stale(&self, now_ts: i64) -> usize {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let last_prune: Option<i64> = conn
-            .query_row(
-                "SELECT updated_at FROM fs_bookmarks WHERE key = ?1",
-                params![DIR_CACHE_LAST_PRUNE_KEY],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some(updated_at) = last_prune
-            && updated_at > 0
-            && now_ts.saturating_sub(updated_at) < DIR_CACHE_PRUNE_INTERVAL_SECS
-        {
+        let last_local = self.last_prune_at.load(Ordering::Relaxed);
+        if last_local > 0 && now_ts.saturating_sub(last_local) < DIR_CACHE_PRUNE_INTERVAL_SECS {
             return 0;
         }
 
+        // Persist any buffered writes before deleting stale rows so SQLite and in-memory maps agree.
+        self.flush();
+
         let cutoff = now_ts - 30 * 86_400;
-        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
-            return 0;
+        let deleted = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let last_prune: Option<i64> = conn
+                .query_row(
+                    "SELECT updated_at FROM fs_bookmarks WHERE key = ?1",
+                    params![DIR_CACHE_LAST_PRUNE_KEY],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(updated_at) = last_prune
+                && updated_at > 0
+                && now_ts.saturating_sub(updated_at) < DIR_CACHE_PRUNE_INTERVAL_SECS
+            {
+                self.last_prune_at.store(updated_at, Ordering::Relaxed);
+                return 0;
+            }
+
+            let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+                return 0;
+            };
+            let _ = tx.execute(
+                "DELETE FROM git_verdicts WHERE cached_at < ?1",
+                params![cutoff],
+            );
+            let _ = tx.execute(
+                "DELETE FROM kv_cache WHERE updated_at < ?1",
+                params![cutoff],
+            );
+            let deleted = tx
+                .execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
+                .unwrap_or(0);
+            let _ = tx.execute(
+                "INSERT INTO fs_bookmarks (
+                     key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+                 )
+                 VALUES (?1, '', 0, 0, ?2, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                     updated_at = excluded.updated_at,
+                     full_reconcile_at = excluded.full_reconcile_at",
+                params![DIR_CACHE_LAST_PRUNE_KEY, now_ts],
+            );
+            let _ = tx.commit();
+            deleted
         };
-        let _ = tx.execute(
-            "DELETE FROM git_verdicts WHERE cached_at < ?1",
-            params![cutoff],
-        );
-        let deleted = tx
-            .execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
-            .unwrap_or(0);
-        let _ = tx.execute(
-            "INSERT INTO fs_bookmarks (
-                 key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
-             )
-             VALUES (?1, '', 0, 0, ?2, ?2)
-             ON CONFLICT(key) DO UPDATE SET
-                 updated_at = excluded.updated_at,
-                 full_reconcile_at = excluded.full_reconcile_at",
-            params![DIR_CACHE_LAST_PRUNE_KEY, now_ts],
-        );
-        let _ = tx.commit();
+
+        self.last_prune_at.store(now_ts, Ordering::Relaxed);
+        {
+            let mut dir_map = self.dir_map.write().unwrap_or_else(|e| e.into_inner());
+            dir_map.retain(|_, row| row.cached_at >= cutoff);
+        }
+        {
+            let mut git_map = self.git_map.write().unwrap_or_else(|e| e.into_inner());
+            git_map.retain(|_, row| row.cached_at >= cutoff);
+        }
+        {
+            let mut kv_map = self.kv_map.write().unwrap_or_else(|e| e.into_inner());
+            kv_map.retain(|_, (_, ts)| *ts >= cutoff);
+        }
+        {
+            let mut bm_map = self
+                .bookmarks_map
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            bm_map.insert(
+                DIR_CACHE_LAST_PRUNE_KEY.to_string(),
+                fsevents::FsBookmark {
+                    key: DIR_CACHE_LAST_PRUNE_KEY.to_string(),
+                    volume_uuid_or_boot_id: String::new(),
+                    cursor: 0,
+                    overflow_epoch: 0,
+                    updated_at: now_ts,
+                    full_reconcile_at: now_ts,
+                },
+            );
+        }
         deleted
     }
 
-    /// Fetch a persisted kernel filesystem change bookmark (`fs_bookmarks` table).
+    /// Fetch a persisted kernel filesystem change bookmark (`fs_bookmarks` table, preloaded).
     pub fn get_fs_bookmark(&self, key: &str) -> Option<fsevents::FsBookmark> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
-             FROM fs_bookmarks WHERE key = ?1",
-            params![key],
-            |row| {
-                Ok(fsevents::FsBookmark {
-                    key: row.get(0)?,
-                    volume_uuid_or_boot_id: row.get(1)?,
-                    cursor: row.get::<_, i64>(2)? as u64,
-                    overflow_epoch: row.get::<_, i64>(3)? as u64,
-                    updated_at: row.get(4)?,
-                    full_reconcile_at: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let map = self
+            .bookmarks_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(key).cloned()
     }
 
-    /// Persist (upsert) a kernel filesystem change bookmark into `fs_bookmarks`.
+    /// Persist (upsert) a kernel filesystem change bookmark in memory and queue for `flush()`.
     pub fn put_fs_bookmark(&self, bm: &fsevents::FsBookmark) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute(
-            "INSERT INTO fs_bookmarks (
-                 key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(key) DO UPDATE SET
-                 volume_uuid_or_boot_id = excluded.volume_uuid_or_boot_id,
-                 cursor = excluded.cursor,
-                 overflow_epoch = excluded.overflow_epoch,
-                 updated_at = excluded.updated_at,
-                 full_reconcile_at = excluded.full_reconcile_at",
-            params![
-                bm.key,
-                bm.volume_uuid_or_boot_id,
-                bm.cursor as i64,
-                bm.overflow_epoch as i64,
-                bm.updated_at,
-                bm.full_reconcile_at,
-            ],
-        );
+        {
+            let mut map = self
+                .bookmarks_map
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(bm.key.clone(), bm.clone());
+        }
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.bookmark_upserts.insert(bm.key.clone(), bm.clone());
+        }
     }
 
     /// Return cached `DirStats` ONLY if the stored entry is genuinely cold, within TTL,
@@ -536,8 +932,7 @@ impl DirSizeCache {
         cold_idle_secs: i64,
         ttl_secs: i64,
     ) -> Option<DirStats> {
-        let path_key = path.to_string_lossy();
-        let row = self.lookup(path_key.as_ref())?;
+        let row = self.lookup(path)?;
         row.into_valid_cold(
             expected_dev,
             top_mtime,
@@ -548,7 +943,7 @@ impl DirSizeCache {
         )
     }
 
-    /// Look up a cached git safety verdict for a genuinely cold worktree.
+    /// Look up a cached git safety verdict for a genuinely cold worktree (preloaded ~50ns).
     ///
     /// Served ONLY when `is_cold` is true, all 4 mtimes match exactly, and entry age < `ttl_secs`.
     #[allow(clippy::too_many_arguments)]
@@ -567,41 +962,22 @@ impl DirSizeCache {
             return None;
         }
         let path_key = path.to_string_lossy();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<(i64, i64, i64, i64, i64, String)> = conn
-            .query_row(
-                "SELECT top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
-                 FROM git_verdicts WHERE path = ?1",
-                params![path_key.as_ref()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let (r_top, r_idx, r_head, r_packed, cached_at, verdict_json) = row?;
-        if r_top == top_mtime
-            && r_idx == git_index_mtime
-            && r_head == git_head_mtime
-            && r_packed == git_packed_refs_mtime
-            && now_ts >= cached_at
-            && now_ts.saturating_sub(cached_at) < ttl_secs
+        let map = self.git_map.read().unwrap_or_else(|e| e.into_inner());
+        let row = map.get(path_key.as_ref())?;
+        if row.top_mtime == top_mtime
+            && row.git_index_mtime == git_index_mtime
+            && row.git_head_mtime == git_head_mtime
+            && row.git_packed_refs_mtime == git_packed_refs_mtime
+            && now_ts >= row.cached_at
+            && now_ts.saturating_sub(row.cached_at) < ttl_secs
         {
-            serde_json::from_str(&verdict_json).ok()
+            serde_json::from_str(&row.verdict_json).ok()
         } else {
             None
         }
     }
 
-    /// Upsert a git safety verdict into `git_verdicts` keyed by `(path, 4 mtimes)`.
+    /// Upsert a git safety verdict into memory and queue for batched persistence on `flush()`.
     #[allow(clippy::too_many_arguments)]
     pub fn put_git_verdict(
         &self,
@@ -616,137 +992,78 @@ impl DirSizeCache {
         let Ok(verdict_json) = serde_json::to_string(verdict) else {
             return;
         };
-        let path_key = path.to_string_lossy();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute(
-            "INSERT INTO git_verdicts (
-                 path, top_mtime, git_index_mtime, git_head_mtime, git_packed_refs_mtime, cached_at, verdict_json
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path) DO UPDATE SET
-                 top_mtime = excluded.top_mtime,
-                 git_index_mtime = excluded.git_index_mtime,
-                 git_head_mtime = excluded.git_head_mtime,
-                 git_packed_refs_mtime = excluded.git_packed_refs_mtime,
-                 cached_at = excluded.cached_at,
-                 verdict_json = excluded.verdict_json",
-            params![
-                path_key.as_ref(),
-                top_mtime,
-                git_index_mtime,
-                git_head_mtime,
-                git_packed_refs_mtime,
-                now_ts,
-                verdict_json,
-            ],
-        );
+        let path_key = path.to_string_lossy().into_owned();
+        let row = CachedGitVerdictRow {
+            top_mtime,
+            git_index_mtime,
+            git_head_mtime,
+            git_packed_refs_mtime,
+            cached_at: now_ts,
+            verdict_json,
+        };
+        {
+            let mut map = self.git_map.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(path_key.clone(), row.clone());
+        }
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.git_upserts.insert(path_key, row);
+        }
     }
 
-    fn lookup(&self, path_key: &str) -> Option<CachedDirRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
-             FROM dir_sizes WHERE path = ?1",
-            params![path_key],
-            |row| {
-                Ok(CachedDirRow {
-                    dev: row.get::<_, i64>(0)? as u64,
-                    top_mtime: row.get(1)?,
-                    top_ctime: row.get(2)?,
-                    size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-                    file_count: row.get::<_, i64>(4)?.max(0) as u64,
-                    newest_mtime: row.get(5)?,
-                    cached_at: row.get(6)?,
-                    markers_json: row.get(7)?,
-                    ext_json: row.get(8)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+    fn lookup(&self, path: impl AsRef<Path>) -> Option<CachedDirRow> {
+        let map = self.dir_map.read().unwrap_or_else(|e| e.into_inner());
+        map.get(path.as_ref()).cloned()
     }
 
     fn lookup_batch(&self, paths: &[PathBuf]) -> Vec<Option<CachedDirRow>> {
         if paths.is_empty() {
             return Vec::new();
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(mut stmt) = conn.prepare_cached(
-            "SELECT dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
-             FROM dir_sizes WHERE path = ?1",
-        ) else {
-            return (0..paths.len()).map(|_| None).collect();
-        };
-        paths
-            .iter()
-            .map(|p| {
-                let key = p.to_string_lossy();
-                stmt.query_row(params![key.as_ref()], |row| {
-                    Ok(CachedDirRow {
-                        dev: row.get::<_, i64>(0)? as u64,
-                        top_mtime: row.get(1)?,
-                        top_ctime: row.get(2)?,
-                        size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-                        file_count: row.get::<_, i64>(4)?.max(0) as u64,
-                        newest_mtime: row.get(5)?,
-                        cached_at: row.get(6)?,
-                        markers_json: row.get(7)?,
-                        ext_json: row.get(8)?,
-                    })
-                })
-                .optional()
-                .ok()
-                .flatten()
-            })
-            .collect()
+        let map = self.dir_map.read().unwrap_or_else(|e| e.into_inner());
+        paths.iter().map(|p| map.get(p).cloned()).collect()
     }
 
     fn upsert_batch(&self, rows: &[CacheUpsertRow], cached_at: i64) {
         if rows.is_empty() {
             return;
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
-            return;
-        };
-        if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT INTO dir_sizes (
-                 path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(path) DO UPDATE SET
-                 dev = excluded.dev,
-                 top_mtime = excluded.top_mtime,
-                 top_ctime = excluded.top_ctime,
-                 size_bytes = excluded.size_bytes,
-                 file_count = excluded.file_count,
-                 newest_mtime = excluded.newest_mtime,
-                 cached_at = excluded.cached_at,
-                 markers_json = excluded.markers_json,
-                 ext_json = excluded.ext_json",
-        ) {
-            for r in rows {
-                let path_key = r.path.to_string_lossy();
+        let prepared: Vec<(PathBuf, CachedDirRow)> = rows
+            .iter()
+            .map(|r| {
                 let markers_json =
                     serde_json::to_string(&r.stats.markers).unwrap_or_else(|_| "[]".into());
                 let ext_json = serde_json::to_string(&r.stats.extension_bytes)
                     .unwrap_or_else(|_| "{}".into());
-                let _ = stmt.execute(params![
-                    path_key.as_ref(),
-                    r.dev as i64,
-                    r.top_mtime,
-                    r.top_ctime,
-                    r.stats.total_bytes as i64,
-                    r.stats.file_count as i64,
-                    r.stats.newest_mtime_secs,
-                    cached_at,
-                    markers_json,
-                    ext_json,
-                ]);
+                (
+                    r.path.clone(),
+                    CachedDirRow {
+                        dev: r.dev,
+                        top_mtime: r.top_mtime,
+                        top_ctime: r.top_ctime,
+                        size_bytes: r.stats.total_bytes,
+                        file_count: r.stats.file_count,
+                        newest_mtime: r.stats.newest_mtime_secs,
+                        cached_at,
+                        markers_json,
+                        ext_json,
+                    },
+                )
+            })
+            .collect();
+
+        {
+            let mut map = self.dir_map.write().unwrap_or_else(|e| e.into_inner());
+            for (p, row) in &prepared {
+                map.insert(p.clone(), row.clone());
             }
         }
-        let _ = tx.commit();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (p, row) in prepared {
+                pending.dir_upserts.insert(p, row);
+            }
+        }
     }
 }
 
@@ -903,14 +1220,11 @@ pub fn measure_directory_cached_with_delta(
         && d.is_subtree_clean(path)
         && !d.requires_meta_check_for(path)
         && path.parent().is_none_or(|p| d.is_dir_itself_clean(p))
+        && let Some(row) = c.lookup(path)
+        && let Some(stats) = row.into_valid_delta_clean(expected_dev, now_ts, ttl_secs)
     {
-        let path_key = path.to_string_lossy();
-        if let Some(row) = c.lookup(path_key.as_ref())
-            && let Some(stats) = row.into_valid_delta_clean(expected_dev, now_ts, ttl_secs)
-        {
-            c.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(stats);
-        }
+        c.hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(stats);
     }
 
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
@@ -940,20 +1254,18 @@ pub fn measure_directory_cached_with_delta(
     let top_ctime = root_meta.ctime();
 
     if let Some(d) = active_delta {
-        if d.is_subtree_clean(path) {
-            let path_key = path.to_string_lossy();
-            if let Some(row) = c.lookup(path_key.as_ref())
-                && let Some(stats) = row.into_valid_delta_clean_with_meta(
-                    expected_dev,
-                    top_mtime,
-                    top_ctime,
-                    now_ts,
-                    ttl_secs,
-                )
-            {
-                c.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(stats);
-            }
+        if d.is_subtree_clean(path)
+            && let Some(row) = c.lookup(path)
+            && let Some(stats) = row.into_valid_delta_clean_with_meta(
+                expected_dev,
+                top_mtime,
+                top_ctime,
+                now_ts,
+                ttl_secs,
+            )
+        {
+            c.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(stats);
         }
         // If `d.available && !d.is_subtree_clean(path)`, kernel explicitly flagged a change
         // inside this subtree (potentially deep without bumping `top_mtime`) -> MUST miss!
@@ -986,6 +1298,11 @@ pub fn measure_directory_cached_with_delta(
         return Ok(stats);
     }
 
+    let max_cache_depth = if active_delta.is_some() {
+        MAX_DIRTY_CACHE_DEPTH
+    } else {
+        DEFAULT_MAX_CACHE_DEPTH
+    };
     let mut batch_writes: Vec<CacheUpsertRow> = Vec::new();
     let stats = measure_dir_cached_recursive(
         c,
@@ -996,7 +1313,7 @@ pub fn measure_directory_cached_with_delta(
         cold_idle_secs,
         ttl_secs,
         0,
-        DEFAULT_MAX_CACHE_DEPTH,
+        max_cache_depth,
         active_delta,
         &mut batch_writes,
     )?;
@@ -1203,10 +1520,16 @@ fn measure_dir_cached_recursive(
         u64,
     )|
      -> Option<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> {
-        let should_recurse = depth + 1 < max_cache_depth
+        let standard_recurse = depth + 1 < DEFAULT_MAX_CACHE_DEPTH
             && (depth == 0
                 || prev_files >= HIERARCHICAL_RECURSE_MIN_FILES
                 || (delta_active && prev_files >= CHILD_CACHE_MIN_FILES));
+        // Targeted deep dirty-branch descent: when a kernel delta proves only a deeper
+        // descendant changed (e.g. `target/debug/deps/...`), recurse ONLY down that dirty
+        // branch up to `MAX_DIRTY_CACHE_DEPTH` (6) while serving every clean sibling in ~50ns.
+        let dirty_branch_recurse = depth + 1 < max_cache_depth
+            && delta.is_some_and(|d| d.is_dirty_ancestor(&child_path));
+        let should_recurse = standard_recurse || dirty_branch_recurse;
         if should_recurse {
             let mut local_writes = Vec::new();
             let cs = measure_dir_cached_recursive(
@@ -2308,6 +2631,7 @@ mod tests {
 
         // Inject SQLite sentinels into BOTH depth-2 `archived_batch` and depth-3 `old_shard`
         // to prove Run 3 serves BOTH from SQLite without touching disk!
+        cache.flush();
         let d2_sentinel: i64 = 50_000_000;
         let d3_sentinel: i64 = 70_000_000;
         {
@@ -2331,6 +2655,7 @@ mod tests {
                 "depth-3 old_shard must be persisted"
             );
         }
+        cache.reload_from_db();
 
         // Run 3: BOTH depth-2 (`archived_batch`) AND depth-3 (`old_shard`) HIT SQLite (+2 child_hits)!
         let s3 = measure_directory_cached(
@@ -2374,6 +2699,7 @@ mod tests {
 
         // Re-inject depth-2 sentinel, then modify depth-2 `archived_batch` on disk ->
         // MUST invalidate depth-2 immediately while depth-3 `old_shard` STILL hits!
+        cache.flush();
         {
             let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
             assert_eq!(
@@ -2385,6 +2711,7 @@ mod tests {
                 1
             );
         }
+        cache.reload_from_db();
         std::fs::write(l2_cold.join("added_file.o"), vec![9u8; 4096]).unwrap();
         set_path_mtime(&l2_cold.join("added_file.o"), now_ts - 60);
         set_path_mtime(&l2_cold, now_ts - 60);
@@ -2531,6 +2858,7 @@ mod tests {
         assert_eq!(cache.stats(), (0, 1));
 
         // Inject sentinel into root row in SQLite to prove O(1) cache hit without touching disk!
+        cache.flush();
         let root_sentinel: i64 = 99_000_000;
         let clean_child_sentinel: i64 = 44_000_000;
         {
@@ -2552,6 +2880,7 @@ mod tests {
                 1
             );
         }
+        cache.reload_from_db();
 
         // 2. With kernel-clean delta: HOT dir hits in O(1) (returns sentinel)!
         let clean_delta = fsevents::FsChangeDelta {
@@ -2657,5 +2986,180 @@ mod tests {
         assert!(cache.lookup("/tmp/fresh_1").is_some());
         let bm2 = cache.get_fs_bookmark(DIR_CACHE_LAST_PRUNE_KEY).unwrap();
         assert_eq!(bm2.updated_at, base_ts + 3_600);
+    }
+
+    #[test]
+    fn dir_size_cache_kv_flush_and_preload_across_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let base_ts: i64 = 1_800_000_000;
+
+        {
+            let cache = DirSizeCache::open(&state_dir).unwrap();
+            // Empty flush is an idempotent no-op.
+            cache.flush();
+            assert!(cache.get_kv("collector:nix", 300, base_ts).is_none());
+
+            cache.put_kv("collector:nix", r#"{"dead_bytes":12345}"#.into(), base_ts);
+            // Immediate lock-free memory hit BEFORE flush().
+            assert_eq!(
+                cache.get_kv("collector:nix", 300, base_ts + 120).as_deref(),
+                Some(r#"{"dead_bytes":12345}"#)
+            );
+            // Expired max_age -> miss.
+            assert!(cache.get_kv("collector:nix", 60, base_ts + 120).is_none());
+            // Clock skew (now_ts < updated_at) -> miss.
+            assert!(cache.get_kv("collector:nix", 300, base_ts - 1).is_none());
+
+            // Also test dir_sizes + bookmark buffered persistence via explicit flush() + Drop.
+            cache.upsert_batch(
+                &[CacheUpsertRow {
+                    path: PathBuf::from("/tmp/preloaded_dir"),
+                    dev: 42,
+                    top_mtime: base_ts - 500,
+                    top_ctime: base_ts - 500,
+                    stats: DirStats {
+                        total_bytes: 987_654,
+                        file_count: 77,
+                        newest_mtime_secs: base_ts - 500,
+                        ..Default::default()
+                    },
+                }],
+                base_ts,
+            );
+            cache.flush();
+            // Update again without explicit flush -> Drop safety net must persist!
+            cache.put_kv("collector:brew", r#"{"reclaimable":42}"#.into(), base_ts + 5);
+        }
+
+        // Reopen fresh handle: both flushed AND drop-flushed rows must be preloaded in memory!
+        let reopened = DirSizeCache::open(&state_dir).unwrap();
+        assert_eq!(
+            reopened.get_kv("collector:nix", 300, base_ts + 100).as_deref(),
+            Some(r#"{"dead_bytes":12345}"#)
+        );
+        assert_eq!(
+            reopened.get_kv("collector:brew", 300, base_ts + 100).as_deref(),
+            Some(r#"{"reclaimable":42}"#)
+        );
+        let dir_row = reopened
+            .lookup("/tmp/preloaded_dir")
+            .expect("preloaded dir_sizes row must survive reopen");
+        assert_eq!(dir_row.size_bytes, 987_654);
+        assert_eq!(dir_row.file_count, 77);
+    }
+
+    #[test]
+    fn targeted_deep_dirty_branch_descent_caches_depth4_to_6_clean_siblings() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        // Simulate workspace/repo/target/debug/{build,incremental,deps}/{clean,dirty}
+        // Depth 0: workspace
+        // Depth 1: repo
+        // Depth 2: target
+        // Depth 3: debug
+        // Depth 4: build (clean sibling) vs incremental (dirty ancestor)
+        // Depth 5: clean_crate (clean sibling) vs active_crate (dirty leaf)
+        let workspace = tmp.path().join("workspace");
+        let debug_dir = workspace.join("repo/target/debug");
+        let d4_clean_build = debug_dir.join("build");
+        let d4_dirty_inc = debug_dir.join("incremental");
+        let d5_clean_crate = d4_dirty_inc.join("clean_crate");
+        let d5_dirty_crate = d4_dirty_inc.join("active_crate");
+        std::fs::create_dir_all(&d4_clean_build).unwrap();
+        std::fs::create_dir_all(&d5_clean_crate).unwrap();
+        std::fs::create_dir_all(&d5_dirty_crate).unwrap();
+
+        // Populate >= DEEP_CHILD_CACHE_MIN_FILES (64) in clean siblings so they qualify for caching.
+        for i in 0..70usize {
+            std::fs::write(d4_clean_build.join(format!("b_{:03}.o", i)), vec![1u8; 1024]).unwrap();
+            std::fs::write(d5_clean_crate.join(format!("c_{:03}.o", i)), vec![2u8; 1024]).unwrap();
+        }
+        for i in 0..5usize {
+            std::fs::write(d5_dirty_crate.join(format!("live_{}.o", i)), vec![3u8; 512]).unwrap();
+        }
+
+        let dev = std::fs::symlink_metadata(&workspace).unwrap().dev();
+        let now_ts = Utc::now().timestamp();
+        set_tree_mtime(&workspace, now_ts - 5);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+
+        // Scan 1 (mid-build): delta flags ONLY depth-5 `active_crate`.
+        // Targeted dirty-branch descent must recurse depth 0 -> 1 -> 2 -> 3 -> 4 (`incremental`)
+        // and persist clean depth-4 `build` and clean depth-5 `clean_crate`!
+        let mut delta1 = fsevents::FsChangeDelta {
+            available: true,
+            source: "test:cargo_build".into(),
+            ..Default::default()
+        };
+        delta1.record_dirty_dir(&d5_dirty_crate);
+
+        let s1 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &workspace,
+            dev,
+            now_ts,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&delta1),
+        )
+        .unwrap();
+        let live1 = measure_directory(&workspace, dev).unwrap();
+        assert_eq!(s1.total_bytes, live1.total_bytes);
+        assert_eq!(s1.file_count, 145);
+
+        // Flush and inject sentinels into depth-4 `build` and depth-5 `clean_crate`
+        // to prove Scan 2 serves BOTH from cache without re-walking disk!
+        cache.flush();
+        let d4_sentinel: i64 = 11_000_000;
+        let d5_sentinel: i64 = 22_000_000;
+        {
+            let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![d4_sentinel, d4_clean_build.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1,
+                "depth-4 clean sibling `build` must be cached"
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![d5_sentinel, d5_clean_crate.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1,
+                "depth-5 clean sibling `clean_crate` must be cached"
+            );
+        }
+        cache.reload_from_db();
+
+        // Scan 2: `active_crate` mutates again while `build` and `clean_crate` stay clean.
+        std::fs::write(d5_dirty_crate.join("live_extra.o"), vec![9u8; 4096]).unwrap();
+        let hits_before = cache.child_hits();
+        let s2 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &workspace,
+            dev,
+            now_ts + 10,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&delta1),
+        )
+        .unwrap();
+        assert_eq!(
+            cache.child_hits() - hits_before,
+            2,
+            "both depth-4 `build` and depth-5 `clean_crate` must hit cache during mid-build scan"
+        );
+        assert_eq!(s2.file_count, 146);
+        assert!(
+            s2.total_bytes >= (d4_sentinel + d5_sentinel) as u64 + 4096,
+            "expected both deep sibling sentinels + live active_crate bytes, got {}",
+            s2.total_bytes
+        );
     }
 }

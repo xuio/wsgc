@@ -13,13 +13,27 @@ use std::time::Duration;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_BTRFS_JSON_AGE_SECS: i64 = 6 * 3600;
 const TMUTIL_CACHE_FILENAME: &str = "fs_health_tmutil_cache.json";
-const TMUTIL_CACHE_TTL_SECS: i64 = 300;
+const TMUTIL_CACHE_TTL_SECS: i64 = 120;
 const TMUTIL_CACHE_BYPASS_PROCS: &[&str] = &["backupd", "tmutil"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TmutilSnapshotCache {
     cached_at: i64,
+    #[serde(default)]
+    root_free_bytes: Option<u64>,
     snapshots: Vec<String>,
+}
+
+/// Returns `true` if `/` free space changed by strictly more than 1% relative to the
+/// cached free-space reading, triggering immediate cache invalidation via `statvfs(2)`.
+fn free_space_changed_over_1pct(cached_free: Option<u64>, current_free: Option<u64>) -> bool {
+    let (Some(prev), Some(curr)) = (cached_free, current_free) else {
+        return false;
+    };
+    if prev == 0 {
+        return curr > 0;
+    }
+    curr.abs_diff(prev).saturating_mul(100) > prev
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -27,6 +41,7 @@ fn load_cached_tmutil_snapshots(
     state_dir: &Path,
     now_ts: i64,
     bypass_active: bool,
+    current_root_free: Option<u64>,
 ) -> Option<Vec<String>> {
     if bypass_active {
         return None;
@@ -38,16 +53,25 @@ fn load_cached_tmutil_snapshots(
     if !(0..=TMUTIL_CACHE_TTL_SECS).contains(&age) {
         return None;
     }
+    if free_space_changed_over_1pct(parsed.root_free_bytes, current_root_free) {
+        return None;
+    }
     Some(parsed.snapshots)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn save_cached_tmutil_snapshots(state_dir: &Path, now_ts: i64, snapshots: &[String]) {
+fn save_cached_tmutil_snapshots(
+    state_dir: &Path,
+    now_ts: i64,
+    snapshots: &[String],
+    root_free_bytes: Option<u64>,
+) {
     if std::fs::create_dir_all(state_dir).is_err() {
         return;
     }
     let payload = TmutilSnapshotCache {
         cached_at: now_ts,
+        root_free_bytes,
         snapshots: snapshots.to_vec(),
     };
     let Ok(json) = serde_json::to_string(&payload) else {
@@ -141,8 +165,8 @@ pub fn collect(
 }
 
 /// Same as `collect`, additionally caching macOS `tmutil listlocalsnapshots /` output in
-/// `<state_dir>/fs_health_tmutil_cache.json` (5m TTL, bypassed whenever `backupd` or `tmutil`
-/// is running).
+/// `<state_dir>/fs_health_tmutil_cache.json` (120s TTL, invalidated immediately if `/` free
+/// space changes by >1% via `statvfs(2)` or whenever `backupd`/`tmutil` is running).
 pub fn collect_with_state_dir(
     cfg: &FsHealthCollectorConfig,
     state_dir: Option<&Path>,
@@ -213,8 +237,12 @@ fn collect_impl(
         let bypass_active = proc_snap
             .map(|ps| ps.any_process_named(TMUTIL_CACHE_BYPASS_PROCS))
             .unwrap_or(false);
-        let cached_snaps = state_dir
-            .and_then(|sd| load_cached_tmutil_snapshots(sd, now.timestamp(), bypass_active));
+        let current_root_free = crate::fs::volume::statvfs_bytes(Path::new("/"))
+            .ok()
+            .map(|(_, avail)| avail);
+        let cached_snaps = state_dir.and_then(|sd| {
+            load_cached_tmutil_snapshots(sd, now.timestamp(), bypass_active, current_root_free)
+        });
 
         let snaps_res: Option<(Vec<String>, bool)> = if let Some(snaps) = cached_snaps {
             Some((snaps, true))
@@ -234,7 +262,12 @@ fn collect_impl(
                     if let Some(sd) = state_dir
                         && !bypass_active
                     {
-                        save_cached_tmutil_snapshots(sd, now.timestamp(), &snaps);
+                        save_cached_tmutil_snapshots(
+                            sd,
+                            now.timestamp(),
+                            &snaps,
+                            current_root_free,
+                        );
                     }
                     Some((snaps, false))
                 }
@@ -594,23 +627,43 @@ com.apple.TimeMachine.2026-12-29-093015.local
     }
 
     #[test]
-    fn tmutil_snapshot_cache_hits_expires_and_bypasses_active_backupd_or_tmutil() {
+    fn tmutil_snapshot_cache_hits_expires_invalidates_on_free_space_delta_and_bypasses_procs() {
         use std::collections::HashSet;
 
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path();
         let snaps = vec!["com.apple.TimeMachine.2026-12-29-120000.local".to_string()];
         let t0 = 1_800_000_000i64;
-        save_cached_tmutil_snapshots(state_dir, t0, &snaps);
+        let base_free = 100 * GIB;
+        save_cached_tmutil_snapshots(state_dir, t0, &snaps, Some(base_free));
 
-        // Hit within 300s TTL when idle.
+        // Hit within 120s TTL when idle and free space drifted <= 1% (0.5 GiB = 0.5%).
         assert_eq!(
-            load_cached_tmutil_snapshots(state_dir, t0 + 150, false),
+            load_cached_tmutil_snapshots(
+                state_dir,
+                t0 + 60,
+                false,
+                Some(base_free - 512 * 1024 * 1024)
+            ),
             Some(snaps.clone())
         );
 
-        // Miss after TTL (> 300s).
-        assert!(load_cached_tmutil_snapshots(state_dir, t0 + 301, false).is_none());
+        // Immediate invalidation when `/` free space changed by > 1% (2 GiB = 2%).
+        assert!(
+            load_cached_tmutil_snapshots(state_dir, t0 + 5, false, Some(base_free - 2 * GIB))
+                .is_none(),
+            "free-space change >1% must immediately invalidate fs_health cache"
+        );
+        assert!(
+            load_cached_tmutil_snapshots(state_dir, t0 + 5, false, Some(base_free + 2 * GIB))
+                .is_none(),
+            "free-space increase >1% must immediately invalidate fs_health cache"
+        );
+
+        // Miss after TTL (> 120s).
+        assert!(
+            load_cached_tmutil_snapshots(state_dir, t0 + 121, false, Some(base_free)).is_none()
+        );
 
         // Bypassed whenever `backupd` or `tmutil` is active in ProcessSnapshot.
         for proc_name in TMUTIL_CACHE_BYPASS_PROCS {
@@ -631,6 +684,7 @@ com.apple.TimeMachine.2026-12-29-093015.local
                     state_dir,
                     t0 + 10,
                     snap.any_process_named(TMUTIL_CACHE_BYPASS_PROCS),
+                    Some(base_free),
                 )
                 .is_none()
             );

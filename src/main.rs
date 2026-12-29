@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use wsgc::advise;
 use wsgc::collectors::ScanProfile;
 use wsgc::config::Policy;
+use wsgc::detectors::external_queue::ExternalQueuesSnapshot;
 use wsgc::detectors::lease;
 use wsgc::detectors::process::ProcessSnapshot;
 use wsgc::executor;
@@ -23,6 +24,10 @@ struct Cli {
     /// Path to host TOML policy file
     #[arg(long, short, global = true, default_value = "/etc/wsgc/policy.toml")]
     config: PathBuf,
+
+    /// Print per-phase millisecond profiling timings to stderr (also enabled via WSGC_TIMINGS=1)
+    #[arg(long, global = true)]
+    timings: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -83,6 +88,12 @@ enum Commands {
     },
     /// Fast (<1s, zero disk walk) runaway-writer watchdog: traces live heavy disk writers back to the responsible agent/thread
     WatchWriters {
+        /// Skip immediately (<1ms) if a local external queue (e.g. fsq) holds an active timing lease
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        respect_timing_lease: bool,
+        /// Bypass the fast local timing-lease early exit
+        #[arg(long)]
+        ignore_timing_lease: bool,
         #[arg(long)]
         json: bool,
     },
@@ -135,6 +146,12 @@ enum Commands {
         profile: String,
         #[arg(long)]
         prometheus_out: Option<PathBuf>,
+        /// Skip immediately (<1ms) if a local external queue (e.g. fsq) holds an active timing lease
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        respect_timing_lease: bool,
+        /// Bypass the fast local timing-lease early exit
+        #[arg(long)]
+        ignore_timing_lease: bool,
         #[arg(long)]
         json: bool,
     },
@@ -292,11 +309,15 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         other => {
+            let show_timings = should_print_timings(cli.timings);
             let policy = Policy::load(&cli.config)?;
             match other {
                 Commands::Scan { profile, json } | Commands::Plan { profile, json } => {
                     let sp = parse_profile(&profile);
-                    let plan = planner::build_plan_with_profile(&policy, sp)?;
+                    let (plan, timings) = planner::build_plan_with_profile_and_timings(&policy, sp)?;
+                    if show_timings {
+                        eprint!("{}", timings.render_stderr());
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&plan)?);
                     } else {
@@ -305,7 +326,11 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Commands::Radar { json } => {
-                    let plan = planner::build_plan(&policy)?;
+                    let (plan, timings) =
+                        planner::build_plan_with_profile_and_timings(&policy, ScanProfile::Full)?;
+                    if show_timings {
+                        eprint!("{}", timings.render_stderr());
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&plan.radar)?);
                     } else {
@@ -392,7 +417,30 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                         Ok(ExitCode::SUCCESS)
                     }
                 },
-                Commands::WatchWriters { json } => {
+                Commands::WatchWriters {
+                    respect_timing_lease,
+                    ignore_timing_lease,
+                    json,
+                } => {
+                    if respect_timing_lease
+                        && !ignore_timing_lease
+                        && let Some(reason) = check_local_timing_lease(&policy)
+                    {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "skipped": true,
+                                    "timing_lease_veto": reason,
+                                    "live_writers": [],
+                                    "nudges": [],
+                                }))?
+                            );
+                        } else {
+                            println!("Skipping wsgc watch-writers: {}", reason);
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     let rep = provenance::watch_live_writers(&policy)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -555,10 +603,32 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                 Commands::Run {
                     profile,
                     prometheus_out,
+                    respect_timing_lease,
+                    ignore_timing_lease,
                     json,
                 } => {
+                    if respect_timing_lease
+                        && !ignore_timing_lease
+                        && let Some(reason) = check_local_timing_lease(&policy)
+                    {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "skipped": true,
+                                    "timing_lease_veto": reason,
+                                }))?
+                            );
+                        } else {
+                            println!("Skipping wsgc run: {}", reason);
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     let sp = parse_profile(&profile);
-                    let plan = planner::build_plan_with_profile(&policy, sp)?;
+                    let (plan, timings) = planner::build_plan_with_profile_and_timings(&policy, sp)?;
+                    if show_timings {
+                        eprint!("{}", timings.render_stderr());
+                    }
                     let report = executor::apply_plan(&policy, &plan)?;
                     if let Some(ref prom_path) = prometheus_out {
                         telemetry::write_prometheus_atomic(&policy, &plan, prom_path)?;
@@ -655,6 +725,27 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
             }
         }
     }
+}
+
+fn should_print_timings(cli_flag: bool) -> bool {
+    if cli_flag {
+        return true;
+    }
+    match std::env::var("WSGC_TIMINGS") {
+        Ok(val) => matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+fn check_local_timing_lease(policy: &Policy) -> Option<String> {
+    if policy.external_queues.is_empty() {
+        return None;
+    }
+    let queues: Vec<_> = policy.external_queues.values().cloned().collect();
+    ExternalQueuesSnapshot::has_local_active_timing_lease(&queues)
 }
 
 fn parse_profile(raw: &str) -> ScanProfile {

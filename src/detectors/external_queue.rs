@@ -77,6 +77,31 @@ impl ExternalQueuesSnapshot {
         None
     }
 
+    /// Ultra-fast (<0.5ms, zero SSH, zero subprocesses) early-exit check for an active local
+    /// `fsq` timing lease across configured queues.
+    ///
+    /// Inspects ONLY local (`ssh_host.is_none()`) `fsq` queues via `<jobs_dir>/../state/leases.jsonl`
+    /// and returns `Some(reason)` if a non-expired timing lease is currently active, else `None`.
+    pub fn has_local_active_timing_lease(
+        queues: &[crate::config::ExternalQueueConfig],
+    ) -> Option<String> {
+        for cfg in queues {
+            if cfg.kind != "fsq" || cfg.ssh_host.is_some() {
+                continue;
+            }
+            let Some(ref local_dir) = cfg.jobs_dir else {
+                continue;
+            };
+            if check_local_fsq_timing_lease(local_dir, &[]) == Some(true) {
+                return Some(format!(
+                    "local fsq queue for host '{}' holds an active timing lease",
+                    cfg.host_alias
+                ));
+            }
+        }
+        None
+    }
+
     pub fn check_path(&self, root_name: &str, candidate: &Path) -> DetectorVerdict {
         let canon = canonical_or_raw(candidate);
         for q in &self.queues {
@@ -326,6 +351,15 @@ fn extract_fsq_job_dir(
 struct LeaseEventLine {
     #[serde(default)]
     ev: Option<String>,
+    #[serde(default)]
+    expires_at: Option<f64>,
+}
+
+fn unix_now_secs_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// Fast local timing-lease check (<0.2ms, zero subprocesses) for local `fsq` pools:
@@ -394,7 +428,15 @@ pub fn check_local_fsq_timing_lease(
             continue;
         };
         match parsed.ev.as_deref() {
-            Some("open") => return Some(true),
+            Some("open") => {
+                if let Some(exp) = parsed.expires_at
+                    && exp > 0.0
+                    && exp <= unix_now_secs_f64()
+                {
+                    return Some(false);
+                }
+                return Some(true);
+            }
             Some("close") => return Some(false),
             Some("bulk_open" | "bulk_close") => continue,
             _ => continue,
@@ -638,5 +680,98 @@ timing (mmm): open until 08:00; share 12/60 min; lease held by job 22199 (remain
         let cmd = build_remote_fsq_jobs_cmd("~/.fsq/jobs").unwrap();
         assert!(!cmd.contains("python3"));
         assert!(cmd.contains("'~/.fsq/jobs'"));
+    }
+
+    #[test]
+    fn has_local_active_timing_lease_checks_local_fsq_only_without_ssh_or_subprocesses() {
+        let tmp = TempDir::new().unwrap();
+        let jobs_dir = tmp.path().join("jobs");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let leases = state_dir.join("leases.jsonl");
+
+        let make_cfg = |kind: &str, ssh: Option<&str>, jdir: Option<PathBuf>| {
+            crate::config::ExternalQueueConfig {
+                kind: kind.into(),
+                host_alias: "mmm".into(),
+                jobs_dir: jdir,
+                ssh_host: ssh.map(ToOwned::to_owned),
+                remote_jobs_dir: None,
+                timing_status_cmd: vec!["nonexistent-fsq-cmd".into()],
+                protected_roots: vec!["work".into()],
+                min_idle_hours_between_jobs: 48,
+                notify_thread_id: None,
+            }
+        };
+
+        // Remote SSH queue with local jobs_dir set is still skipped (zero SSH).
+        let remote_cfg = make_cfg("fsq", Some("unreachable.invalid"), Some(jobs_dir.clone()));
+        let other_cfg = make_cfg("slurm", None, Some(jobs_dir.clone()));
+        let local_cfg = make_cfg("fsq", None, Some(jobs_dir.clone()));
+
+        // Missing leases.jsonl -> None (never spawns timing_status_cmd).
+        assert!(
+            super::ExternalQueuesSnapshot::has_local_active_timing_lease(std::slice::from_ref(
+                &local_cfg
+            ))
+            .is_none()
+        );
+
+        // Open timing lease -> Some(reason) for local, None for remote/non-fsq.
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 55001, \"start\": 1798536276.0, \"strict\": false}\n",
+        )
+        .unwrap();
+        assert!(
+            super::ExternalQueuesSnapshot::has_local_active_timing_lease(&[
+                remote_cfg.clone(),
+                other_cfg.clone()
+            ])
+            .is_none()
+        );
+        let reason = super::ExternalQueuesSnapshot::has_local_active_timing_lease(&[
+            remote_cfg,
+            local_cfg.clone(),
+        ])
+        .expect("local active open timing lease must return Some");
+        assert!(reason.contains("mmm"));
+        assert!(reason.contains("timing lease"));
+
+        // Explicitly expired open lease -> None.
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 55002, \"start\": 1.0, \"expires_at\": 100.0}\n",
+        )
+        .unwrap();
+        assert!(
+            super::ExternalQueuesSnapshot::has_local_active_timing_lease(std::slice::from_ref(
+                &local_cfg
+            ))
+            .is_none()
+        );
+
+        // Future non-expired open lease -> Some.
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 55003, \"start\": 1.0, \"expires_at\": 9999999999.0}\n",
+        )
+        .unwrap();
+        assert!(
+            super::ExternalQueuesSnapshot::has_local_active_timing_lease(std::slice::from_ref(
+                &local_cfg
+            ))
+            .is_some()
+        );
+
+        // Closed lease -> None.
+        std::fs::write(
+            &leases,
+            "{\"ev\": \"open\", \"job\": 55003, \"start\": 1.0}\n\
+             {\"ev\": \"close\", \"job\": 55003, \"start\": 1.0, \"end\": 2.0, \"why\": \"done\"}\n",
+        )
+        .unwrap();
+        assert!(super::ExternalQueuesSnapshot::has_local_active_timing_lease(&[local_cfg]).is_none());
     }
 }

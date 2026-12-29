@@ -92,6 +92,12 @@ in
       default = 16384;
       description = "Maximum dirty-directory events retained in the live FSEvents ring buffer.";
     };
+
+    flushMs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2000;
+      description = "FSEvents coalescing latency and JSON flush interval in milliseconds (higher values reduce fseventsd wakeups).";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -174,6 +180,8 @@ in
             cfg.fsJournal.outputFile
             "--max-events"
             (toString cfg.fsJournal.maxEvents)
+            "--flush-ms"
+            (toString cfg.fsJournal.flushMs)
           ];
           ProcessType = "Background";
           LowPriorityBackgroundIO = true;

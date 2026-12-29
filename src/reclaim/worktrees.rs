@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const BLOATED_GIT_DIR_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const BLOATED_GIT_LFS_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +26,7 @@ pub enum WorktreeDisposition {
     CleanLocalOnly,
     ActiveProtected,
     DirtyOrRisky,
+    OrphanedPrunable,
 }
 
 impl WorktreeDisposition {
@@ -34,6 +36,7 @@ impl WorktreeDisposition {
             Self::CleanLocalOnly => "clean_local_only",
             Self::ActiveProtected => "active_protected",
             Self::DirtyOrRisky => "dirty_or_risky",
+            Self::OrphanedPrunable => "orphaned_prunable",
         }
     }
 }
@@ -59,7 +62,11 @@ pub struct WorktreeAuditItem {
 pub struct BloatedGitRepo {
     pub repo_path: PathBuf,
     pub git_dir_bytes: u64,
+    #[serde(default)]
+    pub git_lfs_bytes: u64,
     pub suggested_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs_suggested_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +77,8 @@ pub struct WorktreesAuditReport {
     pub clean_local_only_bytes: u64,
     pub dirty_or_risky_bytes: u64,
     pub active_protected_bytes: u64,
+    #[serde(default)]
+    pub orphaned_prunable_bytes: u64,
     pub items: Vec<WorktreeAuditItem>,
     pub bloated_git_repos: Vec<BloatedGitRepo>,
 }
@@ -83,15 +92,32 @@ struct DiscoveredWorktree {
     pool_kind: String,
 }
 
-/// Strictly read-only audit of all linked Git worktrees and bloated `.git` directories
-/// across configured `policy.roots`.
+/// Strictly read-only audit of all linked Git worktrees and bloated `.git` / `.git/lfs`
+/// directories across configured `policy.roots`.
 pub fn audit_worktrees(policy: &Policy) -> Result<WorktreesAuditReport> {
-    audit_worktrees_with_git_threshold(policy, BLOATED_GIT_DIR_THRESHOLD_BYTES)
+    audit_worktrees_with_thresholds(
+        policy,
+        BLOATED_GIT_DIR_THRESHOLD_BYTES,
+        BLOATED_GIT_LFS_THRESHOLD_BYTES,
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn audit_worktrees_with_git_threshold(
     policy: &Policy,
     bloated_git_threshold_bytes: u64,
+) -> Result<WorktreesAuditReport> {
+    audit_worktrees_with_thresholds(
+        policy,
+        bloated_git_threshold_bytes,
+        bloated_git_threshold_bytes.min(BLOATED_GIT_LFS_THRESHOLD_BYTES),
+    )
+}
+
+fn audit_worktrees_with_thresholds(
+    policy: &Policy,
+    bloated_git_threshold_bytes: u64,
+    bloated_lfs_threshold_bytes: u64,
 ) -> Result<WorktreesAuditReport> {
     let now = Utc::now();
     let t3_snap = T3Snapshot::load(&policy.t3);
@@ -137,6 +163,7 @@ fn audit_worktrees_with_git_threshold(
                     rcfg,
                     expected_dev,
                     bloated_git_threshold_bytes,
+                    bloated_lfs_threshold_bytes,
                     &mut seen_worktrees,
                     &mut seen_repos,
                     &mut discovered,
@@ -195,6 +222,7 @@ fn audit_worktrees_with_git_threshold(
     let mut clean_local_only_bytes = 0u64;
     let mut dirty_or_risky_bytes = 0u64;
     let mut active_protected_bytes = 0u64;
+    let mut orphaned_prunable_bytes = 0u64;
 
     for item in &items {
         total_bytes = total_bytes.saturating_add(item.size_bytes);
@@ -211,6 +239,9 @@ fn audit_worktrees_with_git_threshold(
             WorktreeDisposition::ActiveProtected => {
                 active_protected_bytes = active_protected_bytes.saturating_add(item.size_bytes);
             }
+            WorktreeDisposition::OrphanedPrunable => {
+                orphaned_prunable_bytes = orphaned_prunable_bytes.saturating_add(item.size_bytes);
+            }
         }
     }
 
@@ -221,6 +252,7 @@ fn audit_worktrees_with_git_threshold(
         clean_local_only_bytes,
         dirty_or_risky_bytes,
         active_protected_bytes,
+        orphaned_prunable_bytes,
         items,
         bloated_git_repos,
     })
@@ -315,6 +347,7 @@ fn discover_in_projects_root(
     rcfg: &RootConfig,
     expected_dev: u64,
     bloated_git_threshold_bytes: u64,
+    bloated_lfs_threshold_bytes: u64,
     seen_worktrees: &mut HashSet<PathBuf>,
     seen_repos: &mut HashSet<PathBuf>,
     out: &mut Vec<DiscoveredWorktree>,
@@ -352,25 +385,43 @@ fn discover_in_projects_root(
                 });
             }
         } else if dot_git.is_dir() && is_same_dev_dir(&dot_git, expected_dev) {
-            // Check `.git` directory bloat on every top-level Git repo in project roots.
+            // Check `.git` and `.git/lfs` bloat on every top-level Git repo in project roots.
             let repo_canon = canonical_or_raw(&proj_dir);
             if seen_repos.insert(repo_canon)
                 && let Ok(git_stats) = measure_directory(&dot_git, expected_dev)
-                && git_stats.total_bytes >= bloated_git_threshold_bytes
             {
-                bloated_git_repos.push(BloatedGitRepo {
-                    repo_path: proj_dir.clone(),
-                    git_dir_bytes: git_stats.total_bytes,
-                    suggested_command: format!(
-                        "git -C {} gc --prune=now",
-                        shell_quote_path(&proj_dir)
-                    ),
-                });
+                let lfs_dir = dot_git.join("lfs");
+                let git_lfs_bytes = if is_same_dev_dir(&lfs_dir, expected_dev) {
+                    measure_directory(&lfs_dir, expected_dev)
+                        .map(|s| s.total_bytes)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let lfs_bloated = git_lfs_bytes >= bloated_lfs_threshold_bytes;
+                if git_stats.total_bytes >= bloated_git_threshold_bytes || lfs_bloated {
+                    bloated_git_repos.push(BloatedGitRepo {
+                        repo_path: proj_dir.clone(),
+                        git_dir_bytes: git_stats.total_bytes,
+                        git_lfs_bytes,
+                        suggested_command: format!(
+                            "git -C {} gc --prune=now",
+                            shell_quote_path(&proj_dir)
+                        ),
+                        lfs_suggested_command: lfs_bloated.then(|| {
+                            format!(
+                                "git -C {} lfs prune --dry-run",
+                                shell_quote_path(&proj_dir)
+                            )
+                        }),
+                    });
+                }
             }
         }
 
-        // Discover repo-local worktree pools: `.codex-worktrees/*`, `.worktrees/*`,
-        // `.claude/worktrees/*`, `*-worktrees/*`, `*_worktrees/*`.
+        // Discover repo-local AI worktree pools: `.codex-worktrees/*`, `.claude/worktrees/*`,
+        // `.claude-worktrees/*`, `.codex/worktrees/*`, `.worktrees/*`, `.agent-worktrees/*`,
+        // `*-worktrees/*`, `*_worktrees/*`.
         for pool_dir in find_repo_worktree_pools(&proj_dir, expected_dev) {
             if is_hard_denied_path(&pool_dir) {
                 continue;
@@ -413,11 +464,9 @@ fn classify_worktree(
 ) -> Option<WorktreeAuditItem> {
     let stats = measure_directory(&wt.worktree_path, wt.expected_dev).ok()?;
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    let orphaned_gitdir = detect_orphaned_gitdir(&wt.worktree_path);
     let repo_root =
         resolve_main_repo_root(&wt.worktree_path).unwrap_or_else(|| wt.fallback_repo_root.clone());
-
-    let git_info = inspect_git_worktree(&wt.worktree_path);
-    let detached_head = git_info.is_git_repo && git_info.branch.is_none();
 
     // 1. Check live activity/protection detectors (fail-closed: Active or Unknown -> ActiveProtected).
     let verdicts = [
@@ -440,21 +489,54 @@ fn classify_worktree(
     }
 
     if !active_reasons.is_empty() {
+        let (branch, detached_head, safe_ignored_count) = if orphaned_gitdir.is_some() {
+            (None, false, 0)
+        } else {
+            let gi = inspect_git_worktree(&wt.worktree_path);
+            let det = gi.is_git_repo && gi.branch.is_none();
+            (gi.branch, det, gi.safe_ignored_count)
+        };
         return Some(WorktreeAuditItem {
             repo_root,
             worktree_path: wt.worktree_path.clone(),
             pool_kind: wt.pool_kind.clone(),
-            branch: git_info.branch,
+            branch,
             detached_head,
             size_bytes: stats.total_bytes,
             idle_hours,
             disposition: WorktreeDisposition::ActiveProtected,
-            safe_ignored_count: git_info.safe_ignored_count,
+            safe_ignored_count,
             reasons: active_reasons,
             suggested_command: None,
             bundle_backup_command: None,
         });
     }
+
+    // 1b. Cross-host orphaned/prunable linked worktree: `.git` file points to a `gitdir:`
+    // target that does not exist on this host (e.g. macOS `/Users/...` copied onto Linux).
+    // Strictly report-only: never falsely claim `clean_pushed` or fail with opaque git errors!
+    if let Some(missing_gitdir) = orphaned_gitdir {
+        return Some(WorktreeAuditItem {
+            repo_root,
+            worktree_path: wt.worktree_path.clone(),
+            pool_kind: wt.pool_kind.clone(),
+            branch: None,
+            detached_head: false,
+            size_bytes: stats.total_bytes,
+            idle_hours,
+            disposition: WorktreeDisposition::OrphanedPrunable,
+            safe_ignored_count: 0,
+            reasons: vec![format!(
+                "report-only: cross-host orphaned/prunable AI worktree (missing gitdir: {})",
+                missing_gitdir.display()
+            )],
+            suggested_command: None,
+            bundle_backup_command: None,
+        });
+    }
+
+    let git_info = inspect_git_worktree(&wt.worktree_path);
+    let detached_head = git_info.is_git_repo && git_info.branch.is_none();
 
     // 2. Check Git cleanliness / integrity risks.
     let mut dirty_reasons = Vec::new();
@@ -657,9 +739,20 @@ pub fn render_worktrees_audit(rep: &WorktreesAuditReport) -> String {
         format_bytes(rep.dirty_or_risky_bytes)
     ));
     out.push_str(&format!(
-        "  active_protected: {}\n",
+        "  active_protected:  {}\n",
         format_bytes(rep.active_protected_bytes)
     ));
+    if rep.orphaned_prunable_bytes > 0
+        || rep
+            .items
+            .iter()
+            .any(|i| i.disposition == WorktreeDisposition::OrphanedPrunable)
+    {
+        out.push_str(&format!(
+            "  orphaned_prunable: {}\n",
+            format_bytes(rep.orphaned_prunable_bytes)
+        ));
+    }
 
     if !rep.items.is_empty() {
         out.push_str("\nWorktrees:\n");
@@ -698,16 +791,25 @@ pub fn render_worktrees_audit(rep: &WorktreesAuditReport) -> String {
 
     if !rep.bloated_git_repos.is_empty() {
         out.push_str(&format!(
-            "\nBloated .git Directories (>= 1 GiB, {} repo(s)):\n",
+            "\nBloated .git / .git/lfs Directories ({} repo(s)):\n",
             rep.bloated_git_repos.len()
         ));
         for repo in &rep.bloated_git_repos {
+            let lfs_suffix = if repo.git_lfs_bytes > 0 {
+                format!(" (lfs: {})", format_bytes(repo.git_lfs_bytes))
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {:>10}  {}\n      gc: {}\n",
+                "  {:>10}{}  {}\n      gc: {}\n",
                 format_bytes(repo.git_dir_bytes),
+                lfs_suffix,
                 repo.repo_path.display(),
                 repo.suggested_command
             ));
+            if let Some(ref lfs_cmd) = repo.lfs_suggested_command {
+                out.push_str(&format!("      lfs: {}\n", lfs_cmd));
+            }
         }
     }
 
@@ -769,9 +871,45 @@ fn resolve_main_repo_root(wt_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Detect whether a linked Git worktree's `.git` file contains `gitdir: <target>`
+/// pointing to a non-existent path on this host (e.g. a macOS worktree synced onto Linux).
+pub fn detect_orphaned_gitdir(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = wt_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4096 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&dot_git).ok()?;
+    let target_raw = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    if target_raw.is_empty() {
+        return None;
+    }
+    let p = Path::new(target_raw);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        wt_path.join(p)
+    };
+    if !resolved.exists() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
     let mut pools = Vec::new();
-    for fixed in [".codex-worktrees", ".worktrees", ".claude/worktrees"] {
+    for fixed in [
+        ".codex-worktrees",
+        ".claude/worktrees",
+        ".claude-worktrees",
+        ".codex/worktrees",
+        ".worktrees",
+        ".agent-worktrees",
+    ] {
         let p = proj_dir.join(fixed);
         if is_same_dev_dir(&p, expected_dev) {
             pools.push(p);
@@ -780,9 +918,7 @@ fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> 
     if let Ok(entries) = std::fs::read_dir(proj_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if (name.ends_with("-worktrees") || name.ends_with("_worktrees"))
-                && name != ".codex-worktrees"
-            {
+            if name.ends_with("-worktrees") || name.ends_with("_worktrees") {
                 let p = entry.path();
                 if is_same_dev_dir(&p, expected_dev) {
                     pools.push(p);
@@ -887,6 +1023,112 @@ mod tests {
         assert!(rep.bloated_git_repos[0].git_dir_bytes >= 4096);
         assert!(rep.bloated_git_repos[0].suggested_command.contains("gc --prune=now"));
         let rendered = render_worktrees_audit(&rep);
-        assert!(rendered.contains("Bloated .git Directories"));
+        assert!(rendered.contains("Bloated .git"));
+    }
+
+    #[test]
+    fn audit_discovers_all_ai_worktree_pools_cross_host_orphaned_and_git_lfs() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("projects/cross-host-repo");
+        let lfs_dir = proj.join(".git/lfs/objects/aa");
+        std::fs::create_dir_all(&lfs_dir).unwrap();
+        std::fs::write(lfs_dir.join("blob.bin"), vec![1u8; 8192]).unwrap();
+
+        let pools = [
+            ".codex-worktrees/lane-codex",
+            ".claude/worktrees/lane-claude",
+            ".claude-worktrees/lane-claude-flat",
+            ".codex/worktrees/lane-codex-nested",
+            ".worktrees/lane-generic",
+            ".agent-worktrees/lane-agent",
+        ];
+        for rel in pools {
+            let wt = proj.join(rel);
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(
+                wt.join(".git"),
+                format!("gitdir: /Users/moritz/missing-host/repo/.git/worktrees/{}\n", rel),
+            )
+            .unwrap();
+            std::fs::write(wt.join("data.bin"), vec![2u8; 2048]).unwrap();
+        }
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "projects".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: tmp.path().join("projects"),
+                kind: RootKind::Projects,
+                allow_project_config: true,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: BTreeMap::new(),
+            },
+        );
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        // Thresholds: git_dir = 1 GiB (not met), lfs = 4 KiB (met!).
+        let rep = audit_worktrees_with_thresholds(&policy, BLOATED_GIT_DIR_THRESHOLD_BYTES, 4096)
+            .unwrap();
+        assert_eq!(rep.total_worktrees, 6);
+        assert!(rep.orphaned_prunable_bytes >= 6 * 2048);
+        assert_eq!(rep.clean_pushed_bytes, 0);
+        for item in &rep.items {
+            assert_eq!(item.disposition, WorktreeDisposition::OrphanedPrunable);
+            assert!(item.suggested_command.is_none());
+            assert!(
+                item.reasons
+                    .iter()
+                    .any(|r| r.contains("orphaned/prunable") && r.contains("missing gitdir"))
+            );
+        }
+
+        assert_eq!(rep.bloated_git_repos.len(), 1);
+        assert!(rep.bloated_git_repos[0].git_lfs_bytes >= 8192);
+        assert!(
+            rep.bloated_git_repos[0]
+                .lfs_suggested_command
+                .as_deref()
+                .unwrap_or("")
+                .contains("lfs prune --dry-run")
+        );
+        let rendered = render_worktrees_audit(&rep);
+        assert!(rendered.contains("orphaned_prunable:"));
+        assert!(rendered.contains("lfs:"));
     }
 }

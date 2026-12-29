@@ -5,8 +5,8 @@ use crate::config::XcodeSimulatorsCollectorConfig;
 use crate::detectors::process::ProcessSnapshot;
 use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
-    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
-    measure_directory_cached_with_delta,
+    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS,
+    RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached_with_delta,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -573,6 +573,40 @@ pub fn collect_with_delta(
         &mut items,
     );
 
+    // 6. ~/Library/Developer/Xcode/Archives (signed app archives & dSYMs — strictly report-only).
+    collect_xcode_report_only_dir(
+        &crate::config::expand_tilde(&PathBuf::from("~/Library/Developer/Xcode/Archives")),
+        "xcode_archives",
+        "Xcode Archives (report-only)",
+        "report-only: signed app archives & dSYMs; review and delete via Xcode Organizer",
+        64 * 1024 * 1024,
+        now,
+        state_dir,
+        shared_dir_cache,
+        delta,
+        &mut lazy_dir_cache,
+        next_id,
+        &mut items,
+    );
+
+    // 7. ~/Library/Developer/Xcode/UserData/Previews (SwiftUI Previews simulators — strictly report-only).
+    collect_xcode_report_only_dir(
+        &crate::config::expand_tilde(&PathBuf::from(
+            "~/Library/Developer/Xcode/UserData/Previews",
+        )),
+        "xcode_previews",
+        "Xcode SwiftUI Previews cache (report-only)",
+        "report-only: Xcode SwiftUI Previews simulator data; clean via `xcrun simctl --set previews delete all`",
+        64 * 1024 * 1024,
+        now,
+        state_dir,
+        shared_dir_cache,
+        delta,
+        &mut lazy_dir_cache,
+        next_id,
+        &mut items,
+    );
+
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
     let reclaimable_bytes = items
         .iter()
@@ -593,6 +627,63 @@ pub fn collect_with_delta(
         reclaimable_bytes,
         items,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_xcode_report_only_dir(
+    dir: &Path,
+    kind: &str,
+    label: &str,
+    block_reason: &str,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    state_dir: Option<&Path>,
+    shared_dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    lazy_dir_cache: &mut Option<Option<DirSizeCache>>,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let dir_cache = shared_dir_cache.or_else(|| {
+        lazy_dir_cache
+            .get_or_insert_with(|| state_dir.and_then(DirSizeCache::open_optional))
+            .as_ref()
+    });
+    let Ok(stats) = measure_directory_cached_with_delta(
+        dir_cache,
+        dir,
+        meta.dev(),
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        delta,
+    ) else {
+        return;
+    };
+    if stats.total_bytes < min_bytes {
+        return;
+    }
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    out.push(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "xcode_simulators".into(),
+        kind: kind.into(),
+        label: label.into(),
+        path: Some(dir.to_path_buf()),
+        size_bytes: stats.total_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: crate::config::CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![block_reason.into()],
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1009,5 +1100,107 @@ mod tests {
                 rep.detail
             );
         }
+    }
+
+    #[test]
+    fn xcode_archives_and_previews_report_only_and_hit_dir_cache_with_delta() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let archives = tmp.path().join("Archives");
+        let previews = tmp.path().join("UserData/Previews");
+        std::fs::create_dir_all(archives.join("2026-12-28/App.xcarchive")).unwrap();
+        std::fs::create_dir_all(previews.join("Simulator Devices/dev1")).unwrap();
+        std::fs::write(
+            archives.join("2026-12-28/App.xcarchive/app.bin"),
+            vec![1u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        std::fs::write(
+            previews.join("Simulator Devices/dev1/cache.bin"),
+            vec![2u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let now = Utc::now();
+        let mut lazy = None;
+        let mut next_id = 1usize;
+        let mut items = Vec::new();
+        collect_xcode_report_only_dir(
+            &archives,
+            "xcode_archives",
+            "Xcode Archives (report-only)",
+            "report-only: signed app archives",
+            1024 * 1024,
+            now,
+            Some(&state_dir),
+            Some(&cache),
+            None,
+            &mut lazy,
+            &mut next_id,
+            &mut items,
+        );
+        collect_xcode_report_only_dir(
+            &previews,
+            "xcode_previews",
+            "Xcode SwiftUI Previews cache (report-only)",
+            "report-only: previews",
+            1024 * 1024,
+            now,
+            Some(&state_dir),
+            Some(&cache),
+            None,
+            &mut lazy,
+            &mut next_id,
+            &mut items,
+        );
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert!(!item.eligible);
+            assert_eq!(item.action, crate::config::CollectorAction::Report);
+            assert_eq!(item.reclaimable_bytes, 0);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+        assert_eq!(cache.stats(), (0, 2));
+
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut items2 = Vec::new();
+        let mut next_id2 = 1usize;
+        collect_xcode_report_only_dir(
+            &archives,
+            "xcode_archives",
+            "Xcode Archives (report-only)",
+            "report-only: signed app archives",
+            1024 * 1024,
+            now,
+            Some(&state_dir),
+            Some(&cache),
+            Some(&clean_delta),
+            &mut lazy,
+            &mut next_id2,
+            &mut items2,
+        );
+        collect_xcode_report_only_dir(
+            &previews,
+            "xcode_previews",
+            "Xcode SwiftUI Previews cache (report-only)",
+            "report-only: previews",
+            1024 * 1024,
+            now,
+            Some(&state_dir),
+            Some(&cache),
+            Some(&clean_delta),
+            &mut lazy,
+            &mut next_id2,
+            &mut items2,
+        );
+        assert_eq!(items2.len(), 2);
+        assert_eq!(items2[0].size_bytes, items[0].size_bytes);
+        assert_eq!(items2[1].size_bytes, items[1].size_bytes);
+        assert_eq!(cache.stats(), (2, 2));
     }
 }

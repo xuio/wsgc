@@ -45,7 +45,54 @@ const RADAR_REGENERABLE_CHILDREN: &[&str] = &[
     ".gradle",
     "zig-out",
     ".zig-cache",
+    ".codex-worktrees",
+    ".claude",
+    ".mypy_cache",
+    ".pytest_cache",
+    "cmake-build-release",
+    "cmake-build-debug",
 ];
+
+const RADAR_ZONE_CACHE_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRadarZone {
+    schema: u32,
+    zone_dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    cached_at: i64,
+    summary: RadarZoneSummary,
+    entries: Vec<RadarEntry>,
+}
+
+fn build_zone_cache_key(
+    zone: &crate::config::RadarZoneConfig,
+    min_size_gib: u64,
+    known_paths: &[PathBuf],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(zone.name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(zone.path.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&zone.max_depth.to_le_bytes());
+    hasher.update(&min_size_gib.to_le_bytes());
+    for ex in &zone.exclude {
+        hasher.update(ex.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\xff");
+    let mut sorted_known: Vec<&PathBuf> = known_paths.iter().collect();
+    sorted_known.sort();
+    sorted_known.dedup();
+    for kp in sorted_known {
+        hasher.update(kp.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    let hex = hasher.finalize().to_hex();
+    format!("radar_zone:{}:{}", zone.path.display(), &hex.as_str()[..16])
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadarEntry {
@@ -135,6 +182,7 @@ pub fn scan_radar_cached(
 
     if let Some(ref cache) = dir_cache {
         let _ = cache.prune_stale(now.timestamp());
+        cache.flush();
     }
 
     report
@@ -184,10 +232,12 @@ pub fn scan_radar_with_delta(
     }
 
     let mut zone_summaries: Vec<RadarZoneSummary> = Vec::with_capacity(cfg.zones.len());
+    let mut cached_entries: Vec<RadarEntry> = Vec::new();
     let mut work_items: Vec<(usize, String, PathBuf)> = Vec::new();
+    let mut zones_to_cache: Vec<(usize, String, u64, i64, i64)> = Vec::new();
 
     for zone in &cfg.zones {
-        if !zone.path.is_dir() {
+        let Ok(base_meta) = std::fs::symlink_metadata(&zone.path) else {
             zone_summaries.push(RadarZoneSummary {
                 name: zone.name.clone(),
                 path: zone.path.clone(),
@@ -195,9 +245,6 @@ pub fn scan_radar_with_delta(
                 item_count: 0,
                 skipped_reason: Some("zone directory does not exist".into()),
             });
-            continue;
-        }
-        let Ok(base_meta) = std::fs::symlink_metadata(&zone.path) else {
             continue;
         };
         if base_meta.file_type().is_symlink() {
@@ -210,6 +257,54 @@ pub fn scan_radar_with_delta(
             });
             continue;
         }
+        if !base_meta.is_dir() {
+            zone_summaries.push(RadarZoneSummary {
+                name: zone.name.clone(),
+                path: zone.path.clone(),
+                total_unmanaged_bytes: 0,
+                item_count: 0,
+                skipped_reason: Some("zone directory does not exist".into()),
+            });
+            continue;
+        }
+
+        let zone_dev = base_meta.dev();
+        let zone_mtime = base_meta.mtime();
+        let zone_ctime = base_meta.ctime();
+        let zone_cache_key = build_zone_cache_key(zone, cfg.min_size_gib, &known_paths);
+        let zone_delta_clean = delta
+            .map(|d| d.is_subtree_clean(&zone.path) && !d.requires_meta_check_for(&zone.path))
+            .unwrap_or(false);
+
+        // Whole-zone delta cache fast path: when kernel FSEvents/fanotify proves the entire
+        // zone subtree is untouched, serve the whole zone summary + entries from in-memory KV
+        // cache with ZERO readdir/stat syscalls on zone children, while refreshing live T3
+        // state in-memory!
+        if zone_delta_clean
+            && let Some(dc) = dir_cache
+            && let Some(raw_json) = dc.get_kv(&zone_cache_key, RADAR_DIR_CACHE_TTL_SECS, now_ts)
+            && let Ok(cached) = serde_json::from_str::<CachedRadarZone>(&raw_json)
+            && cached.schema == RADAR_ZONE_CACHE_SCHEMA
+            && cached.zone_dev == zone_dev
+            && cached.top_mtime == zone_mtime
+            && cached.top_ctime == zone_ctime
+        {
+            let elapsed_hours = (now_ts.saturating_sub(cached.cached_at) as f64) / 3600.0;
+            zone_summaries.push(cached.summary);
+            for mut entry in cached.entries {
+                entry.idle_hours += elapsed_hours;
+                let tv = t3_snap.check_path(&entry.path, false);
+                entry.t3_state = match tv.state {
+                    ActivityState::Active => "active",
+                    ActivityState::Idle => "idle",
+                    ActivityState::Unknown => "unknown",
+                }
+                .to_string();
+                entry.t3_detail = tv.reason;
+                cached_entries.push(entry);
+            }
+            continue;
+        }
 
         let summary_idx = zone_summaries.len();
         zone_summaries.push(RadarZoneSummary {
@@ -219,6 +314,7 @@ pub fn scan_radar_with_delta(
             item_count: 0,
             skipped_reason: None,
         });
+        zones_to_cache.push((summary_idx, zone_cache_key, zone_dev, zone_mtime, zone_ctime));
 
         let excludes = build_zone_excludes(&zone.exclude);
         let depth = zone.max_depth.clamp(1, 3);
@@ -275,7 +371,10 @@ pub fn scan_radar_with_delta(
         let is_git_repo = dir.join(".git").exists();
         let has_worktrees = dir.join(".codex-worktrees").is_dir()
             || dir.join(".worktrees").is_dir()
-            || dir.join(".claude/worktrees").is_dir();
+            || dir.join(".claude/worktrees").is_dir()
+            || dir.join(".claude-worktrees").is_dir()
+            || dir.join(".codex/worktrees").is_dir()
+            || dir.join(".agent-worktrees").is_dir();
         let has_cachedir_tag = dir.join("CACHEDIR.TAG").is_file();
         let is_dated_backup = is_dated_backup_dir(dir);
 
@@ -334,12 +433,38 @@ pub fn scan_radar_with_delta(
         work_items.iter().filter_map(measure_one).collect()
     };
 
-    let mut entries = Vec::with_capacity(measured.len());
+    let mut entries = Vec::with_capacity(cached_entries.len() + measured.len());
+    entries.extend(cached_entries);
+    let mut per_zone_measured: BTreeMap<usize, Vec<RadarEntry>> = BTreeMap::new();
     for (summary_idx, entry) in measured {
         let z = &mut zone_summaries[summary_idx];
         z.total_unmanaged_bytes = z.total_unmanaged_bytes.saturating_add(entry.size_bytes);
         z.item_count += 1;
+        per_zone_measured
+            .entry(summary_idx)
+            .or_default()
+            .push(entry.clone());
         entries.push(entry);
+    }
+
+    // Persist newly scanned zones into `dir_cache`'s KV store so subsequent delta-clean scans
+    // return the entire zone in <0.2ms with zero child readdir/stat syscalls.
+    if let Some(dc) = dir_cache {
+        for (summary_idx, key, zone_dev, top_mtime, top_ctime) in zones_to_cache {
+            let zone_entries = per_zone_measured.remove(&summary_idx).unwrap_or_default();
+            let payload = CachedRadarZone {
+                schema: RADAR_ZONE_CACHE_SCHEMA,
+                zone_dev,
+                top_mtime,
+                top_ctime,
+                cached_at: now_ts,
+                summary: zone_summaries[summary_idx].clone(),
+                entries: zone_entries,
+            };
+            if let Ok(json) = serde_json::to_string(&payload) {
+                dc.put_kv(&key, json, now_ts);
+            }
+        }
     }
 
     entries.sort_by(|a, b| {
@@ -786,5 +911,110 @@ mod tests {
             build_entry.regenerable_hint_bytes
         );
         assert!(build_entry.regenerable_hint_bytes < build_entry.size_bytes);
+    }
+
+    #[test]
+    fn radar_whole_zone_delta_cache_hits_with_zero_dir_walks_and_refreshes_live_t3_state() {
+        use crate::config::{Mode, Policy, QuarantineConfig, RadarZoneConfig, T3Config};
+        use crate::detectors::canonical_or_raw;
+        use chrono::Duration;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let zone_root = tmp.path().join("share");
+        let entry_a = zone_root.join("fpga-work");
+        let entry_b = zone_root.join("sim-archive");
+        std::fs::create_dir_all(entry_a.join(".codex-worktrees")).unwrap();
+        std::fs::create_dir_all(&entry_b).unwrap();
+        std::fs::write(entry_a.join("wave.vcd"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(entry_a.join(".codex-worktrees/blob.bin"), vec![2u8; 32 * 1024]).unwrap();
+        std::fs::write(entry_b.join("run.log"), vec![3u8; 48 * 1024]).unwrap();
+
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig {
+                dir_name: ".wsgc-quarantine".into(),
+                grace_hours: 168,
+                max_bytes_per_run: 1024 * 1024 * 1024,
+            },
+            volumes: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: RadarConfig {
+                enabled: true,
+                min_size_gib: 0,
+                zones: vec![RadarZoneConfig {
+                    name: "share".into(),
+                    path: zone_root.clone(),
+                    max_depth: 1,
+                    exclude: Vec::new(),
+                }],
+            },
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let now = Utc::now();
+        let cache = DirSizeCache::open(&policy.state_dir).unwrap();
+        let t3_idle = T3Snapshot::disabled();
+
+        // Run 1 (no delta): populates whole-zone KV cache + regenerable_hint_bytes for .codex-worktrees.
+        let r1 = scan_radar_with_delta(&policy, now, &t3_idle, &[], Some(&cache), None);
+        assert_eq!(r1.entries.len(), 2);
+        let a1 = r1.entries.iter().find(|e| e.path == entry_a).unwrap();
+        assert!(a1.regenerable_hint_bytes >= 32 * 1024);
+        assert_eq!(a1.t3_state, "idle");
+        let stats_after_r1 = cache.stats();
+
+        // Run 2 with clean delta AND a live T3Snapshot marking `entry_a` active!
+        // Must serve the whole zone from KV cache with ZERO additional DirSizeCache lookups/misses
+        // AND refresh `entry_a.t3_state` live to `"active"`!
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut t3_active = T3Snapshot::disabled();
+        t3_active.enabled = true;
+        t3_active.healthy = true;
+        t3_active.threads.push(crate::detectors::t3::T3ThreadInfo {
+            thread_id: "fpga-debug".into(),
+            worktree_path: Some(canonical_or_raw(&entry_a)),
+            settled: false,
+            archived: false,
+            pinned: false,
+            deleted: false,
+            live_active: true,
+            has_open_pr: false,
+        });
+
+        let r2 = scan_radar_with_delta(
+            &policy,
+            now + Duration::minutes(30),
+            &t3_active,
+            &[],
+            Some(&cache),
+            Some(&clean_delta),
+        );
+        assert_eq!(r2.entries.len(), 2);
+        assert_eq!(r2.zones[0].item_count, 2);
+        assert_eq!(
+            cache.stats(),
+            stats_after_r1,
+            "whole-zone delta cache hit must perform zero per-entry DirSizeCache walks"
+        );
+        let a2 = r2.entries.iter().find(|e| e.path == entry_a).unwrap();
+        assert_eq!(a2.t3_state, "active");
+        assert!(a2.t3_detail.contains("fpga-debug"));
+        let b2 = r2.entries.iter().find(|e| e.path == entry_b).unwrap();
+        assert_eq!(b2.t3_state, "idle");
     }
 }

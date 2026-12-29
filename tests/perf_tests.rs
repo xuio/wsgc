@@ -151,6 +151,7 @@ fn dir_size_cache_hits_on_cold_dir_and_invalidates_on_change_or_ttl() {
     assert_eq!(s_cold_2.extension_bytes, live_stats.extension_bytes);
 
     // Verify exact SQLite schema & persisted row in <state_dir>/dir_cache.sqlite.
+    cache.flush();
     let db_path = state_dir.join("dir_cache.sqlite");
     assert!(db_path.is_file());
     let conn = Connection::open(&db_path).unwrap();
@@ -955,8 +956,9 @@ fn hierarchical_dir_size_cache_reuses_cold_children_when_depth0_is_hot_and_cache
     assert_eq!(s2.extension_bytes, live2.extension_bytes);
     assert_eq!(s2.markers, vec!["Cargo.toml"]);
 
-    // Stale-proof proof: inject a sentinel size into cold_sub's SQLite row and verify Run 3
-    // returns it WITHOUT touching cold_sub on disk!
+    // Stale-proof proof: flush to SQLite, inject a sentinel size into cold_sub's SQLite row,
+    // reopen the preloaded cache, and verify Run 3 returns it WITHOUT touching cold_sub on disk!
+    cache.flush();
     let sentinel_bytes: i64 = 123_456_789;
     {
         let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
@@ -968,6 +970,7 @@ fn hierarchical_dir_size_cache_reuses_cold_children_when_depth0_is_hot_and_cache
             .unwrap();
         assert_eq!(updated, 1, "cold_sub row must exist in dir_sizes");
     }
+    let cache = DirSizeCache::open(&state_dir).unwrap();
     let s3 = measure_directory_cached(
         Some(&cache),
         &parent,
@@ -977,7 +980,7 @@ fn hierarchical_dir_size_cache_reuses_cold_children_when_depth0_is_hot_and_cache
         DEFAULT_DIR_CACHE_TTL_SECS,
     )
     .unwrap();
-    assert_eq!(cache.child_hits(), 2);
+    assert_eq!(cache.child_hits(), 1);
     assert!(
         s3.total_bytes >= sentinel_bytes as u64,
         "expected cold_sub to be served from SQLite without re-walking disk (got {} bytes)",
@@ -999,7 +1002,7 @@ fn hierarchical_dir_size_cache_reuses_cold_children_when_depth0_is_hot_and_cache
     let live4 = measure_directory(&parent, dev).unwrap();
     assert_eq!(
         cache.child_hits(),
-        2,
+        1,
         "mutated cold_sub must miss depth-1 cache"
     );
     assert_eq!(s4.total_bytes, live4.total_bytes);

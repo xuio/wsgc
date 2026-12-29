@@ -589,7 +589,13 @@ pub(crate) fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
                 &mut args,
             )
         };
-        if rc == 0 {
+        // Linux 6.18+ Btrfs `btrfs_ioctl_get_subvol_info()` returns `+1` (not `0`)
+        // on top-level child subvolumes (e.g. `/@root`, `/@share`, `/@ads`, `/@nix`)
+        // while cleanly populating `args.generation` and `args.ctransid`, because
+        // the kernel's internal parent-ref `btrfs_search_slot()` miss return value
+        // leaks out as positive `1` on success. Only negative values indicate an
+        // ioctl error (`-1` with `errno`).
+        if rc >= 0 {
             let subvol_gen = args.generation.max(args.ctransid);
             if subvol_gen > 0 {
                 gens.insert(mp, subvol_gen);
@@ -599,6 +605,39 @@ pub(crate) fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
     gens
 }
 
+/// Compute macOS live `FSEventStreamCreate` coalescing latency (seconds) from `flush_interval_ms`.
+/// Clamped to `[1.0, 5.0]` seconds (without `kFSEventStreamCreateFlagNoDefer`) so macOS
+/// coalesces write bursts inside `fseventsd` instead of waking continuously during heavy builds.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_fsevents_latency_secs(flush_interval_ms: u64) -> f64 {
+    (flush_interval_ms as f64 / 1000.0).clamp(1.0, 5.0)
+}
+
+/// Deduplicate and collapse redundant descendant watch paths (shallowest-first) while
+/// preserving distinct sibling roots (e.g. `/Volumes/Dev` and `/Volumes/Dev2`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn collapse_journal_watch_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.as_os_str().len().cmp(&b.as_os_str().len()))
+            .then_with(|| a.cmp(b))
+    });
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        if kept.iter().any(|existing| p.starts_with(existing)) {
+            continue;
+        }
+        kept.push(p);
+    }
+    kept.sort();
+    kept
+}
+
 /// Run the hardened read-only Linux `fanotify` dirty-directory journal daemon on `mount_point`,
 /// atomically updating `output_path` (e.g. `/run/wsgc-root-telemetry/dirty-dirs.json`).
 ///
@@ -606,6 +645,25 @@ pub(crate) fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
 #[cfg(target_os = "linux")]
 pub fn run_fs_journal(
     mount_point: &Path,
+    output_path: &Path,
+    max_events: usize,
+    flush_interval_ms: u64,
+) -> Result<()> {
+    run_fs_journal_with_watch_paths(
+        mount_point,
+        &[],
+        output_path,
+        max_events,
+        flush_interval_ms,
+    )
+}
+
+/// Run the hardened read-only Linux `fanotify` dirty-directory journal daemon on `mount_point`.
+/// (`watch_paths_override` is ignored on Linux where `FAN_MARK_FILESYSTEM` monitors the filesystem.)
+#[cfg(target_os = "linux")]
+pub fn run_fs_journal_with_watch_paths(
+    mount_point: &Path,
+    _watch_paths_override: &[PathBuf],
     output_path: &Path,
     max_events: usize,
     flush_interval_ms: u64,
@@ -983,6 +1041,30 @@ pub fn run_fs_journal(
     max_events: usize,
     flush_interval_ms: u64,
 ) -> Result<()> {
+    run_fs_journal_with_watch_paths(
+        mount_point,
+        &[],
+        output_path,
+        max_events,
+        flush_interval_ms,
+    )
+}
+
+/// Unprivileged macOS live `FSEvents` dirty-directory journal daemon (`kFSEventStreamEventIdSinceNow`)
+/// with optional `watch_paths_override` to restrict monitoring to specific configured non-root
+/// directories (e.g. `/Volumes/Dev` and configured roots/caches) instead of `"/"`.
+///
+/// Deliberately omits `kFSEventStreamCreateFlagNoDefer` and uses coalesced callback latency
+/// (`(flush_interval_ms / 1000.0).clamp(1.0, 5.0)` seconds) so heavy builds coalesce inside
+/// `fseventsd` with near-zero CPU wakeup overhead.
+#[cfg(target_os = "macos")]
+pub fn run_fs_journal_with_watch_paths(
+    mount_point: &Path,
+    watch_paths_override: &[PathBuf],
+    output_path: &Path,
+    max_events: usize,
+    flush_interval_ms: u64,
+) -> Result<()> {
     use chrono::Utc;
     use std::ffi::{CStr, CString, OsStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt;
@@ -1010,7 +1092,8 @@ pub fn run_fs_journal(
 
     const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
     const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
-    const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    // Deliberately omit `K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER` (0x02) so macOS `fseventsd`
+    // coalesces rapid write bursts cleanly across the latency window instead of waking continuously.
     const K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF: FSEventStreamCreateFlags = 0x0000_0008;
 
     const K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS: FSEventStreamEventFlags = 0x0000_0001;
@@ -1142,28 +1225,56 @@ pub fn run_fs_journal(
         libc::sigaction(libc::SIGINT, &sa, ptr::null_mut());
     }
 
-    // Build watch paths: requested `mount_point` plus any locally mounted FSEvents-capable `/Volumes/*`.
-    let mut watch_paths: Vec<PathBuf> = vec![mount_point.to_path_buf()];
-    if mount_point == Path::new("/")
-        && let Ok(root_meta) = std::fs::metadata("/")
-        && let Ok(entries) = std::fs::read_dir("/Volumes")
-    {
-        let mut seen_devs: HashSet<u64> = HashSet::from([root_meta.dev()]);
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(sm) = std::fs::symlink_metadata(&p)
-                && !sm.file_type().is_symlink()
-                && sm.is_dir()
-                && seen_devs.insert(sm.dev())
+    // Build watch paths: if `watch_paths_override` is provided, watch ONLY those existing
+    // FSEvents-capable directories (deduplicated & collapsed) instead of `"/"`; otherwise watch
+    // `mount_point` plus any locally mounted FSEvents-capable `/Volumes/*` when `mount_point == "/"`.
+    let mut watch_paths: Vec<PathBuf> = if !watch_paths_override.is_empty() {
+        let mut resolved = Vec::with_capacity(watch_paths_override.len());
+        for raw in watch_paths_override {
+            let norm = match std::fs::canonicalize(raw) {
+                Ok(c) => crate::fs::fsevents::normalize_event_path(&c),
+                Err(_) => crate::fs::fsevents::normalize_event_path(raw),
+            };
+            if let Ok(meta) = std::fs::metadata(&norm)
+                && meta.is_dir()
             {
-                let uuid_ref = unsafe { FSEventsCopyUUIDForDevice(sm.dev() as libc::dev_t) };
+                let uuid_ref = unsafe { FSEventsCopyUUIDForDevice(meta.dev() as libc::dev_t) };
                 if !uuid_ref.is_null() {
                     unsafe { CFRelease(uuid_ref) };
-                    watch_paths.push(p);
+                    resolved.push(norm);
                 }
             }
         }
-    }
+        let collapsed = collapse_journal_watch_paths(resolved);
+        if collapsed.is_empty() {
+            vec![mount_point.to_path_buf()]
+        } else {
+            collapsed
+        }
+    } else {
+        let mut paths = vec![mount_point.to_path_buf()];
+        if mount_point == Path::new("/")
+            && let Ok(root_meta) = std::fs::metadata("/")
+            && let Ok(entries) = std::fs::read_dir("/Volumes")
+        {
+            let mut seen_devs: HashSet<u64> = HashSet::from([root_meta.dev()]);
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(sm) = std::fs::symlink_metadata(&p)
+                    && !sm.file_type().is_symlink()
+                    && sm.is_dir()
+                    && seen_devs.insert(sm.dev())
+                {
+                    let uuid_ref = unsafe { FSEventsCopyUUIDForDevice(sm.dev() as libc::dev_t) };
+                    if !uuid_ref.is_null() {
+                        unsafe { CFRelease(uuid_ref) };
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+        paths
+    };
     watch_paths.sort();
     watch_paths.dedup();
 
@@ -1211,7 +1322,8 @@ pub fn run_fs_journal(
         copy_description: ptr::null(),
     };
 
-    let flags = K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER | K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF;
+    let flags = K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF;
+    let latency_secs: CFTimeInterval = macos_fsevents_latency_secs(flush_interval_ms);
     let stream = unsafe {
         FSEventStreamCreate(
             ptr::null(),
@@ -1219,7 +1331,7 @@ pub fn run_fs_journal(
             &mut context,
             cf_array,
             K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
-            0.25,
+            latency_secs,
             flags,
         )
     };
@@ -1356,7 +1468,25 @@ pub fn run_fs_journal(
 /// Unsupported-OS stub.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn run_fs_journal(
+    mount_point: &Path,
+    output_path: &Path,
+    max_events: usize,
+    flush_interval_ms: u64,
+) -> Result<()> {
+    run_fs_journal_with_watch_paths(
+        mount_point,
+        &[],
+        output_path,
+        max_events,
+        flush_interval_ms,
+    )
+}
+
+/// Unsupported-OS stub.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn run_fs_journal_with_watch_paths(
     _mount_point: &Path,
+    _watch_paths_override: &[PathBuf],
     _output_path: &Path,
     _max_events: usize,
     _flush_interval_ms: u64,
@@ -1763,5 +1893,30 @@ mod tests {
         assert!(is_fid_mark_fallback_errno(Some(libc::ENODEV)));
         assert!(is_fid_mark_fallback_errno(Some(libc::EOPNOTSUPP)));
         assert!(!is_fid_mark_fallback_errno(Some(libc::EPERM)));
+    }
+
+    #[test]
+    fn macos_fsevents_latency_clamps_to_safe_coalescing_window_and_collapses_watch_paths() {
+        assert_eq!(macos_fsevents_latency_secs(250), 1.0);
+        assert_eq!(macos_fsevents_latency_secs(500), 1.0);
+        assert_eq!(macos_fsevents_latency_secs(2000), 2.0);
+        assert_eq!(macos_fsevents_latency_secs(4500), 4.5);
+        assert_eq!(macos_fsevents_latency_secs(30_000), 5.0);
+
+        let collapsed = collapse_journal_watch_paths(vec![
+            PathBuf::from("/Volumes/Dev/projects/wsgc"),
+            PathBuf::from("/Volumes/Dev"),
+            PathBuf::from("/Volumes/Dev2"),
+            PathBuf::from("/Users/moritz/.cache"),
+            PathBuf::from("/Users/moritz/.cache/uv"),
+        ]);
+        assert_eq!(
+            collapsed,
+            vec![
+                PathBuf::from("/Users/moritz/.cache"),
+                PathBuf::from("/Volumes/Dev"),
+                PathBuf::from("/Volumes/Dev2"),
+            ]
+        );
     }
 }

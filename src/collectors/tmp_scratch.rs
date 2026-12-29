@@ -633,6 +633,123 @@ fn collect_dirty_immediate_children(
     children
 }
 
+const TMP_SMALL_STALE_AGG_MIN_COUNT: usize = 10;
+const TMP_SMALL_STALE_AGG_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const TMP_SMALL_STALE_AGG_HIGH_COUNT: usize = 500;
+
+fn emit_small_stale_or_inode_bloat(
+    tiny_idle_count: usize,
+    tiny_idle_bytes: u64,
+    dir: &Path,
+    resolved_dir: &Path,
+    min_bytes: u64,
+    cfg: &TmpScratchCollectorConfig,
+    items: &mut Vec<CollectorItem>,
+) {
+    if tiny_idle_count >= 10_000 {
+        items.push(CollectorItem {
+            id: String::new(),
+            collector: "tmp_scratch".into(),
+            kind: "tmp_inode_bloat".into(),
+            label: format!(
+                "{}: {} stale small entries (>{}h idle, inode bloat)",
+                short_tmp_prefix(dir),
+                tiny_idle_count,
+                cfg.idle_hours
+            ),
+            path: Some(resolved_dir.to_path_buf()),
+            size_bytes: tiny_idle_bytes,
+            reclaimable_bytes: tiny_idle_bytes,
+            idle_hours: Some(cfg.idle_hours as f64),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: bulk inode bloat; prune aged temp entries safely with `wsgc prune-tmp-inodes`"
+                    .into(),
+            ],
+        });
+    } else if (tiny_idle_count >= TMP_SMALL_STALE_AGG_MIN_COUNT && tiny_idle_bytes >= min_bytes)
+        || tiny_idle_bytes >= TMP_SMALL_STALE_AGG_MIN_BYTES
+        || tiny_idle_count >= TMP_SMALL_STALE_AGG_HIGH_COUNT
+    {
+        items.push(CollectorItem {
+            id: String::new(),
+            collector: "tmp_scratch".into(),
+            kind: "tmp_small_stale_aggregate".into(),
+            label: format!(
+                "{}: {} stale small entries ({}, >{}h idle)",
+                short_tmp_prefix(dir),
+                tiny_idle_count,
+                crate::planner::explain::format_bytes(tiny_idle_bytes),
+                cfg.idle_hours
+            ),
+            path: Some(resolved_dir.to_path_buf()),
+            size_bytes: tiny_idle_bytes,
+            reclaimable_bytes: tiny_idle_bytes,
+            idle_hours: Some(cfg.idle_hours as f64),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: stale small temp entries aggregate; prune safely with `wsgc prune-tmp-inodes`"
+                    .into(),
+            ],
+        });
+    }
+}
+
+/// Pre-collect active process / T3 paths strictly inside `resolved_dir` once per root so
+/// small-entry idle aggregation skips live-used entries in O(1) without calling `canonicalize`
+/// on every tiny temp entry.
+fn collect_active_paths_under_root(
+    resolved_dir: &Path,
+    proc_snap: &ProcessSnapshot,
+    t3_snap: &T3Snapshot,
+) -> Vec<PathBuf> {
+    let mut active = Vec::new();
+    for p in proc_snap
+        .tmux_paths
+        .iter()
+        .chain(proc_snap.docker_mounts.iter())
+        .chain(proc_snap.proc_active_paths.iter())
+        .chain(proc_snap.proc_path_comms.iter().map(|(p, _)| p))
+    {
+        if p.starts_with(resolved_dir) {
+            active.push(p.clone());
+        }
+    }
+    if t3_snap.enabled {
+        for p in t3_snap
+            .project_roots
+            .iter()
+            .chain(t3_snap.tracked_folders.iter())
+            .chain(t3_snap.scheduled_task_paths.iter())
+        {
+            if p.starts_with(resolved_dir) {
+                active.push(p.clone());
+            }
+        }
+        for th in &t3_snap.threads {
+            if let Some(ref wt) = th.worktree_path
+                && wt.starts_with(resolved_dir)
+            {
+                active.push(wt.clone());
+            }
+        }
+    }
+    active
+}
+
+fn format_soon_eligible(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if (bytes as f64) >= GIB {
+        format!("{:.1} GiB", (bytes as f64) / GIB)
+    } else {
+        crate::planner::explain::format_bytes(bytes)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cached_root_items(
     cached_items: Vec<CachedTmpRootItem>,
@@ -714,29 +831,15 @@ fn emit_cached_root_items(
         });
     }
 
-    if tiny_idle_count >= 10_000 {
-        items.push(CollectorItem {
-            id: String::new(),
-            collector: "tmp_scratch".into(),
-            kind: "tmp_inode_bloat".into(),
-            label: format!(
-                "{}: {} stale small entries (>{}h idle, inode bloat)",
-                short_tmp_prefix(dir),
-                tiny_idle_count,
-                cfg.idle_hours
-            ),
-            path: Some(resolved_dir.to_path_buf()),
-            size_bytes: tiny_idle_bytes,
-            reclaimable_bytes: tiny_idle_bytes,
-            idle_hours: Some(cfg.idle_hours as f64),
-            eligible: false,
-            action: crate::config::CollectorAction::Report,
-            prune_op: CollectorPruneOp::None,
-            block_reasons: vec![
-                "report-only: bulk inode bloat; prune aged temp entries carefully".into(),
-            ],
-        });
-    }
+    emit_small_stale_or_inode_bloat(
+        tiny_idle_count,
+        tiny_idle_bytes,
+        dir,
+        resolved_dir,
+        min_bytes,
+        cfg,
+        items,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1068,6 +1171,8 @@ fn collect_inner(
         let mut tiny_idle_bytes = 0u64;
         let mut root_large_items: Vec<CachedTmpRootItem> = Vec::new();
         let mut root_snapshot_all_utf8 = true;
+        let active_under_root = collect_active_paths_under_root(&resolved_dir, proc_snap, t3_snap);
+        let root_detectors_healthy = proc_snap.healthy && (!t3_snap.enabled || t3_snap.healthy);
 
         let mut record_entry = |p: PathBuf,
                                 name: String,
@@ -1076,9 +1181,15 @@ fn collect_inner(
                                 newest_mtime: i64| {
             if size_bytes < min_bytes {
                 let age_h = ((now_ts - newest_mtime).max(0) as f64) / 3600.0;
-                if age_h >= cfg.idle_hours as f64 {
-                    tiny_idle_count += 1;
-                    tiny_idle_bytes = tiny_idle_bytes.saturating_add(size_bytes.max(4096));
+                if age_h >= cfg.idle_hours as f64 && root_detectors_healthy {
+                    let is_active = !active_under_root.is_empty()
+                        && active_under_root
+                            .iter()
+                            .any(|a| a == &p || a.starts_with(&p) || p.starts_with(a));
+                    if !is_active {
+                        tiny_idle_count += 1;
+                        tiny_idle_bytes = tiny_idle_bytes.saturating_add(size_bytes.max(4096));
+                    }
                 }
                 return;
             }
@@ -1425,30 +1536,16 @@ fn collect_inner(
             });
         }
 
-        // Surface inode-bomb temp directories (e.g. >10k stale `.tmp*` dirs in macOS $TMPDIR).
-        if tiny_idle_count >= 10_000 {
-            items.push(CollectorItem {
-                id: String::new(),
-                collector: "tmp_scratch".into(),
-                kind: "tmp_inode_bloat".into(),
-                label: format!(
-                    "{}: {} stale small entries (>{}h idle, inode bloat)",
-                    short_tmp_prefix(dir),
-                    tiny_idle_count,
-                    cfg.idle_hours
-                ),
-                path: Some(resolved_dir.clone()),
-                size_bytes: tiny_idle_bytes,
-                reclaimable_bytes: tiny_idle_bytes,
-                idle_hours: Some(cfg.idle_hours as f64),
-                eligible: false,
-                action: crate::config::CollectorAction::Report,
-                prune_op: CollectorPruneOp::None,
-                block_reasons: vec![
-                    "report-only: bulk inode bloat; prune aged temp entries carefully".into(),
-                ],
-            });
-        }
+        // Surface stale small temp aggregates & inode-bomb temp directories.
+        emit_small_stale_or_inode_bloat(
+            tiny_idle_count,
+            tiny_idle_bytes,
+            dir,
+            &resolved_dir,
+            min_bytes,
+            cfg,
+            &mut items,
+        );
     }
 
     // Step 6: Batch-upsert all newly measured dirs & root snapshots in ONE transaction
@@ -1474,6 +1571,28 @@ fn collect_inner(
         .filter(|i| i.eligible)
         .map(|i| i.reclaimable_bytes)
         .sum();
+    let soon_eligible_bytes: u64 = if cfg.idle_hours > 24 {
+        items
+            .iter()
+            .filter(|i| i.kind == "tmp_dir" || i.kind == "tmp_file")
+            .filter(|i| {
+                i.idle_hours
+                    .is_some_and(|h| h >= 24.0 && h < cfg.idle_hours as f64)
+            })
+            .map(|i| i.size_bytes)
+            .sum()
+    } else {
+        0
+    };
+    let soon_suffix = if soon_eligible_bytes > 0 {
+        format!(
+            ", soon_eligible={} (24h..{}h)",
+            format_soon_eligible(soon_eligible_bytes),
+            cfg.idle_hours
+        )
+    } else {
+        String::new()
+    };
 
     CollectorReport {
         name: "tmp_scratch".into(),
@@ -1481,7 +1600,7 @@ fn collect_inner(
         ok: true,
         detail: if root_delta_hits > 0 || root_partial_delta_hits > 0 || delta_subdir_hits > 0 {
             format!(
-                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={}, root_delta_hits={}, root_partial_delta_hits={}, delta_subdir_hits={})",
+                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={}, root_delta_hits={}, root_partial_delta_hits={}, delta_subdir_hits={}){}",
                 scanned_dirs,
                 items.len(),
                 cfg.min_size_mib,
@@ -1490,15 +1609,17 @@ fn collect_inner(
                 root_delta_hits,
                 root_partial_delta_hits,
                 delta_subdir_hits,
+                soon_suffix,
             )
         } else {
             format!(
-                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={})",
+                "scanned {} tmp dir(s), {} user-owned item(s) >={} MiB (dir_cache_hits={}, dir_measured={}){}",
                 scanned_dirs,
                 items.len(),
                 cfg.min_size_mib,
                 dir_cache_hits,
                 dir_measured,
+                soon_suffix,
             )
         },
         total_bytes,
@@ -2003,5 +2124,134 @@ mod tests {
             rep3.items[0].path.as_deref(),
             Some(std::fs::canonicalize(&renamed_b).unwrap().as_path())
         );
+    }
+
+    #[test]
+    fn tmp_scratch_emits_small_stale_aggregate_and_soon_eligible_detail() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let now = Utc::now();
+        let stale_ts = (now - ChronoDuration::hours(96)).timestamp();
+        let soon_ts = (now - ChronoDuration::hours(54)).timestamp(); // 24h..72h window!
+        let fresh_ts = (now - ChronoDuration::hours(2)).timestamp();
+
+        // 12 stale small files (200 KiB each = 2.4 MiB >= min_size_mib=1 MiB, idle 96h >= 72h).
+        for i in 0..12usize {
+            let f = scratch.join(format!("small_stale_{:02}.tmp", i));
+            std::fs::write(&f, vec![1u8; 200 * 1024]).unwrap();
+            set_mtime(&f, stale_ts);
+        }
+        // 1 active small file (must be excluded from small stale aggregate via proc_snap!).
+        let active_small = scratch.join("small_active.tmp");
+        std::fs::write(&active_small, vec![2u8; 200 * 1024]).unwrap();
+        set_mtime(&active_small, stale_ts);
+
+        // 1 large soon-eligible file (2 MiB, idle 54h -> inside 24h..72h window!).
+        let soon_file = scratch.join("soon_big.bin");
+        std::fs::write(&soon_file, vec![3u8; 2 * 1024 * 1024]).unwrap();
+        set_mtime(&soon_file, soon_ts);
+
+        // 1 large fresh file (2 MiB, idle 2h -> NOT soon-eligible!).
+        let fresh_file = scratch.join("fresh_big.bin");
+        std::fs::write(&fresh_file, vec![4u8; 2 * 1024 * 1024]).unwrap();
+        set_mtime(&fresh_file, fresh_ts);
+
+        let cfg = TmpScratchCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![scratch.clone()],
+            include_user_tmpdir: false,
+            idle_hours: 72,
+            min_size_mib: 1,
+            exclude: Vec::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let mut proc_snap = idle_proc_snap();
+        let canon_active = std::fs::canonicalize(&active_small).unwrap();
+        proc_snap.proc_active_paths.push(canon_active.clone());
+        proc_snap
+            .proc_path_comms
+            .push((canon_active, "worker".into()));
+
+        let mut id1 = 1usize;
+        let rep1 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now,
+            &t3,
+            &proc_snap,
+            None,
+            &mut id1,
+        );
+        assert!(rep1.ok);
+
+        let agg = rep1
+            .items
+            .iter()
+            .find(|i| i.kind == "tmp_small_stale_aggregate")
+            .expect("expected tmp_small_stale_aggregate item");
+        assert!(!agg.eligible);
+        assert_eq!(agg.action, crate::config::CollectorAction::Report);
+        assert!(matches!(agg.prune_op, CollectorPruneOp::None));
+        // Only the 12 idle non-active files (2,457,600 B) are counted, NOT the active 13th!
+        assert_eq!(agg.size_bytes, 12 * 200 * 1024);
+        assert!(agg.label.contains("12 stale small entries"));
+        assert!(
+            agg.block_reasons
+                .iter()
+                .any(|r| r.contains("wsgc prune-tmp-inodes"))
+        );
+
+        // Detail includes soon_eligible=2.0 MiB (24h..72h) covering ONLY soon_big.bin!
+        assert!(
+            rep1.detail.contains("soon_eligible=2.0 MiB (24h..72h)"),
+            "expected soon_eligible in detail, got: {}",
+            rep1.detail
+        );
+
+        // Fast Path A (clean delta) preserves BOTH tmp_small_stale_aggregate AND soon_eligible!
+        let clean_delta = crate::fs::fsevents::FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let mut id2 = 1usize;
+        let rep2 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(60),
+            &t3,
+            &proc_snap,
+            Some(&clean_delta),
+            &mut id2,
+        );
+        assert!(rep2.detail.contains("root_delta_hits=1"));
+        assert!(
+            rep2.items
+                .iter()
+                .any(|i| i.kind == "tmp_small_stale_aggregate")
+        );
+        assert!(rep2.detail.contains("soon_eligible=2.0 MiB (24h..72h)"));
     }
 }

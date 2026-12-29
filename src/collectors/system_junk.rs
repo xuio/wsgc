@@ -5,7 +5,7 @@ use crate::config::{CollectorAction, SystemJunkCollectorConfig};
 use crate::fs::fsevents::FsChangeDelta;
 use crate::fs::{
     DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
-    measure_directory_cached_with_delta,
+    measure_directory_cached_with_delta, sanitize_basename,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,7 @@ pub fn collect(
 }
 
 /// Same as `collect`, leveraging `dir_cache` + kernel `FsChangeDelta` for O(1) measurement of
-/// untouched Trash/coredump/crash-report directories and caching Linux `journalctl --disk-usage`
+/// untouched Trash/coredump/crash-report/log/backup directories and caching Linux `journalctl --disk-usage`
 /// in `<state_dir>/journal_usage_cache.json` (5m TTL, fingerprinted on `/var/log/journal` mtimes).
 pub fn collect_with_delta(
     cfg: &SystemJunkCollectorConfig,
@@ -130,9 +130,24 @@ pub fn collect_with_delta(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_delta_in_home(cfg, None, state_dir, now, dir_cache, delta, next_id)
+}
+
+/// Hermetic variant of `collect_with_delta` resolving `~/` paths relative to `home_override`
+/// (and skipping host-global `/Library/...` or `/var/...` paths when `home_override` is set).
+pub fn collect_with_delta_in_home(
+    cfg: &SystemJunkCollectorConfig,
+    home_override: Option<&Path>,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
     let mut items = Vec::new();
     let mut details: Vec<String> = Vec::new();
+    let is_macos_or_test = cfg!(target_os = "macos") || home_override.is_some();
 
     // 1. User Trash (strictly report-only!)
     if cfg.scan_trash {
@@ -142,7 +157,7 @@ pub fn collect_with_delta(
             &["~/.local/share/Trash/files"]
         };
         for raw in trash_candidates {
-            let p = crate::config::expand_tilde(&PathBuf::from(raw));
+            let p = resolve_home_path(raw, home_override);
             if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
                 && bytes >= min_bytes
             {
@@ -163,13 +178,13 @@ pub fn collect_with_delta(
                             .into(),
                     ],
                 });
-                details.push("trash".into());
+                push_detail(&mut details, "trash");
             }
         }
     }
 
     // 2. Linux systemd coredumps (/var/lib/systemd/coredump)
-    if cfg.scan_coredumps && cfg!(target_os = "linux") {
+    if cfg.scan_coredumps && cfg!(target_os = "linux") && home_override.is_none() {
         let p = Path::new("/var/lib/systemd/coredump");
         if let Some((bytes, idle_h)) = measure_dir_safe_cached(p, now, dir_cache, delta)
             && bytes >= min_bytes
@@ -191,13 +206,14 @@ pub fn collect_with_delta(
                         .into(),
                 ],
             });
-            details.push("coredumps".into());
+            push_detail(&mut details, "coredumps");
         }
     }
 
     // 3. Linux systemd journal disk usage (`journalctl --disk-usage`)
     if cfg.scan_systemd_journal
         && cfg!(target_os = "linux")
+        && home_override.is_none()
         && let Some(bytes) = inspect_systemd_journal_bytes_cached(state_dir, now.timestamp())
         && bytes >= min_bytes
     {
@@ -218,22 +234,22 @@ pub fn collect_with_delta(
                     .into(),
             ],
         });
-        details.push("journal".into());
+        push_detail(&mut details, "journal");
     }
 
     // 4. macOS DiagnosticReports crash logs
-    if cfg.scan_crash_reports && cfg!(target_os = "macos") {
-        for (raw, label) in [
-            (
-                "~/Library/Logs/DiagnosticReports",
-                "User DiagnosticReports crash logs",
-            ),
-            (
-                "/Library/Logs/DiagnosticReports",
+    if cfg.scan_crash_reports && is_macos_or_test {
+        let mut crash_paths: Vec<(PathBuf, &str)> = vec![(
+            resolve_home_path("~/Library/Logs/DiagnosticReports", home_override),
+            "User DiagnosticReports crash logs",
+        )];
+        if cfg!(target_os = "macos") && home_override.is_none() {
+            crash_paths.push((
+                PathBuf::from("/Library/Logs/DiagnosticReports"),
                 "System DiagnosticReports crash logs",
-            ),
-        ] {
-            let p = crate::config::expand_tilde(&PathBuf::from(raw));
+            ));
+        }
+        for (p, label) in crash_paths {
             if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
                 && bytes >= min_bytes
             {
@@ -251,12 +267,263 @@ pub fn collect_with_delta(
                     prune_op: CollectorPruneOp::None,
                     block_reasons: vec!["report-only: review crash logs before removing".into()],
                 });
-                details.push("crash_reports".into());
+                push_detail(&mut details, "crash_reports");
             }
         }
     }
 
-    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    // 5. macOS stale system update downloads (/Library/Updates)
+    if cfg.scan_macos_updates && cfg!(target_os = "macos") && home_override.is_none() {
+        let p = Path::new("/Library/Updates");
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(p, now, dir_cache, delta)
+            && bytes >= min_bytes
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "system_junk".into(),
+                kind: "macos_updates".into(),
+                label: "Stale macOS update downloads (/Library/Updates) (report-only)".into(),
+                path: Some(p.to_path_buf()),
+                size_bytes: bytes,
+                reclaimable_bytes: bytes,
+                idle_hours: Some(idle_h),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: macOS update staging under /Library/Updates; verify no pending OS update before pruning"
+                        .into(),
+                ],
+            });
+            push_detail(&mut details, "macos_updates");
+        }
+    }
+
+    // 6. macOS user app logs (~/Library/Logs)
+    if cfg.scan_app_logs && is_macos_or_test {
+        let p = resolve_home_path("~/Library/Logs", home_override);
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
+            && bytes >= min_bytes
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "system_junk".into(),
+                kind: "macos_user_logs".into(),
+                label: "User application logs (~/Library/Logs) (report-only)".into(),
+                path: Some(p),
+                size_bytes: bytes,
+                reclaimable_bytes: bytes,
+                idle_hours: Some(idle_h),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: review oversized app logs in ~/Library/Logs before removing"
+                        .into(),
+                ],
+            });
+            push_detail(&mut details, "app_logs");
+        }
+    }
+
+    // 7. macOS old iOS device backups (~/Library/Application Support/MobileSync/Backup)
+    if cfg.scan_ios_backups && is_macos_or_test {
+        let p = resolve_home_path(
+            "~/Library/Application Support/MobileSync/Backup",
+            home_override,
+        );
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
+            && bytes >= min_bytes
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "system_junk".into(),
+                kind: "ios_backups".into(),
+                label: "iOS device backups (MobileSync/Backup) (report-only)".into(),
+                path: Some(p),
+                size_bytes: bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_h),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: iOS device backups may contain irreplaceable data; manage via Finder or System Settings"
+                        .into(),
+                ],
+            });
+            push_detail(&mut details, "ios_backups");
+        }
+    }
+
+    // 8. macOS CoreSimulator cached .dmg images & volumes
+    if cfg.scan_simulator_images && is_macos_or_test {
+        if cfg!(target_os = "macos") && home_override.is_none() {
+            let p = Path::new("/Library/Developer/CoreSimulator/Images");
+            if let Some((bytes, idle_h)) = measure_dir_safe_cached(p, now, dir_cache, delta)
+                && bytes >= min_bytes
+            {
+                items.push(CollectorItem {
+                    id: next_collector_id(next_id),
+                    collector: "system_junk".into(),
+                    kind: "simulator_images".into(),
+                    label: "CoreSimulator runtime disk images (/Library/Developer/CoreSimulator/Images) (report-only)".into(),
+                    path: Some(p.to_path_buf()),
+                    size_bytes: bytes,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_h),
+                    eligible: false,
+                    action: CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![
+                        "report-only: manage simulator runtime images via `xcrun simctl runtime list`"
+                            .into(),
+                    ],
+                });
+                push_detail(&mut details, "simulator_images");
+            }
+        }
+        let user_vols = resolve_home_path(
+            "~/Library/Developer/CoreSimulator/Volumes",
+            home_override,
+        );
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(&user_vols, now, dir_cache, delta)
+            && bytes >= min_bytes
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "system_junk".into(),
+                kind: "simulator_volumes".into(),
+                label: "CoreSimulator volumes (~/Library/Developer/CoreSimulator/Volumes) (report-only)".into(),
+                path: Some(user_vols),
+                size_bytes: bytes,
+                reclaimable_bytes: 0,
+                idle_hours: Some(idle_h),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: manage simulator volumes via `xcrun simctl runtime list`".into(),
+                ],
+            });
+            push_detail(&mut details, "simulator_volumes");
+        }
+    }
+
+    // 9. macOS aerial video wallpapers (~/Library/Application Support/com.apple.wallpaper >= 512 MiB)
+    if cfg.scan_wallpapers && is_macos_or_test {
+        let p = resolve_home_path(
+            "~/Library/Application Support/com.apple.wallpaper",
+            home_override,
+        );
+        let wallpaper_min = min_bytes.max(512 * 1024 * 1024);
+        if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
+            && bytes >= wallpaper_min
+        {
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "system_junk".into(),
+                kind: "macos_wallpapers".into(),
+                label: "macOS aerial video wallpapers (com.apple.wallpaper) (report-only)".into(),
+                path: Some(p),
+                size_bytes: bytes,
+                reclaimable_bytes: bytes,
+                idle_hours: Some(idle_h),
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![
+                    "report-only: macOS downloaded aerial video wallpapers; prune unused videos in System Settings > Wallpaper"
+                        .into(),
+                ],
+            });
+            push_detail(&mut details, "wallpapers");
+        }
+    }
+
+    // 10. Linux /var/cache large stale subdirs if readable (report-only)
+    if cfg.scan_linux_var_cache && cfg!(target_os = "linux") && home_override.is_none() {
+        let var_cache = Path::new("/var/cache");
+        if let Ok(entries) = std::fs::read_dir(var_cache) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    if name.to_string_lossy().starts_with('.') {
+                        return None;
+                    }
+                    let p = e.path();
+                    let meta = std::fs::symlink_metadata(&p).ok()?;
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            subdirs.sort();
+            for p in subdirs {
+                if let Some((bytes, idle_h)) = measure_dir_safe_cached(&p, now, dir_cache, delta)
+                    && bytes >= min_bytes
+                {
+                    items.push(CollectorItem {
+                        id: next_collector_id(next_id),
+                        collector: "system_junk".into(),
+                        kind: "linux_var_cache".into(),
+                        label: format!(
+                            "System cache /var/cache/{} (report-only)",
+                            sanitize_basename(&p)
+                        ),
+                        path: Some(p),
+                        size_bytes: bytes,
+                        reclaimable_bytes: 0,
+                        idle_hours: Some(idle_h),
+                        eligible: false,
+                        action: CollectorAction::Report,
+                        prune_op: CollectorPruneOp::None,
+                        block_reasons: vec![
+                            "report-only: system package/service cache under /var/cache; prune via host package manager"
+                                .into(),
+                        ],
+                    });
+                    push_detail(&mut details, "var_cache");
+                }
+            }
+        }
+    }
+
+    // 11. Large stale log/capture files (>= 256 MiB, idle >= 14d) directly under ~/Library/Logs or /var/log
+    if cfg.scan_large_stale_logs {
+        let mut log_roots: Vec<PathBuf> = Vec::new();
+        if is_macos_or_test {
+            log_roots.push(resolve_home_path("~/Library/Logs", home_override));
+        }
+        if cfg!(target_os = "linux") && home_override.is_none() {
+            log_roots.push(PathBuf::from("/var/log"));
+        }
+        let stale_min_bytes: u64 = 256 * 1024 * 1024;
+        let stale_min_secs: i64 = 14 * 86_400;
+        let mut found_stale_logs = 0usize;
+        for root in log_roots {
+            found_stale_logs += scan_large_stale_log_files(
+                &root,
+                stale_min_bytes,
+                stale_min_secs,
+                now.timestamp(),
+                next_id,
+                &mut items,
+            );
+        }
+        if found_stale_logs > 0 {
+            push_detail(&mut details, "stale_logs");
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
     CollectorReport {
@@ -272,6 +539,89 @@ pub fn collect_with_delta(
         reclaimable_bytes: 0,
         items,
     }
+}
+
+fn resolve_home_path(raw: &str, home_override: Option<&Path>) -> PathBuf {
+    if let Some(home) = home_override {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else if raw == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(raw)
+        }
+    } else {
+        crate::config::expand_tilde(&PathBuf::from(raw))
+    }
+}
+
+fn push_detail(details: &mut Vec<String>, tag: &str) {
+    if !details.iter().any(|d| d == tag) {
+        details.push(tag.to_string());
+    }
+}
+
+/// Shallow O(entries) scan for large stale log/capture files (`>= min_bytes`, idle `>= min_idle_secs`)
+/// directly inside `root` (depth 1). Strictly report-only, never follows symlinks.
+fn scan_large_stale_log_files(
+    root: &Path,
+    min_bytes: u64,
+    min_idle_secs: i64,
+    now_ts: i64,
+    next_id: &mut usize,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut found = 0usize;
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for p in paths {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let alloc = meta.blocks().saturating_mul(512);
+        let size_bytes = if alloc > 0 && alloc < meta.len() {
+            alloc
+        } else {
+            meta.len()
+        };
+        if size_bytes < min_bytes {
+            continue;
+        }
+        let idle_secs = now_ts.saturating_sub(meta.mtime());
+        if idle_secs < min_idle_secs {
+            continue;
+        }
+        let idle_hours = (idle_secs as f64) / 3600.0;
+        out.push(CollectorItem {
+            id: next_collector_id(next_id),
+            collector: "system_junk".into(),
+            kind: "stale_large_log".into(),
+            label: format!(
+                "Large stale log/capture file ({}) (report-only)",
+                sanitize_basename(&p)
+            ),
+            path: Some(p),
+            size_bytes,
+            reclaimable_bytes: size_bytes,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec![
+                "report-only: large log/capture file idle >= 14d; inspect or truncate/remove manually"
+                    .into(),
+            ],
+        });
+        found += 1;
+    }
+    found
 }
 
 fn measure_dir_safe_cached(
@@ -430,5 +780,101 @@ mod tests {
         let fp1 = capture_journal_usage_fingerprint_in(&journal_root);
         assert_ne!(fp0, fp1);
         assert!(load_cached_journal_usage(&state_dir, &fp1, t0 + 10).is_none());
+    }
+
+    #[test]
+    fn system_junk_discovers_ios_backups_wallpapers_logs_sim_volumes_and_stale_large_logs() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+
+        let make_sparse = |rel: &str, mib: u64| -> PathBuf {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(mib * 1024 * 1024).unwrap();
+            p
+        };
+
+        // MobileSync iOS backup, macOS aerial wallpapers (>= 512 MiB), CoreSimulator Volumes,
+        // and ~/Library/Logs containing a 300 MiB stale log file (>= 14d old) + a fresh 300 MiB log.
+        make_sparse(
+            "Library/Application Support/MobileSync/Backup/device1/Manifest.db",
+            20,
+        );
+        make_sparse(
+            "Library/Application Support/com.apple.wallpaper/aerials/vid.mov",
+            600,
+        );
+        make_sparse(
+            "Library/Developer/CoreSimulator/Volumes/iOS_27/image.dmg",
+            20,
+        );
+        let stale_log = make_sparse("Library/Logs/old_capture.log", 300);
+        let fresh_log = make_sparse("Library/Logs/active.log", 300);
+
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(20)).timestamp();
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+        set_mtime(&stale_log, old_ts);
+        let _ = fresh_log;
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let cfg = SystemJunkCollectorConfig {
+            enabled: true,
+            min_size_mib: 10,
+            ..Default::default()
+        };
+
+        let mut next_id = 1usize;
+        let rep = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            Some(&state_dir),
+            now,
+            Some(&cache),
+            None,
+            &mut next_id,
+        );
+        assert!(rep.ok);
+        for kind in [
+            "ios_backups",
+            "macos_wallpapers",
+            "simulator_volumes",
+            "macos_user_logs",
+            "stale_large_log",
+        ] {
+            let item = rep
+                .items
+                .iter()
+                .find(|i| i.kind == kind)
+                .unwrap_or_else(|| panic!("missing expected system_junk kind {}", kind));
+            assert!(!item.eligible, "{} must be strictly report-only", kind);
+            assert_eq!(item.action, CollectorAction::Report);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+        // Only the 20-day-old log (NOT the fresh 300 MiB log) should emit as stale_large_log!
+        let stale_logs: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.kind == "stale_large_log")
+            .collect();
+        assert_eq!(stale_logs.len(), 1);
+        assert!(stale_logs[0].label.contains("old_capture.log"));
     }
 }

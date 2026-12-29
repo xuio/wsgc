@@ -56,6 +56,7 @@ struct FileCand {
     size: u64,
     mtime: i64,
     ctime: i64,
+    nlink: u64,
     phys_offset: Option<u64>,
 }
 
@@ -67,6 +68,10 @@ struct CachedFileCand {
     size: u64,
     mtime: i64,
     ctime: i64,
+    #[serde(default)]
+    nlink: u64,
+    #[serde(default)]
+    nocow: bool,
 }
 
 struct DedupDirIndexRow {
@@ -589,7 +594,8 @@ fn decode_cached_file_cands(
             .into_iter()
             .filter_map(|c| {
                 let p = PathBuf::from(c.path);
-                if is_hard_denied_path(&p) || c.dev != expected_dev || c.size < min_bytes {
+                if c.nocow || is_hard_denied_path(&p) || c.dev != expected_dev || c.size < min_bytes
+                {
                     return None;
                 }
                 Some(FileCand {
@@ -599,6 +605,7 @@ fn decode_cached_file_cands(
                     size: c.size,
                     mtime: c.mtime,
                     ctime: c.ctime,
+                    nlink: c.nlink,
                     phys_offset: None,
                 })
             })
@@ -632,6 +639,8 @@ fn queue_dir_index_upsert(
             size: c.size,
             mtime: c.mtime,
             ctime: c.ctime,
+            nlink: c.nlink,
+            nocow: false,
         })
         .collect();
     if let Ok(files_json) = serde_json::to_string(&compact) {
@@ -671,6 +680,7 @@ fn file_cand_from_path(path: PathBuf, expected_dev: u64, min_bytes: u64) -> Opti
         size,
         mtime: meta.mtime(),
         ctime: meta.ctime(),
+        nlink: meta.nlink(),
         phys_offset: None,
     })
 }
@@ -1095,7 +1105,7 @@ pub fn collect_with_delta(
     is_subtree_clean: Option<&(dyn Fn(&Path) -> bool + Sync)>,
     next_id: &mut usize,
 ) -> CollectorReport {
-    let min_bytes = cfg.min_file_mib * 1024 * 1024;
+    let min_bytes = cfg.min_file_mib.max(1) * 1024 * 1024;
     let mut hash_cache = HashCache::open(state_dir);
     let now_ts = Utc::now().timestamp();
 
@@ -1341,6 +1351,7 @@ pub fn collect_with_delta(
                 size,
                 mtime: meta.mtime(),
                 ctime: meta.ctime(),
+                nlink: meta.nlink(),
                 phys_offset: None,
             });
     }
@@ -1447,15 +1458,19 @@ pub fn collect_with_delta(
     }
     full_ready.extend(newly_full);
 
-    // LIVE existence + NOCOW + physical extent check (never cached) to skip vanished files,
-    // Btrfs NOCOW (+C) files, and already-CoW-cloned files.
+    // LIVE existence + physical extent check (never cached) to skip vanished files,
+    // Btrfs NOCOW (+C) files, and already-CoW-cloned files. When a candidate's parent
+    // subtree is kernel-clean, skip the redundant `FS_IOC_GETFLAGS` ioctl because its
+    // cached `dedup_dir_index` row already verified `!is_btrfs_nocow` (and execution
+    // always re-verifies live inside `cow_deduplicate_group`).
     let verify_and_phys = |(mut cand, fh): (FileCand, [u8; 32])| -> Option<(FileCand, [u8; 32])> {
         let m = std::fs::symlink_metadata(&cand.path).ok()?;
+        let path_clean = is_subtree_clean.is_some_and(|clean_fn| clean_fn(&cand.path));
         if !m.is_file()
             || m.file_type().is_symlink()
             || m.dev() != cand.dev
             || m.len() != cand.size
-            || is_btrfs_nocow(&cand.path)
+            || (!path_clean && is_btrfs_nocow(&cand.path))
         {
             return None;
         }
@@ -2182,5 +2197,97 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM dedup_dir_index", [], |r| r.get(0))
             .unwrap();
         assert_eq!(c3, 0, "prune_stale after >= 3600s must delete stale rows");
+    }
+
+    #[test]
+    fn dedup_supports_4_mib_threshold_and_reuses_clean_root_listing_when_sibling_root_is_dirty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let clean_root = tmp.path().join("srv_share");
+        let dirty_root = tmp.path().join("dev_dir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&clean_root).unwrap();
+        std::fs::create_dir_all(&dirty_root).unwrap();
+
+        // 3 MiB duplicate pair -> MUST be skipped when `min_file_mib = 4`.
+        let small_payload: Vec<u8> = (0..(3 * 1024 * 1024))
+            .map(|i| ((i * 3 + 7) % 251) as u8)
+            .collect();
+        std::fs::write(clean_root.join("small_a.bin"), &small_payload).unwrap();
+        std::fs::write(dirty_root.join("small_b.bin"), &small_payload).unwrap();
+
+        // 4 MiB unique file in `clean_root` (no duplicate yet on Run 1) + 4 MiB duplicate pair.
+        let payload_4m_a: Vec<u8> = (0..(4 * 1024 * 1024))
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect();
+        let payload_4m_b: Vec<u8> = (0..(4 * 1024 * 1024))
+            .map(|i| ((i * 17 + 9) % 241) as u8)
+            .collect();
+        std::fs::write(clean_root.join("asset_a.bin"), &payload_4m_a).unwrap();
+        std::fs::write(clean_root.join("pair_1.bin"), &payload_4m_b).unwrap();
+        std::fs::write(clean_root.join("pair_2.bin"), &payload_4m_b).unwrap();
+
+        let cfg = DedupCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![clean_root.clone(), dirty_root.clone()],
+            min_file_mib: 4,
+            max_depth: 5,
+            max_files_hashed: 200,
+            exclude: Vec::new(),
+        };
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+
+        // Run 1 (cold): detects ONLY the 4 MiB pair (skips 3 MiB files!) and caches `clean_root`
+        // (including `asset_a.bin`, `nlink`, `nocow`) into `dedup_dir_index`.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta(&cfg, &state_dir, &proc_snap, &[], None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 1);
+        assert_eq!(rep1.items[0].reclaimable_bytes, 4 * 1024 * 1024);
+
+        // Now add a 4 MiB copy of `asset_a.bin` into `dirty_root`, AND sneak an unannounced 4 MiB
+        // third copy into `clean_root` while telling `clean_fn` that `clean_root` is clean:
+        // proves `clean_root` is served directly from `dedup_dir_index` (ZERO walk of `clean_root`!)
+        // while STILL catching the new cross-root 4 MiB duplicate between cached `clean_root` and
+        // live-walked `dirty_root`!
+        std::fs::write(dirty_root.join("asset_a_copy.bin"), &payload_4m_a).unwrap();
+        std::fs::write(clean_root.join("unannounced_pair_3.bin"), &payload_4m_b).unwrap();
+
+        let only_clean_root_clean = |p: &Path| p == clean_root || p.starts_with(&clean_root);
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &proc_snap,
+            &[],
+            Some(&only_clean_root_clean),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert!(
+            !rep2.detail.contains("report_delta_hit=true"),
+            "dirty sibling root must bypass whole-report cache, got: {}",
+            rep2.detail
+        );
+        assert!(
+            rep2.detail.contains("dir_index_hits=1") && rep2.detail.contains("delta_hits=1"),
+            "expected clean_root depth-0 reuse from dedup_dir_index, got: {}",
+            rep2.detail
+        );
+        // 2 duplicate groups: pair_1+pair_2 (2x, NOT 3x -> proves clean_root was NOT re-walked!)
+        // AND asset_a+asset_a_copy (cross-root match between cached clean_root and dirty_root!).
+        assert_eq!(rep2.items.len(), 2, "unexpected groups: {:?}", rep2.items);
+        for item in &rep2.items {
+            assert_eq!(item.size_bytes, 8 * 1024 * 1024);
+            assert_eq!(item.reclaimable_bytes, 4 * 1024 * 1024);
+        }
     }
 }

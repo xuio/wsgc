@@ -27,8 +27,9 @@ const NIX_DB_WAL_PATH: &str = "/nix/var/nix/db/db.sqlite-wal";
 const NIX_CONF_PATH: &str = "/etc/nix/nix.conf";
 const NIX_CUSTOM_CONF_PATH: &str = "/etc/nix/nix.custom.conf";
 const NIX_STORE_CACHE_FILENAME: &str = "nix_store_cache.json";
-const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 2;
-const NIX_STORE_CACHE_TTL_SECS: i64 = 600; // 10 minutes
+const NIX_STORE_CACHE_SCHEMA_VERSION: u32 = 3;
+const NIX_STORE_CACHE_TTL_SECS: i64 = 3600; // 1 hour (validated by db/gcroots/profiles mtime+size + live roots)
+const ACTIVE_NIX_BUILD_TMP_MAX_AGE_SECS: i64 = 12 * 3600; // Ignore stale --keep-failed /tmp/nix-build-* older than 12h
 const MAX_GCROOT_WALK_DEPTH: usize = 8;
 const MAX_SYMLINK_HOPS: usize = 8;
 const MAX_TEMPROOT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -581,8 +582,31 @@ struct NixStoreCacheFingerprint {
     nix_custom_conf_mtime: i64,
     nix_custom_conf_size: u64,
     user_nix_cache_mtime: i64,
+    #[serde(default)]
+    has_live_temproots: bool,
     nix_busy: bool,
     cfg_hash: String,
+}
+
+impl NixStoreCacheFingerprint {
+    /// Returns true if all store-graph inputs match (ignoring `user_nix_cache_mtime`),
+    /// allowing callers to reuse cached `db.sqlite` graph results when only `~/.cache/nix`
+    /// changed (e.g. from `nix eval` touching its fetcher SQLite journal).
+    fn matches_store_graph(&self, other: &Self) -> bool {
+        self.db_mtime == other.db_mtime
+            && self.db_size == other.db_size
+            && self.db_wal_mtime == other.db_wal_mtime
+            && self.db_wal_size == other.db_wal_size
+            && self.profiles_mtime == other.profiles_mtime
+            && self.gcroots_auto_mtime == other.gcroots_auto_mtime
+            && self.nix_conf_mtime == other.nix_conf_mtime
+            && self.nix_conf_size == other.nix_conf_size
+            && self.nix_custom_conf_mtime == other.nix_custom_conf_mtime
+            && self.nix_custom_conf_size == other.nix_custom_conf_size
+            && self.has_live_temproots == other.has_live_temproots
+            && self.nix_busy == other.nix_busy
+            && self.cfg_hash == other.cfg_hash
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,9 +640,18 @@ fn hash_nix_store_cfg(cfg: &NixStoreCollectorConfig) -> String {
     blake3::hash(&bytes).to_hex().to_string()
 }
 
+fn collect_live_temproots(dir: &Path) -> Vec<String> {
+    let mut roots = Vec::new();
+    collect_temproots_in_dir(dir, &mut roots);
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 fn capture_nix_store_fingerprint(
     cfg: &NixStoreCollectorConfig,
     nix_busy: bool,
+    has_live_temproots: bool,
 ) -> NixStoreCacheFingerprint {
     let (db_mtime, db_size) = stat_mtime_size(Path::new(NIX_DB_PATH));
     let (db_wal_mtime, db_wal_size) = stat_mtime_size(Path::new(NIX_DB_WAL_PATH));
@@ -632,10 +665,13 @@ fn capture_nix_store_fingerprint(
         Path::new("/run/current-system"),
         Path::new("/run/booted-system"),
     ]);
+    // Do NOT include `/nix/var/nix/temproots` dir mtime here: transient `nix eval`/`direnv`
+    // commands touch and remove temproot files constantly, updating the directory mtime even
+    // when zero temproots remain and `db.sqlite` + `gcroots/auto` did not change. Active
+    // temproots are checked directly via `has_live_temproots` + dead-path overlap!
     let gcroots_auto_mtime = max_mtime_across(&[
         Path::new("/nix/var/nix/gcroots/auto"),
         Path::new("/nix/var/nix/gcroots"),
-        Path::new("/nix/var/nix/temproots"),
     ]);
     let (nix_conf_mtime, nix_conf_size) = stat_mtime_size(Path::new(NIX_CONF_PATH));
     let (nix_custom_conf_mtime, nix_custom_conf_size) =
@@ -655,9 +691,52 @@ fn capture_nix_store_fingerprint(
         nix_custom_conf_mtime,
         nix_custom_conf_size,
         user_nix_cache_mtime,
+        has_live_temproots,
         nix_busy,
         cfg_hash: hash_nix_store_cfg(cfg),
     }
+}
+
+fn load_cached_nix_store_envelope(
+    state_dir: &Path,
+    expected_fp: &NixStoreCacheFingerprint,
+    live_extra_roots: &[String],
+    now_ts: i64,
+    allow_user_cache_mtime_diff: bool,
+) -> Option<NixStoreReportCache> {
+    if expected_fp.nix_busy {
+        return None;
+    }
+    let cache_path = state_dir.join(NIX_STORE_CACHE_FILENAME);
+    let raw = std::fs::read(&cache_path).ok()?;
+    let cached: NixStoreReportCache = serde_json::from_slice(&raw).ok()?;
+    if cached.schema_version != NIX_STORE_CACHE_SCHEMA_VERSION || !cached.report.ok {
+        return None;
+    }
+    let age = now_ts.checked_sub(cached.cached_at)?;
+    if !(0..=NIX_STORE_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    let fp_ok = if allow_user_cache_mtime_diff {
+        cached.fingerprint.matches_store_graph(expected_fp)
+    } else {
+        cached.fingerprint == *expected_fp
+    };
+    if !fp_ok {
+        return None;
+    }
+    // Only invalidate on live process/temproot `/nix/store/*` roots if a running process
+    // or active temproot actually holds a path that was classified as dead in the cache.
+    if !cached.dead_store_paths.is_empty() && !live_extra_roots.is_empty() {
+        let dead_set: HashSet<&str> = cached.dead_store_paths.iter().map(String::as_str).collect();
+        if live_extra_roots
+            .iter()
+            .any(|root| dead_set.contains(root.as_str()))
+        {
+            return None;
+        }
+    }
+    Some(cached)
 }
 
 fn load_cached_nix_store_report(
@@ -667,33 +746,13 @@ fn load_cached_nix_store_report(
     now_ts: i64,
     next_id: &mut usize,
 ) -> Option<CollectorReport> {
-    if expected_fp.nix_busy {
-        return None;
-    }
-    let cache_path = state_dir.join(NIX_STORE_CACHE_FILENAME);
-    let raw = std::fs::read(&cache_path).ok()?;
-    let mut cached: NixStoreReportCache = serde_json::from_slice(&raw).ok()?;
-    if cached.schema_version != NIX_STORE_CACHE_SCHEMA_VERSION || !cached.report.ok {
-        return None;
-    }
-    let age = now_ts.checked_sub(cached.cached_at)?;
-    if !(0..=NIX_STORE_CACHE_TTL_SECS).contains(&age) {
-        return None;
-    }
-    if cached.fingerprint != *expected_fp {
-        return None;
-    }
-    // Only invalidate on live process `/nix/store/*` roots if a running process actually
-    // holds an open FD/CWD on a path that was classified as dead in the cached report.
-    if !cached.dead_store_paths.is_empty() && !proc_store_roots.is_empty() {
-        let dead_set: HashSet<&str> = cached.dead_store_paths.iter().map(String::as_str).collect();
-        if proc_store_roots
-            .iter()
-            .any(|root| dead_set.contains(root.as_str()))
-        {
-            return None;
-        }
-    }
+    let mut cached = load_cached_nix_store_envelope(
+        state_dir,
+        expected_fp,
+        proc_store_roots,
+        now_ts,
+        false,
+    )?;
     for item in &mut cached.report.items {
         item.id = next_collector_id(next_id);
     }
@@ -759,15 +818,61 @@ pub fn collect_with_state_dir(
     proc_snap: &ProcessSnapshot,
     next_id: &mut usize,
 ) -> CollectorReport {
-    let nix_busy = proc_snap.any_process_named(ACTIVE_NIX_PROCS) || has_active_nix_build_tmp();
+    let nix_busy = proc_snap.any_process_named(ACTIVE_NIX_PROCS)
+        || has_active_nix_build_tmp(now.timestamp());
     let proc_store_roots = collect_process_nix_store_roots(proc_snap);
+    let live_temproots = collect_live_temproots(Path::new("/nix/var/nix/temproots"));
+    let mut live_extra_roots = proc_store_roots.clone();
+    live_extra_roots.extend(live_temproots.iter().cloned());
 
-    let cache_fp = state_dir.map(|_| capture_nix_store_fingerprint(cfg, nix_busy));
-    if let (Some(dir), Some(fp)) = (state_dir, cache_fp.as_ref())
-        && let Some(cached) =
-            load_cached_nix_store_report(dir, fp, &proc_store_roots, now.timestamp(), next_id)
-    {
-        return cached;
+    let cache_fp =
+        state_dir.map(|_| capture_nix_store_fingerprint(cfg, nix_busy, !live_temproots.is_empty()));
+    if let (Some(dir), Some(fp)) = (state_dir, cache_fp.as_ref()) {
+        if let Some(cached) =
+            load_cached_nix_store_report(dir, fp, &live_extra_roots, now.timestamp(), next_id)
+        {
+            return cached;
+        }
+        // Fast graph-cache reuse: if `db.sqlite` + `gcroots` + `profiles` + `nix.conf`
+        // are completely unchanged and ONLY `~/.cache/nix` mtime shifted (e.g. from `nix eval`
+        // touching fetcher-cache SQLite journals), skip re-reading `db.sqlite` and refresh
+        // only the lightweight `nix_user_cache` item!
+        if let Some(mut env) = load_cached_nix_store_envelope(
+            dir,
+            fp,
+            &live_extra_roots,
+            now.timestamp(),
+            true,
+        ) {
+            env.report.items.retain(|i| i.kind != "nix_user_cache");
+            if let Some(cache_item) = measure_user_nix_cache_item(cfg, now, nix_busy, next_id) {
+                env.report.items.push(cache_item);
+            }
+            for item in &mut env.report.items {
+                item.id = next_collector_id(next_id);
+            }
+            env.report.total_bytes = env.report.items.iter().map(|i| i.size_bytes).sum();
+            env.report.reclaimable_bytes = env
+                .report
+                .items
+                .iter()
+                .filter(|i| i.eligible)
+                .map(|i| i.reclaimable_bytes)
+                .sum();
+            if env.report.detail == "ok" {
+                env.report.detail = "cache=hit".into();
+            } else if !env.report.detail.contains("cache=hit") {
+                env.report.detail.push_str(", cache=hit");
+            }
+            save_cached_nix_store_report(
+                dir,
+                fp.clone(),
+                now.timestamp(),
+                &env.report,
+                env.dead_store_paths,
+            );
+            return env.report;
+        }
     }
 
     let mut items = Vec::new();
@@ -934,45 +1039,8 @@ pub fn collect_with_state_dir(
     }
 
     // 4. Measure user Nix eval/tarball cache (`~/.cache/nix`).
-    if cfg.scan_user_nix_cache {
-        let cache_dir = crate::config::expand_tilde(&PathBuf::from("~/.cache/nix"));
-        if cache_dir.is_dir()
-            && let Ok(meta) = std::fs::symlink_metadata(&cache_dir)
-            && !meta.file_type().is_symlink()
-            && let Ok(stats) = measure_directory(&cache_dir, meta.dev())
-            && stats.total_bytes >= 32 * 1024 * 1024
-        {
-            let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-            let req_idle = cfg.cache_idle_hours as f64;
-            let mut blocks = Vec::new();
-            if nix_busy {
-                blocks.push("active nix process detected".into());
-            }
-            if idle_hours < req_idle {
-                blocks.push(format!(
-                    "idle {:.1}h < required {}h",
-                    idle_hours, cfg.cache_idle_hours
-                ));
-            }
-            let eligible = blocks.is_empty();
-            items.push(CollectorItem {
-                id: next_collector_id(next_id),
-                collector: "nix_store".into(),
-                kind: "nix_user_cache".into(),
-                label: "User Nix eval/tarball cache (~/.cache/nix)".into(),
-                path: Some(cache_dir.clone()),
-                size_bytes: stats.total_bytes,
-                reclaimable_bytes: stats.total_bytes,
-                idle_hours: Some(idle_hours),
-                eligible,
-                action: cfg.action,
-                prune_op: CollectorPruneOp::RemoveDirChecked {
-                    path: cache_dir,
-                    expected_dev: meta.dev(),
-                },
-                block_reasons: blocks,
-            });
-        }
+    if let Some(cache_item) = measure_user_nix_cache_item(cfg, now, nix_busy, next_id) {
+        items.push(cache_item);
     }
 
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
@@ -1466,14 +1534,82 @@ fn resolve_nix_store_bin() -> String {
     "nix-store".to_string()
 }
 
-fn has_active_nix_build_tmp() -> bool {
-    let Ok(entries) = std::fs::read_dir("/tmp") else {
+fn measure_user_nix_cache_item(
+    cfg: &NixStoreCollectorConfig,
+    now: DateTime<Utc>,
+    nix_busy: bool,
+    next_id: &mut usize,
+) -> Option<CollectorItem> {
+    if !cfg.scan_user_nix_cache {
+        return None;
+    }
+    let cache_dir = crate::config::expand_tilde(&PathBuf::from("~/.cache/nix"));
+    if !cache_dir.is_dir() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&cache_dir).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let stats = measure_directory(&cache_dir, meta.dev()).ok()?;
+    if stats.total_bytes < 32 * 1024 * 1024 {
+        return None;
+    }
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    let req_idle = cfg.cache_idle_hours as f64;
+    let mut blocks = Vec::new();
+    if nix_busy {
+        blocks.push("active nix process detected".into());
+    }
+    if idle_hours < req_idle {
+        blocks.push(format!(
+            "idle {:.1}h < required {}h",
+            idle_hours, cfg.cache_idle_hours
+        ));
+    }
+    let eligible = blocks.is_empty();
+    Some(CollectorItem {
+        id: next_collector_id(next_id),
+        collector: "nix_store".into(),
+        kind: "nix_user_cache".into(),
+        label: "User Nix eval/tarball cache (~/.cache/nix)".into(),
+        path: Some(cache_dir.clone()),
+        size_bytes: stats.total_bytes,
+        reclaimable_bytes: stats.total_bytes,
+        idle_hours: Some(idle_hours),
+        eligible,
+        action: cfg.action,
+        prune_op: CollectorPruneOp::RemoveDirChecked {
+            path: cache_dir,
+            expected_dev: meta.dev(),
+        },
+        block_reasons: blocks,
+    })
+}
+
+fn has_active_nix_build_tmp(now_ts: i64) -> bool {
+    has_active_nix_build_tmp_in(Path::new("/tmp"), now_ts)
+}
+
+fn has_active_nix_build_tmp_in(tmp_dir: &Path, now_ts: i64) -> bool {
+    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
         return false;
     };
     entries.flatten().any(|e| {
-        e.file_name()
+        if !e
+            .file_name()
             .to_string_lossy()
             .starts_with("nix-build-")
+        {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+        now_ts.saturating_sub(meta.mtime()) < ACTIVE_NIX_BUILD_TMP_MAX_AGE_SECS
     })
 }
 
@@ -1992,6 +2128,7 @@ mod tests {
             nix_custom_conf_mtime: 0,
             nix_custom_conf_size: 0,
             user_nix_cache_mtime: 1_700_000_004,
+            has_live_temproots: false,
             nix_busy: false,
             cfg_hash: "def".into(),
         };
@@ -2064,21 +2201,76 @@ mod tests {
             "proc_store_root overlapping a cached dead store path must bust the cache"
         );
 
-        // Expired TTL (> 600s) must miss.
+        // Expired TTL (> 3600s) must miss.
         let mut id2 = 1usize;
         assert!(
-            load_cached_nix_store_report(state_dir, &fp, &[], t0 + 601, &mut id2).is_none()
+            load_cached_nix_store_report(
+                state_dir,
+                &fp,
+                &[],
+                t0 + NIX_STORE_CACHE_TTL_SECS + 1,
+                &mut id2
+            )
+            .is_none()
         );
 
-        // Any fingerprint mismatch (e.g., db_mtime or user_nix_cache_mtime or nix_busy) must miss.
+        // Full fingerprint mismatch when user_nix_cache_mtime changes must miss full load,
+        // while `allow_user_cache_mtime_diff = true` STILL reuses the expensive db.sqlite graph!
         let mut changed = fp.clone();
         changed.user_nix_cache_mtime += 1;
         assert!(
             load_cached_nix_store_report(state_dir, &changed, &[], t0 + 10, &mut id2).is_none()
         );
+        assert!(
+            load_cached_nix_store_envelope(state_dir, &changed, &[], t0 + 10, true).is_some(),
+            "graph cache must still hit when only user_nix_cache_mtime changed"
+        );
+
+        // Any db.sqlite or live-temproots change must bust BOTH full and graph-only caches.
+        let mut db_changed = fp.clone();
+        db_changed.db_mtime += 1;
+        assert!(
+            load_cached_nix_store_envelope(state_dir, &db_changed, &[], t0 + 10, true).is_none()
+        );
+
+        let mut tr_changed = fp.clone();
+        tr_changed.has_live_temproots = true;
+        assert!(
+            load_cached_nix_store_envelope(state_dir, &tr_changed, &[], t0 + 10, true).is_none()
+        );
 
         let mut busy = fp;
         busy.nix_busy = true;
         assert!(load_cached_nix_store_report(state_dir, &busy, &[], t0 + 10, &mut id2).is_none());
+    }
+
+    #[test]
+    fn active_nix_build_tmp_ignores_stale_keep_failed_dirs_and_flags_recent_builds() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build_dir = tmp.path().join("nix-build-pkg.drv-0");
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let now_ts = Utc::now().timestamp();
+        // Fresh nix-build-* directory -> active!
+        assert!(has_active_nix_build_tmp_in(tmp.path(), now_ts));
+
+        // Backdate to 24h ago (e.g. forgotten `--keep-failed` dir) -> NOT active!
+        let old_ts = now_ts - 24 * 3600;
+        let cpath = CString::new(build_dir.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: old_ts as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: old_ts as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) }, 0);
+        assert!(!has_active_nix_build_tmp_in(tmp.path(), now_ts));
     }
 }

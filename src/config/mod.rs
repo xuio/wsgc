@@ -292,10 +292,19 @@ fn default_package_cache_targets() -> Vec<String> {
         "npm".into(),
         "pip".into(),
         "playwright".into(),
+        "puppeteer".into(),
+        "cypress".into(),
+        "electron".into(),
         "camoufox".into(),
         "rattler".into(),
         "torch".into(),
         "huggingface".into(),
+        "ollama".into(),
+        "lm_studio".into(),
+        "whisper".into(),
+        "vllm".into(),
+        "keras".into(),
+        "wandb".into(),
         "codex_runtimes".into(),
         "codex_app_cache".into(),
         "claude_app_cache".into(),
@@ -313,6 +322,15 @@ fn default_package_cache_targets() -> Vec<String> {
         "cocoapods".into(),
         "coredevice".into(),
         "xcode_caches".into(),
+        "jetbrains".into(),
+        "nix_cache".into(),
+        "bazel".into(),
+        "ccache".into(),
+        "pre_commit".into(),
+        "zig".into(),
+        "typescript".into(),
+        "spice_ccache".into(),
+        "docker_installer".into(),
         "macos_library_caches_untracked".into(),
         "homebrew_old_versions".into(),
     ]
@@ -364,6 +382,22 @@ pub struct VmStorageCollectorConfig {
     pub scan_utm: bool,
     #[serde(default = "default_true")]
     pub scan_claude_vm: bool,
+    /// Optional override for Docker Desktop VM disk scanning (`~/Library/Containers/com.docker.docker/Data/vms`).
+    /// When `None`, enabled whenever default home VM scanning is active.
+    #[serde(default)]
+    pub scan_docker_vms: Option<bool>,
+    /// Optional override for OrbStack storage scanning (`~/OrbStack`).
+    /// When `None`, enabled whenever default home VM scanning is active.
+    #[serde(default)]
+    pub scan_orbstack: Option<bool>,
+    /// Optional override for Colima storage scanning (`~/.colima`).
+    /// When `None`, enabled whenever default home VM scanning is active.
+    #[serde(default)]
+    pub scan_colima: Option<bool>,
+    /// Optional override for user-owned libvirt images (`~/.local/share/libvirt/images`).
+    /// When `None`, enabled whenever default home VM scanning is active.
+    #[serde(default)]
+    pub scan_user_libvirt: Option<bool>,
     #[serde(default)]
     pub extra_vm_dirs: Vec<PathBuf>,
     #[serde(default)]
@@ -387,6 +421,10 @@ impl Default for VmStorageCollectorConfig {
             scan_parallels: true,
             scan_utm: true,
             scan_claude_vm: true,
+            scan_docker_vms: None,
+            scan_orbstack: None,
+            scan_colima: None,
+            scan_user_libvirt: None,
             extra_vm_dirs: Vec::new(),
             snapshot_dirs: Vec::new(),
             readonly_dirs: Vec::new(),
@@ -408,6 +446,20 @@ pub struct SystemJunkCollectorConfig {
     pub scan_systemd_journal: bool,
     #[serde(default = "default_true")]
     pub scan_crash_reports: bool,
+    #[serde(default = "default_true")]
+    pub scan_macos_updates: bool,
+    #[serde(default = "default_true")]
+    pub scan_app_logs: bool,
+    #[serde(default = "default_true")]
+    pub scan_ios_backups: bool,
+    #[serde(default = "default_true")]
+    pub scan_simulator_images: bool,
+    #[serde(default = "default_true")]
+    pub scan_wallpapers: bool,
+    #[serde(default = "default_true")]
+    pub scan_linux_var_cache: bool,
+    #[serde(default = "default_true")]
+    pub scan_large_stale_logs: bool,
     #[serde(default = "default_system_junk_min_mib")]
     pub min_size_mib: u64,
 }
@@ -420,6 +472,13 @@ impl Default for SystemJunkCollectorConfig {
             scan_coredumps: true,
             scan_systemd_journal: true,
             scan_crash_reports: true,
+            scan_macos_updates: true,
+            scan_app_logs: true,
+            scan_ios_backups: true,
+            scan_simulator_images: true,
+            scan_wallpapers: true,
+            scan_linux_var_cache: true,
+            scan_large_stale_logs: true,
             min_size_mib: default_system_junk_min_mib(),
         }
     }

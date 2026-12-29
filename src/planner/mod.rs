@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
@@ -75,12 +76,86 @@ pub struct Plan {
     pub provenance: crate::provenance::ProvenanceSummary,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanTimings {
+    pub phases_ms: BTreeMap<String, f64>,
+}
+
+impl PlanTimings {
+    pub fn record(&mut self, phase: impl Into<String>, ms: f64) {
+        self.phases_ms.insert(phase.into(), ms);
+    }
+
+    pub fn render_stderr(&self) -> String {
+        let mut out = String::from("wsgc timings (ms):\n");
+        let ordered = [
+            "detectors.t3",
+            "detectors.proc",
+            "detectors.ext_queues",
+            "detectors.volumes",
+            "detectors.fs_delta",
+            "detectors.total",
+            "roots.total",
+        ];
+        for key in ordered {
+            if let Some(ms) = self.phases_ms.get(key) {
+                out.push_str(&format!("  {:<28} {:>8.2} ms\n", key, ms));
+            }
+        }
+        for (key, ms) in &self.phases_ms {
+            if key.starts_with("roots.") && key != "roots.total" {
+                out.push_str(&format!("  {:<28} {:>8.2} ms\n", key, ms));
+            }
+        }
+        if let Some(ms) = self.phases_ms.get("collectors.total") {
+            out.push_str(&format!("  {:<28} {:>8.2} ms\n", "collectors.total", ms));
+        }
+        for (key, ms) in &self.phases_ms {
+            if key.starts_with("collectors.") && key != "collectors.total" {
+                out.push_str(&format!("  {:<28} {:>8.2} ms\n", key, ms));
+            }
+        }
+        for key in ["radar.total", "provenance", "dir_cache_flush", "total_ms"] {
+            if let Some(ms) = self.phases_ms.get(key) {
+                out.push_str(&format!("  {:<28} {:>8.2} ms\n", key, ms));
+            }
+        }
+        out
+    }
+}
+
 pub fn build_plan(policy: &Policy) -> Result<Plan> {
     build_plan_with_profile(policy, crate::collectors::ScanProfile::Full)
 }
 
-/// Minimum `.git` directory size (512 MiB) before emitting a strictly report-only bloat advisory.
+/// Minimum `.git` (non-LFS) directory size (512 MiB) before emitting a strictly report-only bloat advisory.
 const BLOATED_GIT_MIN_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum `.git/lfs` cache size (256 MiB) before emitting a strictly report-only LFS bloat advisory.
+const BLOATED_GIT_LFS_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum size (256 MiB) for dated/named backup project dirs inside managed roots.
+const DATED_BACKUP_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Schema version for `CachedProjectDiscovery` stored in `dir_cache`'s `kv_cache`.
+const PROJ_DISC_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedProjectDiscovery {
+    schema: u32,
+    dev: u64,
+    top_mtime: i64,
+    top_ctime: i64,
+    cache_dirs: Vec<PathBuf>,
+    repo_worktrees: Vec<PathBuf>,
+    #[serde(default)]
+    repo_worktree_pools: Vec<PathBuf>,
+    #[serde(default)]
+    worktree_caches: BTreeMap<PathBuf, Vec<PathBuf>>,
+    git_dir_bloated: bool,
+    git_lfs_bloated: bool,
+    #[serde(default)]
+    unknown_threshold_bytes: u64,
+    #[serde(default)]
+    large_other_subdirs: Vec<PathBuf>,
+}
 
 /// Build the complete list of non-root watched directories passed to `capture_fs_delta`
 /// (covering every root, radar zone, dedup/tmp dir, and enabled collector cache directory
@@ -214,6 +289,15 @@ pub fn build_plan_with_profile(
     policy: &Policy,
     profile: crate::collectors::ScanProfile,
 ) -> Result<Plan> {
+    build_plan_with_profile_and_timings(policy, profile).map(|(plan, _)| plan)
+}
+
+pub fn build_plan_with_profile_and_timings(
+    policy: &Policy,
+    profile: crate::collectors::ScanProfile,
+) -> Result<(Plan, PlanTimings)> {
+    let t_total = Instant::now();
+    let mut timings = PlanTimings::default();
     let now = Utc::now();
     let plan_id = format!("plan-{}", now.format("%Y%m%dT%H%M%SZ"));
 
@@ -225,44 +309,81 @@ pub fn build_plan_with_profile(
     let live_journal = cfg!(target_os = "macos").then(|| policy.state_dir.join("dirty-dirs.json"));
 
     // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
-    let (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta) =
-        std::thread::scope(|s| {
-            let h_t3 = s.spawn(|| T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)));
-            let h_proc = s.spawn(ProcessSnapshot::capture);
-            let h_ext = s.spawn(|| ExternalQueuesSnapshot::load_all(&policy.external_queues));
-            let h_vols = s.spawn(|| -> Result<BTreeMap<String, VolumeStatus>> {
-                let mut vols = BTreeMap::new();
-                for (vname, vcfg) in &policy.volumes {
-                    vols.insert(vname.clone(), inspect_volume(vname, vcfg)?);
-                }
-                Ok(vols)
-            });
-            let h_delta = s.spawn(|| {
-                crate::fs::fsevents::capture_fs_delta(
-                    dir_cache.as_ref(),
-                    &watch_roots,
-                    live_journal.as_deref(),
-                    now.timestamp(),
-                )
-            });
-
-            let lease_store = LeaseStore::load(&policy.state_dir);
-
-            let t3_snap = h_t3
-                .join()
-                .unwrap_or_else(|_| T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)));
-            let proc_snap = h_proc.join().unwrap_or_else(|_| ProcessSnapshot::capture());
-            let ext_queues = h_ext
-                .join()
-                .unwrap_or_else(|_| ExternalQueuesSnapshot::load_all(&policy.external_queues));
-            let volumes_res = match h_vols.join() {
-                Ok(r) => r,
-                Err(_) => Ok(BTreeMap::new()),
-            };
-            let fs_delta = h_delta.join().unwrap_or_default();
-
-            (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta)
+    let t_det = Instant::now();
+    let (
+        (t3_snap, t3_ms),
+        (proc_snap, proc_ms),
+        lease_store,
+        (ext_queues, ext_ms),
+        (volumes_res, vols_ms),
+        (fs_delta, delta_ms),
+    ) = std::thread::scope(|s| {
+        let h_t3 = s.spawn(|| {
+            let t = Instant::now();
+            let snap = T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir));
+            (snap, t.elapsed().as_secs_f64() * 1000.0)
         });
+        let h_proc = s.spawn(|| {
+            let t = Instant::now();
+            let snap = ProcessSnapshot::capture();
+            (snap, t.elapsed().as_secs_f64() * 1000.0)
+        });
+        let h_ext = s.spawn(|| {
+            let t = Instant::now();
+            let snap = ExternalQueuesSnapshot::load_all(&policy.external_queues);
+            (snap, t.elapsed().as_secs_f64() * 1000.0)
+        });
+        let h_vols = s.spawn(|| -> (Result<BTreeMap<String, VolumeStatus>>, f64) {
+            let t = Instant::now();
+            let mut vols = BTreeMap::new();
+            for (vname, vcfg) in &policy.volumes {
+                match inspect_volume(vname, vcfg) {
+                    Ok(v) => {
+                        vols.insert(vname.clone(), v);
+                    }
+                    Err(e) => return (Err(e), t.elapsed().as_secs_f64() * 1000.0),
+                }
+            }
+            (Ok(vols), t.elapsed().as_secs_f64() * 1000.0)
+        });
+        let h_delta = s.spawn(|| {
+            let t = Instant::now();
+            let d = crate::fs::fsevents::capture_fs_delta(
+                dir_cache.as_ref(),
+                &watch_roots,
+                live_journal.as_deref(),
+                now.timestamp(),
+            );
+            (d, t.elapsed().as_secs_f64() * 1000.0)
+        });
+
+        let lease_store = LeaseStore::load(&policy.state_dir);
+
+        let t3_res = h_t3
+            .join()
+            .unwrap_or_else(|_| (T3Snapshot::load_cached(&policy.t3, Some(&policy.state_dir)), 0.0));
+        let proc_res = h_proc
+            .join()
+            .unwrap_or_else(|_| (ProcessSnapshot::capture(), 0.0));
+        let ext_res = h_ext
+            .join()
+            .unwrap_or_else(|_| (ExternalQueuesSnapshot::load_all(&policy.external_queues), 0.0));
+        let vols_res = match h_vols.join() {
+            Ok(r) => r,
+            Err(_) => (Ok(BTreeMap::new()), 0.0),
+        };
+        let delta_res = h_delta.join().unwrap_or_else(|_| (FsChangeDelta::default(), 0.0));
+
+        (t3_res, proc_res, lease_store, ext_res, vols_res, delta_res)
+    });
+    let det_total_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+    timings.record("detectors.t3", t3_ms);
+    timings.record("detectors.proc", proc_ms);
+    timings.record("detectors.ext_queues", ext_ms);
+    timings.record("detectors.volumes", vols_ms);
+    timings.record("detectors.fs_delta", delta_ms);
+    timings.record("detectors.total", det_total_ms);
+
     let volumes = volumes_res?;
 
     let timing_lease_veto = ext_queues.timing_lease_veto();
@@ -285,71 +406,92 @@ pub fn build_plan_with_profile(
 
     // Run ALL THREE major phases concurrently inside `std::thread::scope`:
     //   - Caller thread (Thread A): scan all configured `policy.roots` + sort/renumber `cand_0001..`
-    //   - Thread B: `collectors::collect_all_with_profile_and_delta`
+    //   - Thread B: `collectors::collect_all_with_profile_delta_and_timings`
     //   - Thread C (Full profile only): `radar::scan_radar_with_delta` sharing `&dir_cache` + `delta_ref`
     // After joining, strip any radar entries overlapping non-dedup collector paths and recompute
     // zone totals/counts + deterministic `rad_0001..` IDs.
-    let (roots_result, collectors, mut radar) = std::thread::scope(|s| {
-        let h_collectors = s.spawn(|| {
-            crate::collectors::collect_all_with_profile_and_delta(
-                policy,
-                now,
-                &t3_snap,
-                &proc_snap,
-                profile,
-                dir_cache.as_ref(),
-                delta_ref,
-            )
-        });
-        let h_radar = (profile == crate::collectors::ScanProfile::Full).then(|| {
-            s.spawn(|| {
-                crate::radar::scan_radar_with_delta(
+    let (roots_result, (collectors, collector_timings, collectors_total_ms), (mut radar, radar_ms)) =
+        std::thread::scope(|s| {
+            let h_collectors = s.spawn(|| {
+                let t = Instant::now();
+                let (reps, per_col) = crate::collectors::collect_all_with_profile_delta_and_timings(
                     policy,
                     now,
                     &t3_snap,
-                    &[],
+                    &proc_snap,
+                    profile,
                     dir_cache.as_ref(),
                     delta_ref,
-                )
-            })
+                );
+                (reps, per_col, t.elapsed().as_secs_f64() * 1000.0)
+            });
+            let h_radar = (profile == crate::collectors::ScanProfile::Full).then(|| {
+                s.spawn(|| {
+                    let t = Instant::now();
+                    let r = crate::radar::scan_radar_with_delta(
+                        policy,
+                        now,
+                        &t3_snap,
+                        &[],
+                        dir_cache.as_ref(),
+                        delta_ref,
+                    );
+                    (r, t.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+
+            let roots_result = scan_all_roots_timed(
+                policy,
+                &volumes,
+                now,
+                &t3_snap,
+                &proc_snap,
+                &lease_store,
+                &ext_queues,
+                dir_cache.as_ref(),
+                delta_ref,
+            );
+
+            let col_res = h_collectors
+                .join()
+                .unwrap_or_else(|_| (Vec::new(), BTreeMap::new(), 0.0));
+            let radar_res = match h_radar {
+                Some(h) => match h.join() {
+                    Ok(r) => r,
+                    Err(_) => (
+                        crate::radar::RadarReport {
+                            enabled: policy.radar.enabled,
+                            min_size_gib: policy.radar.min_size_gib,
+                            zones: Vec::new(),
+                            entries: Vec::new(),
+                        },
+                        0.0,
+                    ),
+                },
+                None => (
+                    crate::radar::RadarReport {
+                        enabled: false,
+                        min_size_gib: policy.radar.min_size_gib,
+                        zones: Vec::new(),
+                        entries: Vec::new(),
+                    },
+                    0.0,
+                ),
+            };
+
+            (roots_result, col_res, radar_res)
         });
 
-        let roots_result = scan_all_roots(
-            policy,
-            &volumes,
-            now,
-            &t3_snap,
-            &proc_snap,
-            &lease_store,
-            &ext_queues,
-            dir_cache.as_ref(),
-            delta_ref,
-        );
-
-        let collectors: Vec<crate::collectors::CollectorReport> =
-            h_collectors.join().unwrap_or_default();
-        let radar = match h_radar {
-            Some(h) => match h.join() {
-                Ok(r) => r,
-                Err(_) => crate::radar::RadarReport {
-                    enabled: policy.radar.enabled,
-                    min_size_gib: policy.radar.min_size_gib,
-                    zones: Vec::new(),
-                    entries: Vec::new(),
-                },
-            },
-            None => crate::radar::RadarReport {
-                enabled: false,
-                min_size_gib: policy.radar.min_size_gib,
-                zones: Vec::new(),
-                entries: Vec::new(),
-            },
-        };
-
-        (roots_result, collectors, radar)
-    });
-
-    let (roots_summary, candidates) = roots_result?;
+    let (roots_summary, candidates, root_timings, roots_total_ms) = roots_result?;
+    timings.record("roots.total", roots_total_ms);
+    for (rname, rms) in root_timings {
+        timings.record(format!("roots.{}", rname), rms);
+    }
+    timings.record("collectors.total", collectors_total_ms);
+    for (cname, cms) in collector_timings {
+        timings.record(format!("collectors.{}", cname), cms);
+    }
+    timings.record("radar.total", radar_ms);
 
     // Strip radar entries already covered by non-dedup/non-fs_health collectors so radar
     // never double-counts (and fs_health's `/` mountpoint never masks radar zones).
@@ -381,6 +523,12 @@ pub fn build_plan_with_profile(
         dc.prune_stale(now.timestamp());
     }
 
+    let t_flush = Instant::now();
+    if let Some(ref dc) = dir_cache {
+        dc.flush();
+    }
+    timings.record("dir_cache_flush", t_flush.elapsed().as_secs_f64() * 1000.0);
+
     let mut plan = Plan {
         schema: 1,
         plan_id,
@@ -397,6 +545,7 @@ pub fn build_plan_with_profile(
         provenance: crate::provenance::ProvenanceSummary::default(),
     };
 
+    let t_prov = Instant::now();
     if policy.provenance.enabled {
         plan.provenance = crate::provenance::record_and_analyze(
             policy,
@@ -407,12 +556,14 @@ pub fn build_plan_with_profile(
             &lease_store,
         )?;
     }
+    timings.record("provenance", t_prov.elapsed().as_secs_f64() * 1000.0);
+    timings.record("total_ms", t_total.elapsed().as_secs_f64() * 1000.0);
 
-    Ok(plan)
+    Ok((plan, timings))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_all_roots(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn scan_all_roots_timed(
     policy: &Policy,
     volumes: &BTreeMap<String, VolumeStatus>,
     now: DateTime<Utc>,
@@ -422,11 +573,14 @@ fn scan_all_roots(
     ext_queues: &ExternalQueuesSnapshot,
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
-) -> Result<(Vec<RootSummary>, Vec<Candidate>)> {
+) -> Result<(Vec<RootSummary>, Vec<Candidate>, BTreeMap<String, f64>, f64)> {
+    let t_all = Instant::now();
     let mut roots_summary = Vec::new();
     let mut candidates = Vec::new();
+    let mut root_timings = BTreeMap::new();
 
     for (rname, rcfg) in &policy.roots {
+        let t_root = Instant::now();
         let vol = &volumes[&rcfg.volume];
         if !vol.mounted || !vol.uuid_matched {
             roots_summary.push(RootSummary {
@@ -443,6 +597,7 @@ fn scan_all_roots(
                 budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
                 over_budget: false,
             });
+            root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
             continue;
         }
         if !rcfg.path.is_dir() {
@@ -460,6 +615,7 @@ fn scan_all_roots(
                 budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
                 over_budget: false,
             });
+            root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
             continue;
         }
 
@@ -477,6 +633,7 @@ fn scan_all_roots(
                     budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
                     over_budget: false,
                 });
+                root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
                 continue;
             }
         };
@@ -494,6 +651,7 @@ fn scan_all_roots(
             dir_cache,
             delta,
         )?;
+        root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
 
         let total_candidate_bytes: u64 = root_cands.iter().map(|c| c.stats.total_bytes).sum();
         let reclaimable_bytes: u64 = root_cands
@@ -539,7 +697,12 @@ fn scan_all_roots(
         cand.id = format!("cand_{:04}", idx + 1);
     }
 
-    Ok((roots_summary, candidates))
+    Ok((
+        roots_summary,
+        candidates,
+        root_timings,
+        t_all.elapsed().as_secs_f64() * 1000.0,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,6 +779,43 @@ fn scan_root(
             return Ok(out);
         }
 
+        let proj_meta = match std::fs::symlink_metadata(proj_dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.dev() == expected_dev => m,
+            _ => return Ok(out),
+        };
+        let proj_dev = proj_meta.dev();
+        let proj_top_mtime = proj_meta.mtime();
+        let proj_top_ctime = proj_meta.ctime();
+        let proj_disc_key = format!("proj_disc:{}", proj_dir.display());
+        let proj_delta_clean = delta
+            .map(|d| d.is_subtree_clean(proj_dir) && !d.requires_meta_check_for(proj_dir))
+            .unwrap_or(false);
+
+        let proj_disc_ttl = if proj_delta_clean {
+            RADAR_DIR_CACHE_TTL_SECS
+        } else if now.timestamp().saturating_sub(proj_top_mtime) >= RADAR_DIR_CACHE_STABLE_SECS {
+            // Safe short-TTL (15 min) project-structure cache when top-level dir is cold
+            // even without kernel FSEvents: every discovered cache path is STILL checked live
+            // against process/T3/queue detectors and measured individually.
+            900
+        } else {
+            0
+        };
+
+        let cached_disc: Option<CachedProjectDiscovery> = if proj_disc_ttl > 0 {
+            dir_cache
+                .and_then(|dc| dc.get_kv(&proj_disc_key, proj_disc_ttl, now.timestamp()))
+                .and_then(|raw| serde_json::from_str::<CachedProjectDiscovery>(&raw).ok())
+                .filter(|c| {
+                    c.schema == PROJ_DISC_SCHEMA_VERSION
+                        && c.dev == proj_dev
+                        && c.top_mtime == proj_top_mtime
+                        && c.top_ctime == proj_top_ctime
+                })
+        } else {
+            None
+        };
+
         let is_linked_wt = rcfg.kind == RootKind::Worktrees || proj_dir.join(".git").is_file();
 
         // 1. Discover marker-verified regenerable build caches inside this project/worktree.
@@ -626,13 +826,16 @@ fn scan_root(
         };
 
         let mut discovered_any = false;
-        let cache_dirs = find_verified_build_caches(proj_dir, expected_dev);
-        for cache_path in cache_dirs {
+        let raw_cache_dirs = match cached_disc.as_ref() {
+            Some(c) => c.cache_dirs.clone(),
+            None => find_verified_build_caches(proj_dir, expected_dev),
+        };
+        for cache_path in &raw_cache_dirs {
             let rel = cache_path
                 .strip_prefix(proj_dir)
-                .unwrap_or(&cache_path)
+                .unwrap_or(cache_path)
                 .to_string_lossy();
-            if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(&cache_path) {
+            if eff.protect_globs.is_match(rel.as_ref()) || is_hard_denied_path(cache_path) {
                 continue;
             }
             discovered_any = true;
@@ -652,7 +855,7 @@ fn scan_root(
             if let Ok(cand) = evaluate_candidate(
                 root_name,
                 &rcfg.volume,
-                &cache_path,
+                cache_path,
                 proj_dir,
                 cache_class,
                 expected_dev,
@@ -675,16 +878,24 @@ fn scan_root(
             }
         }
 
-        // 1b. Universal repo-local AI worktree pool discovery (.codex-worktrees, .worktrees,
-        // .claude/worktrees, *-worktrees, *_worktrees) inside normal project roots!
+        // 1b. Universal repo-local AI worktree pool discovery (.codex-worktrees, .claude/worktrees,
+        // .claude-worktrees, .codex/worktrees, .worktrees, .agent-worktrees, *-worktrees, *_worktrees)
+        // inside normal project roots!
         let mut discovered_pools: Vec<PathBuf> = Vec::new();
+        let mut raw_repo_pools: Vec<PathBuf> = Vec::new();
+        let mut raw_repo_worktrees: Vec<PathBuf> = Vec::new();
+        let mut raw_wt_caches: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         if !is_linked_wt {
-            for pool_dir in find_repo_worktree_pools(proj_dir, expected_dev) {
+            raw_repo_pools = match cached_disc.as_ref() {
+                Some(c) => c.repo_worktree_pools.clone(),
+                None => find_repo_worktree_pools(proj_dir, expected_dev),
+            };
+            for pool_dir in &raw_repo_pools {
                 let rel_pool = pool_dir
                     .strip_prefix(proj_dir)
-                    .unwrap_or(&pool_dir)
+                    .unwrap_or(pool_dir)
                     .to_string_lossy();
-                if eff.protect_globs.is_match(rel_pool.as_ref()) || is_hard_denied_path(&pool_dir) {
+                if eff.protect_globs.is_match(rel_pool.as_ref()) || is_hard_denied_path(pool_dir) {
                     continue;
                 }
                 discovered_pools.push(pool_dir.clone());
@@ -700,23 +911,54 @@ fn scan_root(
                     ClassAction::Report
                 };
 
-                let mut wt_dirs: Vec<PathBuf> = Vec::new();
-                if let Ok(wt_entries) = std::fs::read_dir(&pool_dir) {
-                    for wte in wt_entries.flatten() {
-                        let wt_dir = wte.path();
-                        if is_same_dev_dir(&wt_dir, expected_dev) && !is_hard_denied_path(&wt_dir) {
-                            wt_dirs.push(wt_dir);
+                let wt_dirs: Vec<PathBuf> = match cached_disc.as_ref() {
+                    Some(c) => c
+                        .repo_worktrees
+                        .iter()
+                        .filter(|wt| wt.parent() == Some(pool_dir.as_path()))
+                        .cloned()
+                        .collect(),
+                    None => {
+                        let mut found_wts = Vec::new();
+                        if let Ok(wt_entries) = std::fs::read_dir(pool_dir) {
+                            for wte in wt_entries.flatten() {
+                                let wt_dir = wte.path();
+                                if is_same_dev_dir(&wt_dir, expected_dev)
+                                    && !is_hard_denied_path(&wt_dir)
+                                {
+                                    found_wts.push(wt_dir);
+                                }
+                            }
                         }
+                        found_wts.sort();
+                        found_wts
                     }
+                };
+                raw_repo_worktrees.extend(wt_dirs.iter().cloned());
+
+                struct WorktreeEvalResult {
+                    wt_path: PathBuf,
+                    wt_caches: Vec<PathBuf>,
+                    cands: Vec<Candidate>,
+                    captured: u64,
+                    discovered: bool,
                 }
 
-                let eval_wt = |wt_dir: &PathBuf| -> (Vec<Candidate>, u64, bool) {
+                let cached_wt_caches_ref = cached_disc.as_ref().map(|c| &c.worktree_caches);
+                let eval_wt = |wt_dir: &PathBuf| -> WorktreeEvalResult {
                     let mut local_cands = Vec::new();
                     let mut wt_cache_bytes = 0u64;
                     let mut local_captured = 0u64;
                     let mut local_discovered = false;
 
-                    for wt_cache in find_verified_build_caches(wt_dir, expected_dev) {
+                    let wt_caches: Vec<PathBuf> = match cached_wt_caches_ref
+                        .and_then(|m| m.get(wt_dir))
+                    {
+                        Some(v) => v.clone(),
+                        None => find_verified_build_caches(wt_dir, expected_dev),
+                    };
+
+                    for wt_cache in &wt_caches {
                         local_discovered = true;
                         let cp = rcfg.classes.get(&ArtifactClass::WorktreeDehydrate);
                         let enabled =
@@ -733,7 +975,7 @@ fn scan_root(
                         if let Ok(cand) = evaluate_candidate(
                             root_name,
                             &rcfg.volume,
-                            &wt_cache,
+                            wt_cache,
                             wt_dir,
                             ArtifactClass::WorktreeDehydrate,
                             expected_dev,
@@ -773,7 +1015,37 @@ fn scan_root(
                         delta,
                     ) {
                         let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
-                        if residual >= unknown_threshold_bytes {
+                        let orphaned_gitdir = crate::reclaim::worktrees::detect_orphaned_gitdir(wt_dir);
+                        if let Some(missing_gitdir) = orphaned_gitdir {
+                            if residual > 0 && let Ok(identity) = FileIdentity::capture(wt_dir) {
+                                local_discovered = true;
+                                local_captured = local_captured.saturating_add(residual);
+                                let idle_hours = ((now.timestamp() - wt_stats.newest_mtime_secs)
+                                    .max(0) as f64)
+                                    / 3600.0;
+                                let mut adj_stats = wt_stats;
+                                adj_stats.total_bytes = residual;
+                                local_cands.push(Candidate {
+                                    id: String::new(),
+                                    root: root_name.to_string(),
+                                    volume: rcfg.volume.clone(),
+                                    path: wt_dir.clone(),
+                                    sanitized_name: sanitize_basename(wt_dir),
+                                    class: ArtifactClass::WorktreePrune,
+                                    identity,
+                                    stats: adj_stats,
+                                    idle_hours,
+                                    required_idle_hours: u64::MAX,
+                                    intended_action: ClassAction::Report,
+                                    eligible: false,
+                                    verdicts: Vec::new(),
+                                    block_reasons: vec![format!(
+                                        "report-only: cross-host orphaned/prunable AI worktree (missing gitdir: {})",
+                                        missing_gitdir.display()
+                                    )],
+                                });
+                            }
+                        } else if residual >= unknown_threshold_bytes {
                             local_discovered = true;
                             local_captured = local_captured.saturating_add(residual);
                             if wt_dir.join(".git").is_file() {
@@ -817,7 +1089,7 @@ fn scan_root(
                                     volume: rcfg.volume.clone(),
                                     path: wt_dir.clone(),
                                     sanitized_name: sanitize_basename(wt_dir),
-                                    class: ArtifactClass::UnknownLarge,
+                                    class: ArtifactClass::WorktreePrune,
                                     identity,
                                     stats: adj_stats,
                                     idle_hours,
@@ -826,27 +1098,34 @@ fn scan_root(
                                     eligible: false,
                                     verdicts: Vec::new(),
                                     block_reasons: vec![
-                                        "repo-local agent worktree dir (report/review-only; verify before removing)".into(),
+                                        "report-only: repo-local AI worktree dir (verify before removing)".into(),
                                     ],
                                 });
                             }
                         }
                     }
 
-                    (local_cands, local_captured, local_discovered)
+                    WorktreeEvalResult {
+                        wt_path: wt_dir.clone(),
+                        wt_caches,
+                        cands: local_cands,
+                        captured: local_captured,
+                        discovered: local_discovered,
+                    }
                 };
 
-                let wt_results: Vec<(Vec<Candidate>, u64, bool)> = if wt_dirs.len() > 1 {
+                let wt_results: Vec<WorktreeEvalResult> = if wt_dirs.len() > 1 {
                     wt_dirs.par_iter().map(eval_wt).collect()
                 } else {
                     wt_dirs.iter().map(eval_wt).collect()
                 };
 
                 let mut pool_captured_bytes = 0u64;
-                for (cands, captured, disc) in wt_results {
-                    out.extend(cands);
-                    pool_captured_bytes = pool_captured_bytes.saturating_add(captured);
-                    discovered_any |= disc;
+                for res in wt_results {
+                    raw_wt_caches.insert(res.wt_path, res.wt_caches);
+                    out.extend(res.cands);
+                    pool_captured_bytes = pool_captured_bytes.saturating_add(res.captured);
+                    discovered_any |= res.discovered;
                 }
 
                 // If the pool as a whole still holds >= unknown_large_mib of unaccounted smaller
@@ -854,7 +1133,7 @@ fn scan_root(
                 if pool_captured_bytes == 0
                     && let Ok(stats) = measure_directory_cached_with_delta(
                         dir_cache,
-                        &pool_dir,
+                        pool_dir,
                         expected_dev,
                         now.timestamp(),
                         RADAR_DIR_CACHE_STABLE_SECS,
@@ -862,7 +1141,7 @@ fn scan_root(
                         delta,
                     )
                     && stats.total_bytes >= unknown_threshold_bytes
-                    && let Ok(identity) = FileIdentity::capture(&pool_dir)
+                    && let Ok(identity) = FileIdentity::capture(pool_dir)
                 {
                     discovered_any = true;
                     let idle_hours =
@@ -872,7 +1151,7 @@ fn scan_root(
                         root: root_name.to_string(),
                         volume: rcfg.volume.clone(),
                         path: pool_dir.clone(),
-                        sanitized_name: sanitize_basename(&pool_dir),
+                        sanitized_name: sanitize_basename(pool_dir),
                         class: ArtifactClass::UnknownLarge,
                         identity,
                         stats,
@@ -981,24 +1260,60 @@ fn scan_root(
             }
         }
 
-        // 3b. Surface bloated `.git` directories (>= 512 MiB) strictly report-only
-        // (NEVER eligible for deletion/quarantine; `.git` is also hard-denied in executor).
-        if let Some(git_cand) = inspect_bloated_git_dir(
-            root_name,
-            &rcfg.volume,
-            proj_dir,
-            expected_dev,
-            now,
-            BLOATED_GIT_MIN_BYTES,
-            dir_cache,
-            delta,
-        ) {
+        // 3b. Surface bloated `.git/lfs` (>= 256 MiB) and bloated `.git` (non-LFS >= 512 MiB)
+        // strictly report-only (NEVER eligible for deletion/quarantine; `.git` is hard-denied).
+        let check_lfs = cached_disc.as_ref().map(|c| c.git_lfs_bloated).unwrap_or(true);
+        let mut emitted_lfs_bytes = 0u64;
+        let mut git_lfs_bloated = false;
+        if check_lfs
+            && let Some(lfs_cand) = inspect_bloated_git_lfs(
+                root_name,
+                &rcfg.volume,
+                proj_dir,
+                expected_dev,
+                now,
+                BLOATED_GIT_LFS_MIN_BYTES,
+                dir_cache,
+                delta,
+            )
+        {
             discovered_any = true;
+            git_lfs_bloated = true;
+            emitted_lfs_bytes = lfs_cand.stats.total_bytes;
+            out.push(lfs_cand);
+        }
+
+        let check_git = cached_disc.as_ref().map(|c| c.git_dir_bloated).unwrap_or(true);
+        let mut git_dir_bloated = false;
+        if check_git
+            && let Some(git_cand) = inspect_bloated_git_dir_excluding_lfs(
+                root_name,
+                &rcfg.volume,
+                proj_dir,
+                expected_dev,
+                now,
+                BLOATED_GIT_MIN_BYTES,
+                emitted_lfs_bytes,
+                dir_cache,
+                delta,
+            )
+        {
+            discovered_any = true;
+            git_dir_bloated = true;
             out.push(git_cand);
         }
 
-        // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
+        // 4. Unknown large directories & dated backup directories (strictly report-only — NEVER auto-cleaned).
+        let is_dated_backup_proj = is_dated_backup_dir_name(dir_name);
+        let backup_threshold_bytes = unknown_threshold_bytes.min(DATED_BACKUP_MIN_BYTES);
+        let mut discovered_large_other_subdirs: Vec<PathBuf> = Vec::new();
+
         if !discovered_any {
+            let proj_thresh = if is_dated_backup_proj {
+                backup_threshold_bytes
+            } else {
+                unknown_threshold_bytes
+            };
             if let Ok(stats) = measure_directory_cached_with_delta(
                 dir_cache,
                 proj_dir,
@@ -1008,10 +1323,15 @@ fn scan_root(
                 RADAR_DIR_CACHE_TTL_SECS,
                 delta,
             )
-                && stats.total_bytes >= unknown_threshold_bytes
+                && stats.total_bytes >= proj_thresh
                 && let Ok(identity) = FileIdentity::capture(proj_dir)
             {
                 let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                let reason = if is_dated_backup_proj {
+                    "report-only: dated backup directory (review before removing)"
+                } else {
+                    "unclassified large directory (report/advise-only; never auto-cleaned)"
+                };
                 out.push(Candidate {
                     id: String::new(),
                     root: root_name.to_string(),
@@ -1026,50 +1346,121 @@ fn scan_root(
                     intended_action: ClassAction::Report,
                     eligible: false,
                     verdicts: Vec::new(),
-                    block_reasons: vec![
-                        "unclassified large directory (report/advise-only; never auto-cleaned)".into(),
-                    ],
+                    block_reasons: vec![reason.into()],
                 });
             }
-        } else if !is_linked_wt
-            && let Ok(sub_rd) = std::fs::read_dir(proj_dir)
-        {
+        } else if is_dated_backup_proj && !is_linked_wt {
+            // Dated backup dir with an inner cache/git already emitted: still surface the residual
+            // backup project bytes so a multi-GB `*.backup-2026-*` folder never hides behind a tiny cache!
+            let already_bytes: u64 = out
+                .iter()
+                .filter(|c| c.path.starts_with(proj_dir))
+                .map(|c| c.stats.total_bytes)
+                .sum();
+            if let Ok(mut stats) = measure_directory_cached_with_delta(
+                dir_cache,
+                proj_dir,
+                expected_dev,
+                now.timestamp(),
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+                delta,
+            ) {
+                let residual = stats.total_bytes.saturating_sub(already_bytes);
+                if residual >= backup_threshold_bytes
+                    && let Ok(identity) = FileIdentity::capture(proj_dir)
+                {
+                    let idle_hours =
+                        ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                    stats.total_bytes = residual;
+                    out.push(Candidate {
+                        id: String::new(),
+                        root: root_name.to_string(),
+                        volume: rcfg.volume.clone(),
+                        path: proj_dir.clone(),
+                        sanitized_name: sanitize_basename(proj_dir),
+                        class: ArtifactClass::UnknownLarge,
+                        identity,
+                        stats,
+                        idle_hours,
+                        required_idle_hours: u64::MAX,
+                        intended_action: ClassAction::Report,
+                        eligible: false,
+                        verdicts: Vec::new(),
+                        block_reasons: vec![
+                            "report-only: dated backup directory (review before removing)".into(),
+                        ],
+                    });
+                }
+            }
+        } else if !is_linked_wt {
             // Even when a project had a tiny `.pytest_cache` or `node_modules` discovered,
             // never hide multi-GB non-cache subdirectories (e.g. `hardware/`, `artifacts/`,
-            // `graphify-out/`, `out/`). Check immediate non-cache, non-pool, non-`.git` children
-            // with zero double-counting!
+            // `graphify-out/`, `out/`, or nested `*.backup-*`).
+            // On a delta-clean CachedProjectDiscovery hit with matching threshold, reuse only
+            // the previously-discovered large subdirs with ZERO `read_dir` / small-subdir stats!
             let already_emitted: Vec<PathBuf> = out
                 .iter()
                 .filter(|c| c.path.starts_with(proj_dir))
                 .map(|c| c.path.clone())
                 .collect();
-            let mut sub_candidates: Vec<PathBuf> = Vec::new();
-            for entry in sub_rd.flatten() {
-                let child = entry.path();
-                if !is_same_dev_dir(&child, expected_dev) || is_hard_denied_path(&child) {
-                    continue;
-                }
-                let cname = entry.file_name().to_string_lossy().into_owned();
-                if cname == ".git" || cname == policy.quarantine.dir_name {
-                    continue;
-                }
-                if eff.protect_globs.is_match(&cname) {
-                    continue;
-                }
-                if discovered_pools.iter().any(|p| p == &child || child.starts_with(p)) {
-                    continue;
-                }
-                // Skip if this child IS or CONTAINS an already-emitted cache/sim candidate (no double-counting).
-                if already_emitted
-                    .iter()
-                    .any(|p| p == &child || p.starts_with(&child) || child.starts_with(p))
-                {
-                    continue;
-                }
-                sub_candidates.push(child);
-            }
 
-            let inspect_sub = |child: &PathBuf| -> Option<Candidate> {
+            let sub_candidates: Vec<(PathBuf, bool)> = if let Some(ref c) = cached_disc
+                && c.unknown_threshold_bytes == unknown_threshold_bytes
+            {
+                c.large_other_subdirs
+                    .iter()
+                    .filter_map(|child| {
+                        let cname = child.file_name()?.to_string_lossy().into_owned();
+                        if eff.protect_globs.is_match(&cname) || is_hard_denied_path(child) {
+                            return None;
+                        }
+                        if already_emitted
+                            .iter()
+                            .any(|p| p == child || p.starts_with(child) || child.starts_with(p))
+                        {
+                            return None;
+                        }
+                        Some((child.clone(), is_dated_backup_dir_name(&cname)))
+                    })
+                    .collect()
+            } else if let Ok(sub_rd) = std::fs::read_dir(proj_dir) {
+                let mut found = Vec::new();
+                for entry in sub_rd.flatten() {
+                    let child = entry.path();
+                    if !is_same_dev_dir(&child, expected_dev) || is_hard_denied_path(&child) {
+                        continue;
+                    }
+                    let cname = entry.file_name().to_string_lossy().into_owned();
+                    if cname == ".git" || cname == policy.quarantine.dir_name {
+                        continue;
+                    }
+                    if eff.protect_globs.is_match(&cname) {
+                        continue;
+                    }
+                    if discovered_pools.iter().any(|p| p == &child || child.starts_with(p)) {
+                        continue;
+                    }
+                    // Skip if this child IS or CONTAINS an already-emitted cache/sim candidate (no double-counting).
+                    if already_emitted
+                        .iter()
+                        .any(|p| p == &child || p.starts_with(&child) || child.starts_with(p))
+                    {
+                        continue;
+                    }
+                    found.push((child, is_dated_backup_dir_name(&cname)));
+                }
+                found
+            } else {
+                Vec::new()
+            };
+
+            let inspect_sub = |(child, is_backup): &(PathBuf, bool)| -> Option<Candidate> {
+                let thresh = if *is_backup {
+                    backup_threshold_bytes
+                } else {
+                    unknown_threshold_bytes
+                };
                 let stats = measure_directory_cached_with_delta(
                     dir_cache,
                     child,
@@ -1080,12 +1471,17 @@ fn scan_root(
                     delta,
                 )
                 .ok()?;
-                if stats.total_bytes < unknown_threshold_bytes {
+                if stats.total_bytes < thresh {
                     return None;
                 }
                 let identity = FileIdentity::capture(child).ok()?;
                 let idle_hours =
                     ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                let reason = if *is_backup {
+                    "report-only: dated backup directory (review before removing)"
+                } else {
+                    "unclassified large project subdir (report/advise-only; never auto-cleaned)"
+                };
                 Some(Candidate {
                     id: String::new(),
                     root: root_name.to_string(),
@@ -1100,10 +1496,7 @@ fn scan_root(
                     intended_action: ClassAction::Report,
                     eligible: false,
                     verdicts: Vec::new(),
-                    block_reasons: vec![
-                        "unclassified large project subdir (report/advise-only; never auto-cleaned)"
-                            .into(),
-                    ],
+                    block_reasons: vec![reason.into()],
                 })
             };
 
@@ -1112,7 +1505,34 @@ fn scan_root(
             } else {
                 sub_candidates.iter().filter_map(inspect_sub).collect()
             };
+            for c in &sub_out {
+                discovered_large_other_subdirs.push(c.path.clone());
+            }
             out.extend(sub_out);
+        }
+
+        // Persist project discovery snapshot into `dir_cache` KV store so future clean scans
+        // skip thousands of `readdir`/`lstat` syscalls per project!
+        if cached_disc.is_none()
+            && let Some(dc) = dir_cache
+        {
+            let disc = CachedProjectDiscovery {
+                schema: PROJ_DISC_SCHEMA_VERSION,
+                dev: proj_dev,
+                top_mtime: proj_top_mtime,
+                top_ctime: proj_top_ctime,
+                cache_dirs: raw_cache_dirs,
+                repo_worktrees: raw_repo_worktrees,
+                repo_worktree_pools: raw_repo_pools,
+                worktree_caches: raw_wt_caches,
+                git_dir_bloated,
+                git_lfs_bloated,
+                unknown_threshold_bytes,
+                large_other_subdirs: discovered_large_other_subdirs,
+            };
+            if let Ok(json) = serde_json::to_string(&disc) {
+                dc.put_kv(&proj_disc_key, json, now.timestamp());
+            }
         }
 
         Ok(out)
@@ -1157,27 +1577,43 @@ fn evaluate_candidate(
     precomputed_stats: Option<DirStats>,
 ) -> Result<Candidate> {
     let identity = FileIdentity::capture(target_path)?;
-    let stats = match precomputed_stats {
-        Some(s) => s,
-        None => measure_directory_cached_with_delta(
-            dir_cache,
-            target_path,
-            expected_dev,
-            now.timestamp(),
-            CACHE_DIR_STABLE_SECS,
-            DEFAULT_DIR_CACHE_TTL_SECS,
-            delta,
-        )?,
-    };
-    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
 
-    // SAFETY INVARIANT: Live process, T3, lease, and external-queue detectors are NEVER cached.
+    // SAFETY INVARIANT: Live process, T3, lease, and external-queue detectors are NEVER cached
+    // and run BEFORE walking disk so actively-building directories skip expensive 100k-file walks!
     let mut verdicts = vec![
         t3_snap.check_path(target_path, is_worktree_removal),
         proc_snap.check_path(target_path),
         lease_store.check_path(target_path, require_collected, require_lease_done),
         ext_queues.check_path(root_name, target_path),
     ];
+
+    let known_active = verdicts.iter().any(|v| v.state == ActivityState::Active);
+    let stats = match precomputed_stats {
+        Some(s) => s,
+        None => {
+            if known_active
+                && let Some(mut cached_active) =
+                    dir_cache.and_then(|dc| dc.get_recent_any(target_path, expected_dev, now.timestamp(), 900))
+            {
+                // Active-build skip-walk: target is already vetoed as Active, so reuse recent
+                // cached size (~50ns) instead of walking churning compiler temp files, and clamp
+                // newest_mtime to `now` so idle_hours stays 0.0.
+                cached_active.newest_mtime_secs = now.timestamp();
+                cached_active
+            } else {
+                measure_directory_cached_with_delta(
+                    dir_cache,
+                    target_path,
+                    expected_dev,
+                    now.timestamp(),
+                    CACHE_DIR_STABLE_SECS,
+                    DEFAULT_DIR_CACHE_TTL_SECS,
+                    delta,
+                )?
+            }
+        }
+    };
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
 
     if is_worktree_removal {
         let is_cold = idle_hours >= (DEFAULT_DIR_CACHE_COLD_IDLE_SECS as f64 / 3600.0);
@@ -1278,6 +1714,7 @@ fn evaluate_candidate(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn inspect_bloated_git_dir(
     root_name: &str,
     volume_name: &str,
@@ -1288,11 +1725,36 @@ fn inspect_bloated_git_dir(
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
 ) -> Option<Candidate> {
+    inspect_bloated_git_dir_excluding_lfs(
+        root_name,
+        volume_name,
+        proj_dir,
+        expected_dev,
+        now,
+        min_bytes,
+        0,
+        dir_cache,
+        delta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_bloated_git_dir_excluding_lfs(
+    root_name: &str,
+    volume_name: &str,
+    proj_dir: &Path,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    min_bytes: u64,
+    emitted_lfs_bytes: u64,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<Candidate> {
     let dot_git = proj_dir.join(".git");
     if !is_same_dev_dir(&dot_git, expected_dev) {
         return None;
     }
-    let stats = measure_directory_cached_with_delta(
+    let mut stats = measure_directory_cached_with_delta(
         dir_cache,
         &dot_git,
         expected_dev,
@@ -1302,9 +1764,11 @@ fn inspect_bloated_git_dir(
         delta,
     )
     .ok()?;
-    if stats.total_bytes < min_bytes {
+    let residual = stats.total_bytes.saturating_sub(emitted_lfs_bytes);
+    if residual < min_bytes {
         return None;
     }
+    stats.total_bytes = residual;
     let identity = FileIdentity::capture(&dot_git).ok()?;
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
     Some(Candidate {
@@ -1328,6 +1792,80 @@ fn inspect_bloated_git_dir(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn inspect_bloated_git_lfs(
+    root_name: &str,
+    volume_name: &str,
+    proj_dir: &Path,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    min_bytes: u64,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<Candidate> {
+    let dot_git_lfs = proj_dir.join(".git/lfs");
+    if !is_same_dev_dir(&dot_git_lfs, expected_dev) {
+        return None;
+    }
+    let stats = measure_directory_cached_with_delta(
+        dir_cache,
+        &dot_git_lfs,
+        expected_dev,
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        delta,
+    )
+    .ok()?;
+    if stats.total_bytes < min_bytes {
+        return None;
+    }
+    let identity = FileIdentity::capture(&dot_git_lfs).ok()?;
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    Some(Candidate {
+        id: String::new(),
+        root: root_name.to_string(),
+        volume: volume_name.to_string(),
+        path: dot_git_lfs.clone(),
+        sanitized_name: sanitize_basename(&dot_git_lfs),
+        class: ArtifactClass::UnknownLarge,
+        identity,
+        stats,
+        idle_hours,
+        required_idle_hours: u64::MAX,
+        intended_action: ClassAction::Report,
+        eligible: false,
+        verdicts: Vec::new(),
+        block_reasons: vec![
+            "bloated .git/lfs cache (>=256 MiB, report-only; inspect with `git lfs prune --dry-run`)"
+                .into(),
+        ],
+    })
+}
+
+fn matches_backup_token(lower: &str, marker: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(marker) {
+        let after = start + rel + marker.len();
+        if after == lower.len() || !lower.as_bytes()[after].is_ascii_alphabetic() {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
+/// Returns true if a directory name matches dated/named backup conventions inside managed roots
+/// (e.g. `*.bak`, `*.old`, `SMIP-1P-Debug.backup-2026-12-23`, `app-backup-2026-01`),
+/// while avoiding false positives such as `my-bakery` or `my-older-repo`.
+fn is_dated_backup_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        ".backup", "-backup", "_backup", ".bak", "_bak", "-bak", ".old", "-old", "_old",
+    ];
+    MARKERS.iter().any(|m| matches_backup_token(&lower, m))
+}
+
 #[derive(Default)]
 struct CacheDirScan {
     has_cachedir_tag_file: bool,
@@ -1342,6 +1880,13 @@ struct CacheDirScan {
     has_podfile: bool,
     has_podfile_lock: bool,
     has_envrc: bool,
+    has_xcode_project: bool,
+    has_mix_or_dune: bool,
+    has_cabal: bool,
+    has_stack_yaml: bool,
+    has_pubspec_yaml: bool,
+    has_dotnet_proj: bool,
+    has_fpga_project: bool,
     /// Immediate same-device, non-symlink subdirectories as `(name, dir_entry_count)`.
     subdirs: Vec<(String, Option<u32>)>,
 }
@@ -1356,7 +1901,14 @@ impl CacheDirScan {
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb" => self.has_node_lock = true,
-            "pyproject.toml" | "requirements.txt" | "setup.py" => self.has_py_manifest = true,
+            "pyproject.toml"
+            | "requirements.txt"
+            | "setup.py"
+            | "setup.cfg"
+            | "Pipfile"
+            | "uv.lock"
+            | "tox.ini"
+            | "pytest.ini" => self.has_py_manifest = true,
             "Package.swift" => self.has_package_swift = true,
             "build.zig" => self.has_build_zig = true,
             "CMakeLists.txt" => self.has_cmake_lists = true,
@@ -1367,12 +1919,40 @@ impl CacheDirScan {
             "Podfile" => self.has_podfile = true,
             "Podfile.lock" => self.has_podfile_lock = true,
             ".envrc" => self.has_envrc = true,
-            _ => {}
+            "mix.exs" | "dune-project" => self.has_mix_or_dune = true,
+            "cabal.project" => self.has_cabal = true,
+            "stack.yaml" => self.has_stack_yaml = true,
+            "pubspec.yaml" => self.has_pubspec_yaml = true,
+            other => {
+                let lower = other.to_ascii_lowercase();
+                if lower.ends_with(".cabal") {
+                    self.has_cabal = true;
+                } else if lower.ends_with(".csproj")
+                    || lower.ends_with(".fsproj")
+                    || lower.ends_with(".vbproj")
+                {
+                    self.has_dotnet_proj = true;
+                } else if lower.ends_with(".xpr")
+                    || lower.ends_with(".prjx")
+                    || lower.ends_with(".gprj")
+                {
+                    self.has_fpga_project = true;
+                } else if lower.ends_with(".xcodeproj") || lower.ends_with(".xcworkspace") {
+                    self.has_xcode_project = true;
+                }
+            }
+        }
+    }
+
+    fn record_subdir_marker(&mut self, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".xcodeproj") || lower.ends_with(".xcworkspace") {
+            self.has_xcode_project = true;
         }
     }
 
     fn is_known_manifest_name(name: &str) -> bool {
-        matches!(
+        if matches!(
             name,
             "Cargo.toml"
                 | "package.json"
@@ -1384,6 +1964,11 @@ impl CacheDirScan {
                 | "pyproject.toml"
                 | "requirements.txt"
                 | "setup.py"
+                | "setup.cfg"
+                | "Pipfile"
+                | "uv.lock"
+                | "tox.ini"
+                | "pytest.ini"
                 | "Package.swift"
                 | "build.zig"
                 | "CMakeLists.txt"
@@ -1394,7 +1979,22 @@ impl CacheDirScan {
                 | "Podfile"
                 | "Podfile.lock"
                 | ".envrc"
-        )
+                | "mix.exs"
+                | "dune-project"
+                | "cabal.project"
+                | "stack.yaml"
+                | "pubspec.yaml"
+        ) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".cabal")
+            || lower.ends_with(".csproj")
+            || lower.ends_with(".fsproj")
+            || lower.ends_with(".vbproj")
+            || lower.ends_with(".xpr")
+            || lower.ends_with(".prjx")
+            || lower.ends_with(".gprj")
     }
 
     fn subdir_entry_count(&self, name: &str) -> Option<Option<u32>> {
@@ -1437,6 +2037,7 @@ fn scan_dir_for_caches(dir: &Path, expected_dev: u64) -> Option<CacheDirScan> {
                             None => is_same_dev_dir(&dir.join(&entry.name), expected_dev),
                         };
                         if same_dev {
+                            info.record_subdir_marker(&entry.name);
                             info.subdirs.push((entry.name, entry.dir_entry_count));
                         }
                     }
@@ -1465,6 +2066,7 @@ fn scan_dir_for_caches(dir: &Path, expected_dev: u64) -> Option<CacheDirScan> {
                 info.record_manifest(&name);
             }
         } else if ft.is_dir() && is_same_dev_dir(&entry.path(), expected_dev) {
+            info.record_subdir_marker(&name);
             info.subdirs.push((name, None));
         }
     }
@@ -1472,13 +2074,15 @@ fn scan_dir_for_caches(dir: &Path, expected_dev: u64) -> Option<CacheDirScan> {
 }
 
 /// Discover ONLY marker-verified regenerable build caches inside a project directory
-/// (up to depth 3 to support monorepos and nested sub-crates/packages).
+/// (up to depth 4 to support deep nested monorepos and CI trees like
+/// `cutter-ci/nightly/repo/app/Editor/.build`).
 /// Never follows symlinks, never crosses devices, never descends inside an already-matched
 /// cache directory (preventing nested `node_modules` double-counting), and never matches
 /// arbitrary folders lacking sibling project manifests + cache markers.
 fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut has_root_node_lock = false;
+    let mut has_root_py_manifest = false;
     let mut pending: Vec<(PathBuf, usize)> = vec![(proj_dir.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = pending.pop() {
@@ -1488,6 +2092,7 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
 
         if depth == 0 {
             has_root_node_lock = info.has_node_lock;
+            has_root_py_manifest = info.has_py_manifest;
         }
 
         // 0. Standard freedesktop.org `CACHEDIR.TAG` content-based discovery!
@@ -1523,7 +2128,7 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             matched_here.push(dir.join("node_modules"));
         }
 
-        // 3. Python `.venv/` & `venv/` — requires sibling pyproject.toml, requirements.txt, or setup.py + pyvenv.cfg inside.
+        // 3. Python `.venv/` & `venv/` + test/lint/coverage caches.
         if info.has_py_manifest {
             for vname in [".venv", "venv"] {
                 if let Some(cnt) = info.subdir_entry_count(vname)
@@ -1535,7 +2140,21 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                     }
                 }
             }
-            for py_cache in ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"] {
+            for py_cache in [
+                "__pycache__",
+                ".pytest_cache",
+                ".mypy_cache",
+                ".ruff_cache",
+                ".tox",
+                ".nox",
+                "htmlcov",
+            ] {
+                if info.subdir_entry_count(py_cache).is_some() {
+                    matched_here.push(dir.join(py_cache));
+                }
+            }
+        } else if has_root_py_manifest {
+            for py_cache in [".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"] {
                 if info.subdir_entry_count(py_cache).is_some() {
                     matched_here.push(dir.join(py_cache));
                 }
@@ -1566,17 +2185,18 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             }
         }
 
-        // 5. SwiftPM `.build/` — requires sibling Package.swift + SwiftPM build markers inside.
-        if info.has_package_swift
-            && let Some(cnt) = info.subdir_entry_count(".build")
+        // 5. SwiftPM `.build/` — verified by sibling `Package.swift` OR SwiftPM build markers inside `.build/`.
+        if let Some(cnt) = info.subdir_entry_count(".build")
             && cnt != Some(0)
         {
             let swift_build = dir.join(".build");
-            if swift_build.join("workspace-state.json").is_file()
-                || swift_build.join("debug").is_dir()
-                || swift_build.join("release").is_dir()
+            if info.has_package_swift
+                || swift_build.join("build.db").is_file()
+                || swift_build.join("workspace-state.json").is_file()
                 || swift_build.join("checkouts").is_dir()
                 || swift_build.join("repositories").is_dir()
+                || swift_build.join("arm64-apple-macosx").is_dir()
+                || swift_build.join("x86_64-apple-macosx").is_dir()
             {
                 matched_here.push(swift_build);
             }
@@ -1591,20 +2211,19 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             }
         }
 
-        // 7. CMake `cmake-build-*` — requires sibling CMakeLists.txt + CMakeCache.txt inside.
-        if info.has_cmake_lists {
-            for (name, cnt) in &info.subdirs {
-                if name.starts_with("cmake-build-") && *cnt != Some(0) {
-                    let p = dir.join(name);
-                    if p.join("CMakeCache.txt").is_file() {
-                        matched_here.push(p);
-                    }
+        // 7. CMake `cmake-build-*` — verified by `CMakeCache.txt` inside.
+        for (name, cnt) in &info.subdirs {
+            if name.starts_with("cmake-build-") && *cnt != Some(0) {
+                let p = dir.join(name);
+                if p.join("CMakeCache.txt").is_file() {
+                    matched_here.push(p);
                 }
             }
         }
 
-        // 8. Gradle `.gradle/` and verified `build/` — requires sibling build.gradle / settings.gradle.
-        // Only match `build/` when Gradle build output subdirs exist so we never touch a source `build/` folder!
+        // 8. Android / Gradle `.gradle/` and verified `build/` — requires sibling build.gradle / settings.gradle.
+        // Only match `build/` when Gradle build output subdirs (`intermediates`, `outputs`, `classes`, `libs`)
+        // exist so we never touch an unverified generic `build/` folder!
         if info.has_gradle {
             if info.subdir_entry_count(".gradle").is_some() {
                 matched_here.push(dir.join(".gradle"));
@@ -1623,7 +2242,12 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             }
         }
 
-        // 9. CocoaPods `Pods/` — requires BOTH sibling `Podfile` AND `Podfile.lock`.
+        // 9. Xcode `DerivedData/` — requires sibling `*.xcodeproj` or `*.xcworkspace`.
+        if info.has_xcode_project && info.subdir_entry_count("DerivedData").is_some() {
+            matched_here.push(dir.join("DerivedData"));
+        }
+
+        // 10. CocoaPods `Pods/` — requires BOTH sibling `Podfile` AND `Podfile.lock`.
         if info.has_podfile
             && info.has_podfile_lock
             && info.subdir_entry_count("Pods").is_some()
@@ -1631,32 +2255,90 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             matched_here.push(dir.join("Pods"));
         }
 
-        // 10. Direnv `.direnv/` — requires sibling `.envrc`.
+        // 11. Direnv `.direnv/` — requires sibling `.envrc`.
         if info.has_envrc && info.subdir_entry_count(".direnv").is_some() {
             matched_here.push(dir.join(".direnv"));
+        }
+
+        // 12. Elixir / OCaml Dune `_build/` — requires sibling `mix.exs` or `dune-project`.
+        if info.has_mix_or_dune && info.subdir_entry_count("_build").is_some() {
+            matched_here.push(dir.join("_build"));
+        }
+
+        // 13. Haskell Cabal `dist-newstyle/` (`*.cabal` / `cabal.project`) & Stack `.stack-work/` (`stack.yaml`).
+        if info.has_cabal && info.subdir_entry_count("dist-newstyle").is_some() {
+            matched_here.push(dir.join("dist-newstyle"));
+        }
+        if info.has_stack_yaml && info.subdir_entry_count(".stack-work").is_some() {
+            matched_here.push(dir.join(".stack-work"));
+        }
+
+        // 14. Dart / Flutter `.dart_tool/` — requires sibling `pubspec.yaml`.
+        if info.has_pubspec_yaml && info.subdir_entry_count(".dart_tool").is_some() {
+            matched_here.push(dir.join(".dart_tool"));
+        }
+
+        // 15. .NET `obj/` & `bin/` — requires sibling `*.csproj`/`*.fsproj`/`*.vbproj` + build evidence inside.
+        if info.has_dotnet_proj {
+            if let Some(cnt) = info.subdir_entry_count("obj")
+                && cnt != Some(0)
+            {
+                let obj = dir.join("obj");
+                if obj.join("project.assets.json").is_file()
+                    || obj.join("Debug").is_dir()
+                    || obj.join("Release").is_dir()
+                {
+                    matched_here.push(obj);
+                }
+            }
+            if let Some(cnt) = info.subdir_entry_count("bin")
+                && cnt != Some(0)
+            {
+                let bin = dir.join("bin");
+                if bin.join("Debug").is_dir() || bin.join("Release").is_dir() {
+                    matched_here.push(bin);
+                }
+            }
+        }
+
+        // 16. FPGA scratch (`.Xil/`, `*.cache/`, `*.runs/`, `*.sim/`) beside `*.xpr` / `*.prjx` / `*.gprj`.
+        if info.has_fpga_project {
+            if info.subdir_entry_count(".Xil").is_some() {
+                matched_here.push(dir.join(".Xil"));
+            }
+            for (name, _) in &info.subdirs {
+                if name.ends_with(".cache") || name.ends_with(".runs") || name.ends_with(".sim") {
+                    matched_here.push(dir.join(name));
+                }
+            }
         }
 
         for m in &matched_here {
             found.push(m.clone());
         }
 
-        // Recurse into non-empty, non-cache, non-denied child directories up to depth 3
-        // (supporting deep nested monorepos) while skipping `.git`, caches, and worktree pools.
-        if depth < 3 {
-            let in_dot_claude = dir
+        // Recurse into non-empty, non-cache, non-denied child directories up to depth 4
+        // (supporting deep nested monorepos/CI trees) while skipping `.git`, caches, and worktree pools.
+        if depth < 4 {
+            let in_agent_hidden_dir = dir
                 .file_name()
-                .is_some_and(|n| n == ".claude");
+                .is_some_and(|n| n == ".claude" || n == ".codex");
             for (name, cnt) in info.subdirs {
                 if cnt == Some(0) {
                     continue;
                 }
+                let lower = name.to_ascii_lowercase();
                 if name.ends_with("-worktrees")
                     || name.ends_with("_worktrees")
-                    || (in_dot_claude && name == "worktrees")
+                    || (in_agent_hidden_dir && name == "worktrees")
+                    || lower.ends_with(".xcodeproj")
+                    || lower.ends_with(".xcworkspace")
                     || matches!(
                         name.as_str(),
                         ".git"
                             | ".codex-worktrees"
+                            | ".claude-worktrees"
+                            | ".agent-worktrees"
                             | ".worktrees"
                             | "node_modules"
                             | "target"
@@ -1666,6 +2348,9 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                             | ".pytest_cache"
                             | ".mypy_cache"
                             | ".ruff_cache"
+                            | ".tox"
+                            | ".nox"
+                            | "htmlcov"
                             | ".next"
                             | ".turbo"
                             | ".nuxt"
@@ -1678,6 +2363,12 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                             | "zig-out"
                             | ".gradle"
                             | ".direnv"
+                            | "_build"
+                            | "dist-newstyle"
+                            | ".stack-work"
+                            | ".dart_tool"
+                            | "DerivedData"
+                            | ".Xil"
                             | ".wsgc-quarantine"
                     )
                     || (info.has_podfile && name == "Pods")
@@ -1790,7 +2481,14 @@ fn has_valid_cachedir_tag(dir: &Path) -> bool {
 
 fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
     let mut pools = Vec::new();
-    for fixed in [".codex-worktrees", ".worktrees", ".claude/worktrees"] {
+    for fixed in [
+        ".codex-worktrees",
+        ".claude/worktrees",
+        ".claude-worktrees",
+        ".codex/worktrees",
+        ".worktrees",
+        ".agent-worktrees",
+    ] {
         let p = proj_dir.join(fixed);
         if is_same_dev_dir(&p, expected_dev) {
             pools.push(p);
@@ -1799,9 +2497,7 @@ fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> 
     if let Ok(entries) = std::fs::read_dir(proj_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if (name.ends_with("-worktrees") || name.ends_with("_worktrees"))
-                && name != ".codex-worktrees"
-            {
+            if name.ends_with("-worktrees") || name.ends_with("_worktrees") {
                 let p = entry.path();
                 if is_same_dev_dir(&p, expected_dev) {
                     pools.push(p);
@@ -2134,5 +2830,323 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("bloated .git directory"))
         );
+    }
+
+    #[test]
+    fn find_verified_build_caches_supports_depth4_swift_xcode_elixir_haskell_dart_dotnet_fpga() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("cutter-ci");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // 1. Depth-4 SwiftPM `.build` (`cutter-ci/nightly/repo/app/Editor/.build`)
+        let editor = proj.join("nightly/repo/app/Editor");
+        let swift_build = editor.join(".build");
+        std::fs::create_dir_all(swift_build.join("arm64-apple-macosx")).unwrap();
+        std::fs::write(editor.join("Package.swift"), "// swift-tools-version: 6.0\n").unwrap();
+
+        // 2. SwiftPM `.build` verified by `build.db` even without sibling Package.swift
+        let swift_scratch = proj.join("scratch_swift/.build");
+        std::fs::create_dir_all(&swift_scratch).unwrap();
+        std::fs::write(swift_scratch.join("build.db"), b"sqlite").unwrap();
+
+        // 3. Xcode `DerivedData/` beside `*.xcodeproj`
+        let ios = proj.join("ios");
+        let xcode_dd = ios.join("DerivedData");
+        std::fs::create_dir_all(ios.join("App.xcodeproj")).unwrap();
+        std::fs::create_dir_all(&xcode_dd).unwrap();
+
+        // 4. Python `.tox`, `.nox`, `htmlcov`
+        let py = proj.join("pylib");
+        let py_tox = py.join(".tox");
+        let py_nox = py.join(".nox");
+        let py_cov = py.join("htmlcov");
+        for d in [&py_tox, &py_nox, &py_cov] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(py.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+
+        // 5. Elixir `_build` (mix.exs) & OCaml `_build` (dune-project)
+        let ex = proj.join("elixir_app");
+        let ex_build = ex.join("_build");
+        std::fs::create_dir_all(&ex_build).unwrap();
+        std::fs::write(ex.join("mix.exs"), "defmodule App do end\n").unwrap();
+
+        let ml = proj.join("ocaml_app");
+        let ml_build = ml.join("_build");
+        std::fs::create_dir_all(&ml_build).unwrap();
+        std::fs::write(ml.join("dune-project"), "(lang dune 3.0)\n").unwrap();
+
+        // 6. Haskell `dist-newstyle` (*.cabal) & `.stack-work` (stack.yaml)
+        let hs = proj.join("hs_app");
+        let hs_dist = hs.join("dist-newstyle");
+        let hs_stack = hs.join(".stack-work");
+        std::fs::create_dir_all(&hs_dist).unwrap();
+        std::fs::create_dir_all(&hs_stack).unwrap();
+        std::fs::write(hs.join("demo.cabal"), "name: demo\n").unwrap();
+        std::fs::write(hs.join("stack.yaml"), "resolver: lts-22.0\n").unwrap();
+
+        // 7. Dart `.dart_tool` (pubspec.yaml)
+        let dart = proj.join("flutter_app");
+        let dart_tool = dart.join(".dart_tool");
+        std::fs::create_dir_all(&dart_tool).unwrap();
+        std::fs::write(dart.join("pubspec.yaml"), "name: app\n").unwrap();
+
+        // 8. .NET `obj` + `bin` beside `*.csproj`
+        let dotnet = proj.join("dotnet_app");
+        let dotnet_obj = dotnet.join("obj");
+        let dotnet_bin = dotnet.join("bin");
+        std::fs::create_dir_all(dotnet_obj.join("Debug")).unwrap();
+        std::fs::create_dir_all(dotnet_bin.join("Release")).unwrap();
+        std::fs::write(dotnet.join("App.csproj"), "<Project />\n").unwrap();
+
+        // 9. FPGA `.Xil`, `*.cache`, `*.runs`, `*.sim` beside `*.xpr`
+        let fpga = proj.join("fpga_top");
+        let fpga_xil = fpga.join(".Xil");
+        let fpga_cache = fpga.join("top.cache");
+        let fpga_runs = fpga.join("top.runs");
+        let fpga_sim = fpga.join("top.sim");
+        for d in [&fpga_xil, &fpga_cache, &fpga_runs, &fpga_sim] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(fpga.join("top.xpr"), "<Project />\n").unwrap();
+
+        // Unverified generic `build/` and `dist/` MUST NEVER match!
+        std::fs::create_dir_all(proj.join("plain/build")).unwrap();
+        std::fs::create_dir_all(proj.join("plain/dist")).unwrap();
+        std::fs::write(proj.join("plain/build/artifact.txt"), "keep").unwrap();
+        std::fs::write(proj.join("plain/dist/release.txt"), "keep").unwrap();
+
+        let dev = std::fs::symlink_metadata(&proj).unwrap().dev();
+        let found = find_verified_build_caches(&proj, dev);
+
+        let mut expected = vec![
+            swift_build,
+            swift_scratch,
+            xcode_dd,
+            py_tox,
+            py_nox,
+            py_cov,
+            ex_build,
+            ml_build,
+            hs_dist,
+            hs_stack,
+            dart_tool,
+            dotnet_obj,
+            dotnet_bin,
+            fpga_xil,
+            fpga_cache,
+            fpga_runs,
+            fpga_sim,
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn planner_detects_git_lfs_bloat_dated_backups_and_cross_host_orphaned_worktrees() {
+        use crate::config::{Mode, Policy, QuarantineConfig, RootConfig, T3Config, VolumeConfig};
+
+        let tmp = TempDir::new().unwrap();
+        let projects = tmp.path().join("projects");
+
+        // 1. Repo with bloated `.git/lfs` AND orphaned cross-host AI worktrees in multiple pools.
+        let repo = projects.join("hw-repo");
+        let lfs_objs = repo.join(".git/lfs/objects/00");
+        std::fs::create_dir_all(&lfs_objs).unwrap();
+        std::fs::write(lfs_objs.join("blob.bin"), vec![4u8; 128 * 1024]).unwrap();
+
+        let orphan_wt = repo.join(".claude/worktrees/mac-lane");
+        std::fs::create_dir_all(&orphan_wt).unwrap();
+        std::fs::write(
+            orphan_wt.join(".git"),
+            "gitdir: /Users/moritz/nonexistent-mac-host/hw-repo/.git/worktrees/mac-lane\n",
+        )
+        .unwrap();
+        std::fs::write(orphan_wt.join("sim.bin"), vec![5u8; 64 * 1024]).unwrap();
+
+        let codex_nested_wt = repo.join(".codex/worktrees/lane-2");
+        std::fs::create_dir_all(&codex_nested_wt).unwrap();
+        std::fs::write(
+            codex_nested_wt.join(".git"),
+            "gitdir: /Users/moritz/nonexistent-mac-host/hw-repo/.git/worktrees/lane-2\n",
+        )
+        .unwrap();
+        std::fs::write(codex_nested_wt.join("sim2.bin"), vec![6u8; 64 * 1024]).unwrap();
+
+        // 2. Dated backup project dir (`SMIP-1P-Debug.backup-2026-12-23`).
+        let backup_dir = projects.join("SMIP-1P-Debug.backup-2026-12-23");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("dump.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+
+        assert!(is_dated_backup_dir_name("SMIP-1P-Debug.backup-2026-12-23"));
+        assert!(is_dated_backup_dir_name("repo.bak"));
+        assert!(is_dated_backup_dir_name("repo.old"));
+        assert!(is_dated_backup_dir_name("proj-backup-2026-01"));
+        assert!(!is_dated_backup_dir_name("my-bakery"));
+        assert!(!is_dated_backup_dir_name("my-older-repo"));
+
+        // Direct unit check on `inspect_bloated_git_lfs` (below 256 MiB -> None; above test threshold -> Some).
+        let dev = std::fs::symlink_metadata(&repo).unwrap().dev();
+        let now = Utc::now();
+        assert!(
+            inspect_bloated_git_lfs(
+                "projects",
+                "v",
+                &repo,
+                dev,
+                now,
+                BLOATED_GIT_LFS_MIN_BYTES,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        let lfs_cand = inspect_bloated_git_lfs(
+            "projects",
+            "v",
+            &repo,
+            dev,
+            now,
+            64 * 1024,
+            None,
+            None,
+        )
+        .expect("bloated .git/lfs above threshold must emit advisory");
+        assert_eq!(lfs_cand.path, repo.join(".git/lfs"));
+        assert!(!lfs_cand.eligible);
+        assert_eq!(lfs_cand.intended_action, ClassAction::Report);
+        assert!(
+            lfs_cand
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("git lfs prune --dry-run"))
+        );
+
+        // Full plan check: orphaned worktrees + dated backup + PlanTimings + CachedProjectDiscovery!
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "projects".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: projects.clone(),
+                kind: RootKind::Projects,
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: BTreeMap::new(),
+            },
+        );
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 1,
+        };
+
+        let (plan, timings) =
+            build_plan_with_profile_and_timings(&policy, crate::collectors::ScanProfile::Full)
+                .unwrap();
+
+        for expected_orphan in [&orphan_wt, &codex_nested_wt] {
+            let cand = plan
+                .candidates
+                .iter()
+                .find(|c| &c.path == expected_orphan)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing orphaned worktree candidate {}: {:?}",
+                        expected_orphan.display(),
+                        plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(cand.class, ArtifactClass::WorktreePrune);
+            assert_eq!(cand.intended_action, ClassAction::Report);
+            assert!(!cand.eligible);
+            assert!(
+                cand.block_reasons
+                    .iter()
+                    .any(|r| r.contains("cross-host orphaned/prunable AI worktree (missing gitdir"))
+            );
+        }
+
+        let b_cand = plan
+            .candidates
+            .iter()
+            .find(|c| c.path == backup_dir)
+            .expect("missing dated backup candidate");
+        assert_eq!(b_cand.class, ArtifactClass::UnknownLarge);
+        assert_eq!(b_cand.intended_action, ClassAction::Report);
+        assert!(!b_cand.eligible);
+        assert!(
+            b_cand
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("report-only: dated backup directory"))
+        );
+
+        // Verify PlanTimings recorded all major phases and rendered cleanly.
+        for key in [
+            "detectors.t3",
+            "detectors.proc",
+            "detectors.ext_queues",
+            "detectors.volumes",
+            "detectors.fs_delta",
+            "detectors.total",
+            "roots.total",
+            "roots.projects",
+            "radar.total",
+            "provenance",
+            "dir_cache_flush",
+            "total_ms",
+        ] {
+            assert!(
+                timings.phases_ms.contains_key(key),
+                "missing timing key '{}' in {:?}",
+                key,
+                timings.phases_ms
+            );
+        }
+        assert!(timings.render_stderr().contains("wsgc timings (ms):"));
+
+        // Verify `CachedProjectDiscovery` was persisted into `dir_cache.sqlite` via `dc.flush()`!
+        let dc = DirSizeCache::open(&policy.state_dir).unwrap();
+        let cached_raw = dc
+            .get_kv(
+                &format!("proj_disc:{}", repo.display()),
+                RADAR_DIR_CACHE_TTL_SECS,
+                Utc::now().timestamp(),
+            )
+            .expect("CachedProjectDiscovery must be flushed to kv_cache");
+        let cached: CachedProjectDiscovery = serde_json::from_str(&cached_raw).unwrap();
+        assert_eq!(cached.repo_worktrees.len(), 2);
     }
 }

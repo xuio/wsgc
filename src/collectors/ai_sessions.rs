@@ -83,6 +83,24 @@ pub fn collect_with_delta_in_home(
                 "Claude Code file edit history (report-only)",
                 "claude",
             ),
+            (
+                "~/.claude/todos",
+                "claude_todos",
+                "Claude Code todo lists (report-only)",
+                "claude",
+            ),
+            (
+                "~/.claude/paste-cache",
+                "claude_paste_cache",
+                "Claude Code paste cache (report-only)",
+                "claude",
+            ),
+            (
+                "~/.claude/plans",
+                "claude_plans",
+                "Claude Code saved plans (report-only)",
+                "claude",
+            ),
         ] {
             let path = resolve_home_path(raw, home_override);
             if inspect_report_only_dir(
@@ -101,30 +119,54 @@ pub fn collect_with_delta_in_home(
             }
         }
 
-        for (raw, kind, label, tag) in [
+        if inspect_superseded_claude_versions(
+            cfg,
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "claude");
+        }
+
+        for (raw, kind, label, procs, tag) in [
             (
                 "~/.claude/debug",
                 "claude_debug_logs",
                 "Claude Code debug logs",
+                &["claude"][..],
                 "claude",
             ),
             (
                 "~/.claude-3p/debug",
                 "claude_debug_logs",
                 "Claude Code (3p) debug logs",
+                &["claude"][..],
                 "claude-3p",
             ),
             (
                 "~/.claude/shell-snapshots",
                 "claude_shell_snapshots",
                 "Claude Code shell snapshots",
+                &["claude"][..],
                 "claude",
             ),
             (
                 "~/.claude-3p/shell-snapshots",
                 "claude_shell_snapshots",
                 "Claude Code (3p) shell snapshots",
+                &["claude"][..],
                 "claude-3p",
+            ),
+            (
+                "~/Library/Application Support/Claude/Cache",
+                "claude_desktop_cache",
+                "Claude Desktop HTTP cache",
+                &["Claude"][..],
+                "claude",
             ),
         ] {
             let path = resolve_home_path(raw, home_override);
@@ -132,7 +174,7 @@ pub fn collect_with_delta_in_home(
                 path,
                 kind,
                 label,
-                &["claude"],
+                procs,
                 cfg,
                 min_bytes,
                 now,
@@ -147,22 +189,37 @@ pub fn collect_with_delta_in_home(
         }
     }
 
-    // 2. Codex CLI (~/.codex)
+    // 2. Codex CLI (~/.codex, ~/.cache/codex-runtimes)
     if cfg.scan_codex {
-        let sessions_path = resolve_home_path("~/.codex/sessions", home_override);
-        if inspect_report_only_dir(
-            sessions_path,
-            "codex_sessions",
-            "Codex CLI session transcripts (report-only)",
-            "report-only: Codex session transcripts; review and archive/prune manually",
-            min_bytes,
-            now,
-            dir_cache,
-            delta,
-            &mut seen_paths,
-            &mut items,
-        ) {
-            push_detail(&mut details, "codex");
+        for (raw, kind, label, reason) in [
+            (
+                "~/.codex/sessions",
+                "codex_sessions",
+                "Codex CLI session transcripts (report-only)",
+                "report-only: Codex session transcripts; review and archive/prune manually",
+            ),
+            (
+                "~/.cache/codex-runtimes",
+                "codex_runtimes",
+                "Codex CLI cached runtimes (report-only)",
+                "report-only: Codex cached runtimes; remove superseded runtimes manually",
+            ),
+        ] {
+            let path = resolve_home_path(raw, home_override);
+            if inspect_report_only_dir(
+                path,
+                kind,
+                label,
+                reason,
+                min_bytes,
+                now,
+                dir_cache,
+                delta,
+                &mut seen_paths,
+                &mut items,
+            ) {
+                push_detail(&mut details, "codex");
+            }
         }
 
         for (raw, kind, label) in [
@@ -189,7 +246,7 @@ pub fn collect_with_delta_in_home(
         }
     }
 
-    // 3. T3 Code (~/.t3 — STRICTLY report-only; NEVER touch active T3 DB!)
+    // 3. T3 Code (~/.t3 — STRICTLY report-only; NEVER touch active T3 DB! ~/.cache/t3code disposable)
     if cfg.scan_t3 {
         for (raw, kind, label) in [
             (
@@ -207,13 +264,18 @@ pub fn collect_with_delta_in_home(
                 "t3_runtime",
                 "T3 Code managed runtimes (report-only)",
             ),
+            (
+                "~/.t3/tools",
+                "t3_tools",
+                "T3 Code managed tools (report-only)",
+            ),
         ] {
             let path = resolve_home_path(raw, home_override);
             if inspect_report_only_dir(
                 path,
                 kind,
                 label,
-                "report-only: T3 Code userdata/runtime is never deleted automatically",
+                "report-only: T3 Code userdata/runtime/tools are never deleted automatically",
                 min_bytes,
                 now,
                 dir_cache,
@@ -223,6 +285,55 @@ pub fn collect_with_delta_in_home(
             ) {
                 push_detail(&mut details, "t3");
             }
+        }
+
+        if let Some(has_antigravity_brain) = inspect_t3_providers(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "t3");
+            if has_antigravity_brain {
+                push_detail(&mut details, "antigravity");
+            }
+        }
+
+        if let Some(old_rt_bytes) = inspect_t3_old_runtime_versions(
+            home_override,
+            min_bytes,
+            now,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "t3");
+            push_detail(
+                &mut details,
+                &format!("t3_old_runtimes={}", format_bytes(old_rt_bytes)),
+            );
+        }
+
+        let t3_compile_cache = resolve_home_path("~/.cache/t3code", home_override);
+        if inspect_disposable_dir(
+            t3_compile_cache,
+            "t3_compile_cache",
+            "T3 Code compile cache",
+            &["t3"],
+            cfg,
+            min_bytes,
+            now,
+            proc_snap,
+            dir_cache,
+            delta,
+            &mut seen_paths,
+            &mut items,
+        ) {
+            push_detail(&mut details, "t3");
         }
 
         if inspect_t3_sqlite_bloat(cfg, home_override, now, &mut items) {
@@ -262,7 +373,7 @@ pub fn collect_with_delta_in_home(
         }
     }
 
-    // 5. Cursor workspaceStorage (STRICTLY report-only)
+    // 5. Cursor / VS Code workspaceStorage (report-only) & CachedData (disposable)
     if cfg.scan_cursor {
         for raw in [
             "~/Library/Application Support/Cursor/User/workspaceStorage",
@@ -276,6 +387,45 @@ pub fn collect_with_delta_in_home(
                 "report-only: Cursor IDE workspace/chat state; prune stale workspaces manually",
                 min_bytes,
                 now,
+                dir_cache,
+                delta,
+                &mut seen_paths,
+                &mut items,
+            ) {
+                push_detail(&mut details, "cursor");
+            }
+        }
+
+        for (raw, kind, label, procs) in [
+            (
+                "~/Library/Application Support/Cursor/CachedData",
+                "cursor_cached_data",
+                "Cursor IDE CachedData",
+                &["Cursor"][..],
+            ),
+            (
+                "~/.config/Cursor/CachedData",
+                "cursor_cached_data",
+                "Cursor IDE CachedData",
+                &["Cursor", "cursor"][..],
+            ),
+            (
+                "~/Library/Application Support/Code/CachedData",
+                "vscode_cached_data",
+                "VS Code IDE CachedData",
+                &["Code", "Electron"][..],
+            ),
+        ] {
+            let path = resolve_home_path(raw, home_override);
+            if inspect_disposable_dir(
+                path,
+                kind,
+                label,
+                procs,
+                cfg,
+                min_bytes,
+                now,
+                proc_snap,
                 dir_cache,
                 delta,
                 &mut seen_paths,
@@ -501,6 +651,338 @@ fn inspect_disposable_dir(
         block_reasons: blocks,
     });
     true
+}
+
+/// Inspect `~/.t3/userdata/providers` (strictly report-only) and clearly surface
+/// nested `antigravity/*/antigravity-acp/brain` storage when present.
+/// Returns `Some(has_antigravity_brain)` when an item is emitted.
+#[allow(clippy::too_many_arguments)]
+fn inspect_t3_providers(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<CollectorItem>,
+) -> Option<bool> {
+    let providers_path = resolve_home_path("~/.t3/userdata/providers", home_override);
+    let (bytes, idle_hours, _dev) = measure_dir_cached(&providers_path, now, dir_cache, delta)?;
+    if bytes < min_bytes {
+        return None;
+    }
+    if !seen_paths.insert(providers_path.clone()) {
+        return None;
+    }
+
+    let mut brain_bytes = 0u64;
+    let mut brain_dirs = 0usize;
+    let ag_root = providers_path.join("antigravity");
+    if let Ok(entries) = std::fs::read_dir(&ag_root) {
+        for entry in entries.flatten() {
+            let brain = entry.path().join("antigravity-acp/brain");
+            if let Some((b, _, _)) = measure_dir_cached(&brain, now, dir_cache, delta) {
+                brain_dirs += 1;
+                brain_bytes = brain_bytes.saturating_add(b);
+            }
+        }
+    }
+
+    let has_brain = brain_dirs > 0;
+    let label = if has_brain {
+        format!(
+            "T3 Code provider state (includes antigravity-acp/brain: {}) (report-only)",
+            format_bytes(brain_bytes)
+        )
+    } else {
+        "T3 Code provider state (report-only)".into()
+    };
+    let block_reason = if has_brain {
+        format!(
+            "report-only: T3 Code provider state contains {} antigravity-acp/brain dir(s) ({}); prune old conversations via T3/Antigravity manually",
+            brain_dirs,
+            format_bytes(brain_bytes)
+        )
+    } else {
+        "report-only: T3 Code provider state is never deleted automatically".into()
+    };
+
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "ai_sessions".into(),
+        kind: "t3_providers".into(),
+        label,
+        path: Some(providers_path),
+        size_bytes: bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(idle_hours),
+        eligible: false,
+        action: CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![block_reason],
+    });
+    Some(has_brain)
+}
+
+/// Inspect `~/.local/share/claude/versions/*` to surface superseded old Claude Code binaries.
+/// Protects BOTH the active `~/.local/bin/claude` symlink target (when it resolves inside
+/// `versions/`) AND the newest-mtime entry as a fallback safety belt. Strictly report-only.
+#[allow(clippy::too_many_arguments)]
+fn inspect_superseded_claude_versions(
+    cfg: &AiSessionsCollectorConfig,
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<CollectorItem>,
+) -> bool {
+    let versions_dir = resolve_home_path("~/.local/share/claude/versions", home_override);
+    let Ok(base_meta) = std::fs::symlink_metadata(&versions_dir) else {
+        return false;
+    };
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        return false;
+    }
+
+    let claude_bin = resolve_home_path("~/.local/bin/claude", home_override);
+    let active_target_canon = std::fs::canonicalize(&claude_bin).ok();
+
+    let Ok(rd) = std::fs::read_dir(&versions_dir) else {
+        return false;
+    };
+    let mut entries: Vec<(String, PathBuf, Option<PathBuf>, u64, i64)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let (size_bytes, mtime_secs) = if meta.is_file() {
+            let alloc = meta.blocks().saturating_mul(512);
+            let b = if alloc > 0 && alloc < meta.len() {
+                alloc
+            } else {
+                meta.len()
+            };
+            (b, meta.mtime())
+        } else if meta.is_dir() {
+            let Some((b, idle_h, _)) = measure_dir_cached(&p, now, dir_cache, delta) else {
+                continue;
+            };
+            let newest = now.timestamp() - (idle_h * 3600.0) as i64;
+            (b, newest)
+        } else {
+            continue;
+        };
+        let canon = std::fs::canonicalize(&p).ok();
+        entries.push((name, p, canon, size_bytes, mtime_secs));
+    }
+
+    if entries.len() < 2 {
+        return false;
+    }
+
+    // Identify the newest-mtime entry as fallback safety belt.
+    entries.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.0.cmp(&a.0)));
+    let newest_name = entries[0].0.clone();
+
+    let mut preserved: Vec<String> = Vec::new();
+    let mut superseded: Vec<(String, u64, f64)> = Vec::new();
+
+    for (name, _p, canon, size_bytes, mtime_secs) in entries {
+        let is_active_symlink = active_target_canon.as_ref().is_some_and(|target| {
+            canon
+                .as_ref()
+                .is_some_and(|c| target == c || target.starts_with(c))
+        });
+        let is_newest = name == newest_name;
+        if is_active_symlink || is_newest {
+            if !preserved.contains(&name) {
+                preserved.push(name);
+            }
+            continue;
+        }
+        let idle_hours = ((now.timestamp() - mtime_secs).max(0) as f64) / 3600.0;
+        if idle_hours >= cfg.idle_hours as f64 {
+            superseded.push((name, size_bytes, idle_hours));
+        }
+    }
+
+    if superseded.is_empty() {
+        return false;
+    }
+    let total_superseded: u64 = superseded.iter().map(|(_, b, _)| *b).sum();
+    if total_superseded < min_bytes {
+        return false;
+    }
+    if !seen_paths.insert(versions_dir.clone()) {
+        return false;
+    }
+
+    superseded.sort_by(|a, b| a.0.cmp(&b.0));
+    preserved.sort();
+    let min_idle = superseded
+        .iter()
+        .map(|(_, _, h)| *h)
+        .fold(f64::INFINITY, f64::min);
+    let superseded_names: Vec<&str> = superseded.iter().map(|(n, _, _)| n.as_str()).collect();
+    let preserved_str = preserved.join(", ");
+
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "ai_sessions".into(),
+        kind: "claude_old_versions".into(),
+        label: format!(
+            "Claude Code superseded versions [{}] (preserving active: {}) (report-only)",
+            superseded_names.join(", "),
+            preserved_str
+        ),
+        path: Some(versions_dir),
+        size_bytes: total_superseded,
+        reclaimable_bytes: 0,
+        idle_hours: Some(min_idle),
+        eligible: false,
+        action: CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![format!(
+            "report-only: {} superseded Claude Code version(s) [{}]; active/newest preserved ({}); remove old binaries manually",
+            superseded.len(),
+            superseded_names.join(", "),
+            preserved_str
+        )],
+    });
+    true
+}
+
+/// Inspect `~/.t3/runtime/versions/*`: when >= 2 version entries exist, preserve the newest
+/// (and any active `current` symlink target) and report older versions' size strictly report-only.
+#[allow(clippy::too_many_arguments)]
+fn inspect_t3_old_runtime_versions(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<CollectorItem>,
+) -> Option<u64> {
+    let versions_dir = resolve_home_path("~/.t3/runtime/versions", home_override);
+    let base_meta = std::fs::symlink_metadata(&versions_dir).ok()?;
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        return None;
+    }
+
+    let current_link = resolve_home_path("~/.t3/runtime/current", home_override);
+    let active_target_canon = std::fs::canonicalize(&current_link).ok();
+
+    let rd = std::fs::read_dir(&versions_dir).ok()?;
+    let mut entries: Vec<(String, Option<PathBuf>, u64, i64)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let (size_bytes, mtime_secs) = if meta.is_dir() {
+            let Some((b, idle_h, _)) = measure_dir_cached(&p, now, dir_cache, delta) else {
+                continue;
+            };
+            let newest = now.timestamp() - (idle_h * 3600.0) as i64;
+            (b, newest)
+        } else if meta.is_file() {
+            let alloc = meta.blocks().saturating_mul(512);
+            let b = if alloc > 0 && alloc < meta.len() {
+                alloc
+            } else {
+                meta.len()
+            };
+            (b, meta.mtime())
+        } else {
+            continue;
+        };
+        let canon = std::fs::canonicalize(&p).ok();
+        entries.push((name, canon, size_bytes, mtime_secs));
+    }
+
+    if entries.len() < 2 {
+        return None;
+    }
+    entries.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
+    let newest_name = entries[0].0.clone();
+
+    let mut preserved: Vec<String> = Vec::new();
+    let mut older: Vec<(String, u64, f64)> = Vec::new();
+    for (name, canon, size_bytes, mtime_secs) in entries {
+        let is_active = active_target_canon.as_ref().is_some_and(|target| {
+            canon
+                .as_ref()
+                .is_some_and(|c| target == c || target.starts_with(c))
+        });
+        if is_active || name == newest_name {
+            if !preserved.contains(&name) {
+                preserved.push(name);
+            }
+            continue;
+        }
+        let idle_hours = ((now.timestamp() - mtime_secs).max(0) as f64) / 3600.0;
+        older.push((name, size_bytes, idle_hours));
+    }
+
+    if older.is_empty() {
+        return None;
+    }
+    let old_bytes: u64 = older.iter().map(|(_, b, _)| *b).sum();
+    if old_bytes < min_bytes {
+        return None;
+    }
+    if !seen_paths.insert(versions_dir.clone()) {
+        return None;
+    }
+
+    older.sort_by(|a, b| a.0.cmp(&b.0));
+    preserved.sort();
+    let min_idle = older
+        .iter()
+        .map(|(_, _, h)| *h)
+        .fold(f64::INFINITY, f64::min);
+    let older_names: Vec<&str> = older.iter().map(|(n, _, _)| n.as_str()).collect();
+
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "ai_sessions".into(),
+        kind: "t3_old_runtime_versions".into(),
+        label: format!(
+            "T3 Code superseded runtime versions [{}] (preserving: {}) (report-only)",
+            older_names.join(", "),
+            preserved.join(", ")
+        ),
+        path: Some(versions_dir),
+        size_bytes: old_bytes,
+        reclaimable_bytes: 0,
+        idle_hours: Some(min_idle),
+        eligible: false,
+        action: CollectorAction::Report,
+        prune_op: CollectorPruneOp::None,
+        block_reasons: vec![
+            "report-only: superseded T3 Code runtime versions; prune manually when T3 is stopped"
+                .into(),
+        ],
+    });
+    Some(old_bytes)
 }
 
 /// Instant O(1) `symlink_metadata` check on `~/.t3/userdata/statev2.sqlite` + `-wal`.
@@ -836,5 +1318,231 @@ mod tests {
         assert_eq!(r2.items.len(), 1);
         assert_eq!(r2.items[0].size_bytes, r1.items[0].size_bytes);
         assert_eq!(cache.stats(), (1, 1));
+    }
+
+    fn set_mtime(path: &Path, secs: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let cp = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: secs as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: secs as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn ai_sessions_discovers_t3_providers_tools_compile_cache_codex_runtimes_and_claude_versions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::hours(240)).timestamp();
+        let mid_ts = (now - chrono::Duration::hours(200)).timestamp();
+        let new_ts = (now - chrono::Duration::hours(10)).timestamp();
+
+        // 1. ~/.t3/userdata/providers with antigravity/*/antigravity-acp/brain
+        write_blob(
+            &home.join(".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain/c1/out.bin"),
+            3 * 1024 * 1024,
+        );
+        write_blob(
+            &home.join(".t3/userdata/providers/other/blob.bin"),
+            1024 * 1024,
+        );
+
+        // 2. ~/.t3/tools (report-only) and ~/.cache/t3code (disposable)
+        write_blob(
+            &home.join(".t3/tools/chrome-headless-shell/chrome"),
+            2 * 1024 * 1024,
+        );
+        let t3_cache_file = home.join(".cache/t3code/compile-cache/v8.bin");
+        write_blob(&t3_cache_file, 2 * 1024 * 1024);
+        set_mtime(&t3_cache_file, old_ts);
+        set_mtime(&home.join(".cache/t3code/compile-cache"), old_ts);
+        set_mtime(&home.join(".cache/t3code"), old_ts);
+
+        // 3. ~/.t3/runtime/versions (2 versions -> preserve newest, report older)
+        let rt_old = home.join(".t3/runtime/versions/0.1.0");
+        let rt_new = home.join(".t3/runtime/versions/0.2.0");
+        write_blob(&rt_old.join("node"), 2 * 1024 * 1024);
+        write_blob(&rt_new.join("node"), 2 * 1024 * 1024);
+        set_mtime(&rt_old.join("node"), old_ts);
+        set_mtime(&rt_old, old_ts);
+        set_mtime(&rt_new.join("node"), new_ts);
+        set_mtime(&rt_new, new_ts);
+
+        // 4. ~/.local/share/claude/versions/* with ~/.local/bin/claude symlink pointing to 1.0.20
+        //    (1.0.10 old superseded, 1.0.15 old superseded, 1.0.20 active symlink target, 1.0.25 newest mtime!)
+        let v_old1 = home.join(".local/share/claude/versions/1.0.10");
+        let v_old2 = home.join(".local/share/claude/versions/1.0.15");
+        let v_active = home.join(".local/share/claude/versions/1.0.20");
+        let v_newest = home.join(".local/share/claude/versions/1.0.25");
+        write_blob(&v_old1, 2 * 1024 * 1024);
+        write_blob(&v_old2, 3 * 1024 * 1024);
+        write_blob(&v_active, 4 * 1024 * 1024);
+        write_blob(&v_newest, 4 * 1024 * 1024);
+        set_mtime(&v_old1, old_ts);
+        set_mtime(&v_old2, mid_ts);
+        set_mtime(&v_active, old_ts); // even if older mtime, symlink target MUST be preserved!
+        set_mtime(&v_newest, new_ts);
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../share/claude/versions/1.0.20",
+            home.join(".local/bin/claude"),
+        )
+        .unwrap();
+
+        // 5. ~/.cache/codex-runtimes + ~/.claude/{todos,paste-cache,plans} + IDE CachedData
+        write_blob(
+            &home.join(".cache/codex-runtimes/v1/codex.bin"),
+            2 * 1024 * 1024,
+        );
+        write_blob(&home.join(".claude/todos/t.json"), 2 * 1024 * 1024);
+        write_blob(&home.join(".claude/paste-cache/p.txt"), 2 * 1024 * 1024);
+        write_blob(&home.join(".claude/plans/plan.md"), 2 * 1024 * 1024);
+        let cursor_cached = home.join(".config/Cursor/CachedData/v1/code.cache");
+        write_blob(&cursor_cached, 2 * 1024 * 1024);
+        set_mtime(&cursor_cached, old_ts);
+        set_mtime(&home.join(".config/Cursor/CachedData/v1"), old_ts);
+        set_mtime(&home.join(".config/Cursor/CachedData"), old_ts);
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let cfg = AiSessionsCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            min_size_mib: 1,
+            idle_hours: 168,
+            scan_claude: true,
+            scan_codex: true,
+            scan_t3: true,
+            scan_antigravity: true,
+            scan_cursor: true,
+            extra_dirs: Vec::new(),
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            now,
+            &idle_proc_snap(),
+            Some(&cache),
+            None,
+            &mut next_id,
+        );
+        assert!(rep.ok);
+
+        // T3 providers surfaces antigravity-acp/brain clearly and is strictly report-only!
+        let providers = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "t3_providers")
+            .expect("missing t3_providers");
+        assert!(!providers.eligible);
+        assert_eq!(providers.action, CollectorAction::Report);
+        assert!(matches!(providers.prune_op, CollectorPruneOp::None));
+        assert_eq!(providers.size_bytes, 4 * 1024 * 1024);
+        assert!(
+            providers.label.contains("antigravity-acp/brain"),
+            "expected antigravity-acp/brain in label: {}",
+            providers.label
+        );
+
+        // T3 tools is strictly report-only; T3 compile cache is disposable when idle & no t3 proc!
+        let tools = rep.items.iter().find(|i| i.kind == "t3_tools").unwrap();
+        assert!(!tools.eligible);
+        assert_eq!(tools.action, CollectorAction::Report);
+        let t3_cache = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "t3_compile_cache")
+            .unwrap();
+        assert!(t3_cache.eligible);
+        assert!(matches!(
+            t3_cache.prune_op,
+            CollectorPruneOp::RemoveDirChecked { .. }
+        ));
+
+        // T3 old runtime versions preserves 0.2.0 and reports 0.1.0 strictly report-only!
+        let t3_old_rt = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "t3_old_runtime_versions")
+            .expect("missing t3_old_runtime_versions");
+        assert!(!t3_old_rt.eligible);
+        assert_eq!(t3_old_rt.size_bytes, 2 * 1024 * 1024);
+        assert!(t3_old_rt.label.contains("0.1.0"));
+        assert!(t3_old_rt.label.contains("0.2.0"));
+
+        // Superseded Claude versions: counts ONLY 1.0.10 (2 MiB) + 1.0.15 (3 MiB) = 5 MiB,
+        // preserving BOTH active symlink 1.0.20 AND newest mtime 1.0.25!
+        let claude_old = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "claude_old_versions")
+            .expect("missing claude_old_versions");
+        assert!(!claude_old.eligible);
+        assert_eq!(claude_old.action, CollectorAction::Report);
+        assert!(matches!(claude_old.prune_op, CollectorPruneOp::None));
+        assert_eq!(claude_old.size_bytes, 5 * 1024 * 1024);
+        assert!(claude_old.label.contains("1.0.10"));
+        assert!(claude_old.label.contains("1.0.15"));
+        assert!(claude_old.label.contains("1.0.20"));
+        assert!(claude_old.label.contains("1.0.25"));
+
+        // Codex runtimes, Claude todos/paste-cache/plans are report-only; Cursor CachedData is eligible!
+        for ro_kind in [
+            "codex_runtimes",
+            "claude_todos",
+            "claude_paste_cache",
+            "claude_plans",
+        ] {
+            let it = rep
+                .items
+                .iter()
+                .find(|i| i.kind == ro_kind)
+                .unwrap_or_else(|| panic!("missing {}", ro_kind));
+            assert!(!it.eligible);
+            assert_eq!(it.action, CollectorAction::Report);
+            assert!(matches!(it.prune_op, CollectorPruneOp::None));
+        }
+        let cursor_cd = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "cursor_cached_data")
+            .unwrap();
+        assert!(cursor_cd.eligible);
+
+        // Running `t3` process blocks ~/.cache/t3code!
+        let mut busy_t3 = idle_proc_snap();
+        busy_t3.running_comms.insert("t3".into());
+        let mut next_id = 1;
+        let rep_busy = collect_with_delta_in_home(
+            &cfg,
+            Some(&home),
+            now,
+            &busy_t3,
+            Some(&cache),
+            None,
+            &mut next_id,
+        );
+        let t3_cache_busy = rep_busy
+            .items
+            .iter()
+            .find(|i| i.kind == "t3_compile_cache")
+            .unwrap();
+        assert!(!t3_cache_busy.eligible);
+        assert!(
+            t3_cache_busy
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("active AI agent process"))
+        );
     }
 }

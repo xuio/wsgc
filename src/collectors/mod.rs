@@ -129,6 +129,24 @@ pub fn collect_all_with_profile_and_delta(
     dir_cache: Option<&crate::fs::DirSizeCache>,
     delta: Option<&crate::fs::fsevents::FsChangeDelta>,
 ) -> Vec<CollectorReport> {
+    collect_all_with_profile_delta_and_timings(
+        policy, now, t3_snap, proc_snap, profile, dir_cache, delta,
+    )
+    .0
+}
+
+/// Same as `collect_all_with_profile_and_delta`, additionally measuring wall-clock
+/// duration in milliseconds inside each spawned collector thread and returning
+/// `(reports, BTreeMap<collector_name, elapsed_ms>)`.
+pub fn collect_all_with_profile_delta_and_timings(
+    policy: &Policy,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    profile: ScanProfile,
+    dir_cache: Option<&crate::fs::DirSizeCache>,
+    delta: Option<&crate::fs::fsevents::FsChangeDelta>,
+) -> (Vec<CollectorReport>, std::collections::BTreeMap<String, f64>) {
     let run_cold = profile == ScanProfile::Full;
     let active_delta = delta.filter(|d| d.available);
     let clean_fn = |p: &Path| {
@@ -139,175 +157,205 @@ pub fn collect_all_with_profile_and_delta(
     let clean_opt: Option<&(dyn Fn(&Path) -> bool + Sync)> =
         active_delta.map(|_| &clean_fn as &(dyn Fn(&Path) -> bool + Sync));
 
-    let mut reports: Vec<CollectorReport> = std::thread::scope(|s| {
-        let h_nix = policy.collectors.nix_store.enabled.then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                nix_store::collect_with_state_dir(
-                    &policy.collectors.nix_store,
-                    Some(&policy.state_dir),
-                    now,
-                    proc_snap,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_containers = policy.collectors.containers.enabled.then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                containers::collect_with_state_dir(
-                    &policy.collectors.containers,
-                    Some(&policy.state_dir),
-                    proc_snap,
-                    dir_cache,
-                    now,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_xcode = (run_cold && policy.collectors.xcode_simulators.enabled).then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                xcode::collect_with_delta(
-                    &policy.collectors.xcode_simulators,
-                    Some(&policy.state_dir),
-                    now,
-                    proc_snap,
-                    dir_cache,
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_pkg = policy.collectors.package_caches.enabled.then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                let fallback_cache = if dir_cache.is_none() {
-                    crate::fs::DirSizeCache::open_optional(&policy.state_dir)
-                } else {
-                    None
-                };
-                package_caches::collect_with_delta(
-                    &policy.collectors.package_caches,
-                    now,
-                    proc_snap,
-                    dir_cache.or(fallback_cache.as_ref()),
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                tmp_scratch::collect_with_fs_delta(
-                    &policy.collectors.tmp_scratch,
-                    Some(&policy.state_dir),
-                    now,
-                    t3_snap,
-                    proc_snap,
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_vm = (run_cold && policy.collectors.vm_storage.enabled).then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                vm_storage::collect_with_delta(
-                    &policy.collectors.vm_storage,
-                    now,
-                    proc_snap,
-                    dir_cache,
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                dedup::collect_with_delta(
-                    &policy.collectors.dedup,
-                    &policy.state_dir,
-                    proc_snap,
-                    &[],
-                    clean_opt,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_junk = (run_cold && policy.collectors.system_junk.enabled).then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                system_junk::collect_with_delta(
-                    &policy.collectors.system_junk,
-                    Some(&policy.state_dir),
-                    now,
-                    dir_cache,
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_fs_health = policy.collectors.fs_health.enabled.then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                fs_health::collect_with_state_dir(
-                    &policy.collectors.fs_health,
-                    Some(&policy.state_dir),
-                    now,
-                    proc_snap,
-                    &mut local_id,
-                )
-            })
-        });
-        let h_ai = (run_cold && policy.collectors.ai_sessions.enabled).then(|| {
-            s.spawn(|| {
-                let mut local_id = 1usize;
-                ai_sessions::collect_with_delta(
-                    &policy.collectors.ai_sessions,
-                    now,
-                    proc_snap,
-                    dir_cache,
-                    active_delta,
-                    &mut local_id,
-                )
-            })
-        });
+    let (mut reports, timings): (Vec<CollectorReport>, std::collections::BTreeMap<String, f64>) =
+        std::thread::scope(|s| {
+            let h_nix = policy.collectors.nix_store.enabled.then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = nix_store::collect_with_state_dir(
+                        &policy.collectors.nix_store,
+                        Some(&policy.state_dir),
+                        now,
+                        proc_snap,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_containers = policy.collectors.containers.enabled.then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = containers::collect_with_state_dir(
+                        &policy.collectors.containers,
+                        Some(&policy.state_dir),
+                        proc_snap,
+                        dir_cache,
+                        now,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_xcode = (run_cold && policy.collectors.xcode_simulators.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = xcode::collect_with_delta(
+                        &policy.collectors.xcode_simulators,
+                        Some(&policy.state_dir),
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_pkg = policy.collectors.package_caches.enabled.then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let fallback_cache = if dir_cache.is_none() {
+                        crate::fs::DirSizeCache::open_optional(&policy.state_dir)
+                    } else {
+                        None
+                    };
+                    let rep = package_caches::collect_with_delta(
+                        &policy.collectors.package_caches,
+                        now,
+                        proc_snap,
+                        dir_cache.or(fallback_cache.as_ref()),
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = tmp_scratch::collect_with_fs_delta(
+                        &policy.collectors.tmp_scratch,
+                        Some(&policy.state_dir),
+                        now,
+                        t3_snap,
+                        proc_snap,
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_vm = (run_cold && policy.collectors.vm_storage.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = vm_storage::collect_with_delta(
+                        &policy.collectors.vm_storage,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_dedup = (run_cold && policy.collectors.dedup.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = dedup::collect_with_delta(
+                        &policy.collectors.dedup,
+                        &policy.state_dir,
+                        proc_snap,
+                        &[],
+                        clean_opt,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_junk = (run_cold && policy.collectors.system_junk.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = system_junk::collect_with_delta(
+                        &policy.collectors.system_junk,
+                        Some(&policy.state_dir),
+                        now,
+                        dir_cache,
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_fs_health = policy.collectors.fs_health.enabled.then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = fs_health::collect_with_state_dir(
+                        &policy.collectors.fs_health,
+                        Some(&policy.state_dir),
+                        now,
+                        proc_snap,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_ai = (run_cold && policy.collectors.ai_sessions.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = ai_sessions::collect_with_delta(
+                        &policy.collectors.ai_sessions,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
 
-        let mut out = Vec::with_capacity(10);
-        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 10] = [
-            ("nix_store", h_nix),
-            ("containers", h_containers),
-            ("xcode_simulators", h_xcode),
-            ("package_caches", h_pkg),
-            ("tmp_scratch", h_tmp),
-            ("vm_storage", h_vm),
-            ("dedup", h_dedup),
-            ("system_junk", h_junk),
-            ("fs_health", h_fs_health),
-            ("ai_sessions", h_ai),
-        ];
+            type TimedCollectorHandle<'scope> =
+                std::thread::ScopedJoinHandle<'scope, (CollectorReport, f64)>;
+            let mut out = Vec::with_capacity(10);
+            let mut timing_map = std::collections::BTreeMap::new();
+            let handles: [(&str, Option<TimedCollectorHandle<'_>>); 10] = [
+                ("nix_store", h_nix),
+                ("containers", h_containers),
+                ("xcode_simulators", h_xcode),
+                ("package_caches", h_pkg),
+                ("tmp_scratch", h_tmp),
+                ("vm_storage", h_vm),
+                ("dedup", h_dedup),
+                ("system_junk", h_junk),
+                ("fs_health", h_fs_health),
+                ("ai_sessions", h_ai),
+            ];
 
-        for (name, handle) in handles {
-            if let Some(h) = handle {
-                match h.join() {
-                    Ok(rep) => out.push(rep),
-                    Err(_) => out.push(CollectorReport {
-                        name: name.into(),
-                        enabled: true,
-                        ok: false,
-                        detail: "collector thread panicked".into(),
-                        total_bytes: 0,
-                        reclaimable_bytes: 0,
-                        items: Vec::new(),
-                    }),
+            for (name, handle) in handles {
+                if let Some(h) = handle {
+                    match h.join() {
+                        Ok((rep, ms)) => {
+                            timing_map.insert(name.to_string(), ms);
+                            out.push(rep);
+                        }
+                        Err(_) => {
+                            timing_map.insert(name.to_string(), 0.0);
+                            out.push(CollectorReport {
+                                name: name.into(),
+                                enabled: true,
+                                ok: false,
+                                detail: "collector thread panicked".into(),
+                                total_bytes: 0,
+                                reclaimable_bytes: 0,
+                                items: Vec::new(),
+                            });
+                        }
+                    }
                 }
             }
-        }
-        out
-    });
+            (out, timing_map)
+        });
 
     // Deterministically renumber item IDs across all joined collector reports.
     let mut next_id = 1usize;
@@ -317,7 +365,7 @@ pub fn collect_all_with_profile_and_delta(
         }
     }
 
-    reports
+    (reports, timings)
 }
 
 /// Execute eligible system-collector prune operations.
@@ -709,4 +757,79 @@ pub fn next_collector_id(next_id: &mut usize) -> String {
     let id = format!("col_{:04}", *next_id);
     *next_id += 1;
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn collect_all_with_profile_delta_and_timings_records_per_collector_ms() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let dedup_dir = tmp.path().join("dedup");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&dedup_dir).unwrap();
+        std::fs::write(scratch.join("dump.bin"), vec![1u8; 1_200 * 1024]).unwrap();
+
+        let payload: Vec<u8> = (0..(1_100 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dedup_dir.join("a.bin"), &payload).unwrap();
+        std::fs::write(dedup_dir.join("b.bin"), &payload).unwrap();
+
+        let mut policy = Policy::parse_str("version = 1\nmode = \"report\"\n").unwrap();
+        policy.state_dir = state_dir;
+        policy.collectors.tmp_scratch.enabled = true;
+        policy.collectors.tmp_scratch.dirs = vec![scratch];
+        policy.collectors.tmp_scratch.include_user_tmpdir = false;
+        policy.collectors.tmp_scratch.idle_hours = 0;
+        policy.collectors.tmp_scratch.min_size_mib = 1;
+        policy.collectors.dedup.enabled = true;
+        policy.collectors.dedup.dirs = vec![dedup_dir];
+        policy.collectors.dedup.min_file_mib = 1;
+
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let now = Utc::now();
+
+        let (reports, timings) = collect_all_with_profile_delta_and_timings(
+            &policy,
+            now,
+            &t3,
+            &proc_snap,
+            ScanProfile::Full,
+            None,
+            None,
+        );
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].name, "tmp_scratch");
+        assert_eq!(reports[1].name, "dedup");
+        assert_eq!(timings.len(), 2);
+        assert!(timings["tmp_scratch"] >= 0.0 && timings["tmp_scratch"].is_finite());
+        assert!(timings["dedup"] >= 0.0 && timings["dedup"].is_finite());
+
+        // Fast profile records only fast collectors in timings map.
+        let (fast_reports, fast_timings) = collect_all_with_profile_delta_and_timings(
+            &policy,
+            now,
+            &t3,
+            &proc_snap,
+            ScanProfile::Fast,
+            None,
+            None,
+        );
+        assert_eq!(fast_reports.len(), 1);
+        assert_eq!(fast_timings.len(), 1);
+        assert!(fast_timings.contains_key("tmp_scratch"));
+        assert!(!fast_timings.contains_key("dedup"));
+    }
 }

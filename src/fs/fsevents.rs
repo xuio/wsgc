@@ -222,6 +222,27 @@ impl FsChangeDelta {
         true
     }
 
+    /// Returns `true` when `self.available`, `dir` is tracked, a strict descendant inside
+    /// `dir` changed (`dirty_ancestors`), and `dir` does NOT fall under a `must_rescan_subtree`
+    /// (allowing callers to descend down ONLY this dirty branch while skipping clean siblings).
+    pub fn is_dirty_ancestor(&self, dir: &Path) -> bool {
+        if !self.available || self.is_untracked_subtree(dir) {
+            return false;
+        }
+        let norm = normalize_event_path(dir);
+        if !self.dirty_ancestors.contains(&norm) {
+            return false;
+        }
+        if !self.must_rescan_subtrees.is_empty()
+            && norm
+                .ancestors()
+                .any(|anc| self.must_rescan_subtrees.contains(anc))
+        {
+            return false;
+        }
+        true
+    }
+
     /// Returns `true` ONLY when `self.available` AND `path` falls under an `fd_write_only`
     /// mount (which captures writes/close-writes but not pure unlink/rename events) AND is
     /// NOT covered by an unchanged Btrfs subvolume in `clean_btrfs_subvols` (resolved using
@@ -308,15 +329,35 @@ pub fn capture_fs_delta(
 ) -> FsChangeDelta {
     #[cfg(target_os = "macos")]
     {
-        // Fast path (~0.1ms): if the unprivileged macOS live `wsgc fs-journal` daemon is
-        // actively updating `<state_dir>/dirty-dirs.json`, read its ring buffer directly
-        // with zero `.fseventsd` disk replay and zero timeouts!
+        // On macOS, default to zero-FSEvents stat-cache mode (`DirSizeCache` preloaded in-memory
+        // + active-build skip-walk) so `wsgc` NEVER pokes `fseventsd` or triggers historical
+        // `.fseventsd` disk-log replays (which can spin up `fseventsd` CPU/RAM on large volumes).
+        //
+        // Opt-in live journal: if the user explicitly runs `wsgc fs-journal`, read its ring
+        // buffer directly in ~0.1ms (still zero `.fseventsd` replay).
         if let Some(jp) = fanotify_journal_path
             && let Some(live) = macos::try_capture_macos_live_journal(dir_cache, jp, now_ts)
         {
             return live;
         }
-        macos::capture_macos_fsevents_delta(dir_cache, watch_roots, now_ts)
+        // Opt-in legacy historical replay ONLY when `WSGC_MACOS_FSEVENTS_REPLAY=1` is set.
+        let replay_opt_in = std::env::var("WSGC_MACOS_FSEVENTS_REPLAY")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        if replay_opt_in {
+            return macos::capture_macos_fsevents_delta(dir_cache, watch_roots, now_ts);
+        }
+        let _ = watch_roots;
+        FsChangeDelta {
+            available: false,
+            source: "macos:stat-cache (fsevents disabled)".into(),
+            ..Default::default()
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1736,7 +1777,7 @@ mod tests {
         // First call creates initial bookmark (available = false).
         // Inside the Darwin Nix sandbox, TMPDIR lives on `/nix` where FSEventsCopyUUIDForDevice
         // returns NULL; fail-safe `no volume uuid` is expected there, so skip the live replay.
-        let d0 = capture_fs_delta(Some(&cache), &[tmp.path().to_path_buf()], None, now_ts);
+        let d0 = macos::capture_macos_fsevents_delta(Some(&cache), &[tmp.path().to_path_buf()], now_ts);
         assert!(!d0.available, "first call must create initial bookmark");
         let Some(start_cursor) = d0.next_bookmark.as_ref().map(|bm| bm.cursor) else {
             assert!(
@@ -1769,7 +1810,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Second call replays live FSEvents since `start_cursor`!
-        let d1 = capture_fs_delta(Some(&cache), &[tmp.path().to_path_buf()], None, now_ts + 1);
+        let d1 = macos::capture_macos_fsevents_delta(Some(&cache), &[tmp.path().to_path_buf()], now_ts + 1);
         assert!(
             d1.available,
             "expected live macOS FSEvents delta to be available, got source={}",
@@ -1791,6 +1832,19 @@ mod tests {
             clean_dir.display()
         );
         commit_fs_bookmark(Some(&cache), &d1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_capture_fs_delta_defaults_to_zero_fsevents_stat_cache() {
+        let tmp = TempDir::new().unwrap();
+        let d = capture_fs_delta(None, &[tmp.path().to_path_buf()], None, Utc::now().timestamp());
+        assert!(!d.available);
+        assert!(
+            d.source.contains("fsevents disabled"),
+            "expected zero-FSEvents default on macOS, got: {}",
+            d.source
+        );
     }
 
     #[test]

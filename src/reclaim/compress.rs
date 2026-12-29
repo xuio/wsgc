@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MIN_COMPRESSIBLE_RATIO: f64 = 0.25;
+const MAX_INCOMPRESSIBLE_RATIO: f64 = 0.80;
 const MAX_ALREADY_COMPRESSED_RATIO: f64 = 0.85;
+const MAX_DESCENT_DEPTH: usize = 3;
 const MIN_COMPRESSION_SAMPLE_FILE_BYTES: u64 = 64 * 1024; // 64 KiB
 const MAX_COMPRESSION_SAMPLE_FILES: usize = 256;
 const MAX_COMPRESSION_SAMPLE_VISITED: usize = 50_000;
@@ -35,12 +37,13 @@ pub const FS_NOCOW_FL: u64 = 0x0080_0000;
 
 /// File extensions that are already compressed or high-entropy binary formats
 /// where transparent filesystem compression wastes CPU for negligible savings.
+/// Note: `.fq.gz` has final extension `.gz` and is caught automatically alongside `.fq`.
 const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
     ".zip", ".gz", ".tgz", ".zst", ".zstd", ".xz", ".bz2", ".7z", ".lz4", ".br", ".rar", ".mp4",
     ".mkv", ".mov", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic",
     ".avif", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".pdf", ".dmg", ".iso", ".qcow2",
     ".raw", ".vmdk", ".vdi", ".img", ".pkg", ".whl", ".jar", ".war", ".apk", ".ipa", ".deb",
-    ".rpm", ".squashfs",
+    ".rpm", ".squashfs", ".parquet", ".fq",
 ];
 
 /// Database extensions that must NEVER undergo cold-tier compression/rewrite.
@@ -101,6 +104,7 @@ struct RawCandidate {
     extension_bytes: BTreeMap<String, u64>,
     is_git_hint: bool,
     t3_state_hint: Option<String>,
+    exclude_patterns: Vec<String>,
 }
 
 struct HotParentCandidate {
@@ -109,6 +113,15 @@ struct HotParentCandidate {
     is_git_hint: bool,
     t3_state_hint: Option<String>,
     exclude_patterns: Vec<String>,
+}
+
+fn is_protected_vm_path(path: &Path) -> bool {
+    let libvirt = Path::new("/var/lib/libvirt/images");
+    if path == libvirt || path.starts_with(libvirt) {
+        return true;
+    }
+    let canon = canonical_or_raw(path);
+    canon == libvirt || canon.starts_with(libvirt)
 }
 
 fn cold_child_min_bytes(min_size_gib: u64) -> u64 {
@@ -133,13 +146,14 @@ fn build_exclude_globset(patterns: &[String]) -> GlobSet {
 ///
 /// Evaluates `plan.radar.entries` and `ArtifactClass::UnknownLarge` `plan.candidates`
 /// that meet `min_idle_days` and `min_size_gib`, computing `compressible_ratio` and
-/// enforcing hard safety blocks (`.git`, credentials, databases, active T3/process/lease,
-/// UPS sentinel, timing-lease veto, and filesystem support).
+/// enforcing hard safety blocks (`.git`, credentials, databases, `/var/lib/libvirt/images`,
+/// active T3/process/lease, UPS sentinel, timing-lease veto, and filesystem support).
 ///
-/// When a massive top-level directory (`>= min_size_gib`) is rejected ONLY because
-/// `idle_days < min_idle_days` (not due to hard-deny, `.git`, NOCOW/NOCOMP/mount veto,
-/// or active T3/process/lease lock), automatically descends 1 level into its immediate
-/// non-symlink same-device child subdirectories to surface cold sibling subdirs.
+/// When a massive outer directory (`>= min_size_gib`) is rejected because of mixed active,
+/// NOCOW/database, or incompressible media subdirs (while the outer directory itself has no
+/// ancestor-level hard-deny, `.git`, NOCOW/NOCOMP/mount veto, or active T3/process/lease lock),
+/// recursively descends up to `MAX_DESCENT_DEPTH` (3) levels into non-symlink same-device
+/// child subdirectories to surface genuine cold, high-compression targets.
 pub fn plan_cold_compression(
     policy: &Policy,
     plan: &Plan,
@@ -151,247 +165,74 @@ pub fn plan_cold_compression(
 
 type ExtraVetoFn<'a> = dyn Fn(&Path) -> Option<String> + 'a;
 
-fn plan_cold_compression_inner(
-    policy: &Policy,
-    plan: &Plan,
-    min_idle_days: u64,
-    min_size_gib: u64,
-    extra_veto: Option<&ExtraVetoFn<'_>>,
-) -> ColdCompressionReport {
-    let min_idle_hours = (min_idle_days as f64) * 24.0;
-    let min_bytes = min_size_gib.saturating_mul(GIB);
-    let min_child_bytes = cold_child_min_bytes(min_size_gib);
-    let now_ts = plan.created_at.timestamp();
+struct CompressEvalContext<'a> {
+    min_idle_hours: f64,
+    min_child_bytes: u64,
+    now_ts: i64,
+    ups_blocked: bool,
+    timing_veto: Option<String>,
+    t3_snap: &'a T3Snapshot,
+    proc_snap: &'a ProcessSnapshot,
+    lease_store: &'a LeaseStore,
+    dir_cache: Option<&'a DirSizeCache>,
+    extra_veto: Option<&'a ExtraVetoFn<'a>>,
+}
 
-    let ups_blocked = plan.ups_blocked || policy.ups_sentinels.iter().any(|p| p.exists());
-    let timing_veto = plan.timing_lease_veto.clone();
-
-    let t3_snap = T3Snapshot::load(&policy.t3);
-    let proc_snap = ProcessSnapshot::capture();
-    let lease_store = LeaseStore::load(&policy.state_dir);
-    let dir_cache = DirSizeCache::open_optional(&policy.state_dir);
-
-    let mut raw_list: Vec<RawCandidate> = Vec::new();
-    let mut hot_parents: Vec<HotParentCandidate> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut seen_hot_parents: HashSet<PathBuf> = HashSet::new();
-
-    for entry in &plan.radar.entries {
-        if entry.size_bytes == 0 || entry.size_bytes < min_bytes {
-            continue;
-        }
-        let canon = canonical_or_raw(&entry.path);
-        let is_git_hint = entry.is_git_repo
-            || entry.has_worktrees
-            || entry.markers.iter().any(|m| m == ".git");
-        if entry.idle_hours < min_idle_hours {
-            if seen_hot_parents.insert(canon) {
-                let exclude_patterns = policy
-                    .radar
-                    .zones
-                    .iter()
-                    .find(|z| z.name == entry.zone)
-                    .map(|z| z.exclude.clone())
-                    .unwrap_or_default();
-                hot_parents.push(HotParentCandidate {
-                    path: entry.path.clone(),
-                    zone_or_root: format!("radar:{}", entry.zone),
-                    is_git_hint,
-                    t3_state_hint: Some(entry.t3_state.clone()),
-                    exclude_patterns,
-                });
-            }
-            continue;
-        }
-        if !seen.insert(canon) {
-            continue;
-        }
-        let mut ext_map = BTreeMap::new();
-        for (ext, bytes) in &entry.top_extensions {
-            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
-        }
-        raw_list.push(RawCandidate {
-            path: entry.path.clone(),
-            zone_or_root: format!("radar:{}", entry.zone),
-            size_bytes: entry.size_bytes,
-            file_count: entry.file_count,
-            idle_hours: entry.idle_hours,
-            extension_bytes: ext_map,
-            is_git_hint,
-            t3_state_hint: Some(entry.t3_state.clone()),
-        });
-    }
-
-    for cand in &plan.candidates {
-        if cand.class != ArtifactClass::UnknownLarge {
-            continue;
-        }
-        if cand.stats.total_bytes == 0 || cand.stats.total_bytes < min_bytes {
-            continue;
-        }
-        let canon = canonical_or_raw(&cand.path);
-        let is_git_hint = cand.stats.markers.iter().any(|m| m == ".git");
-        if cand.idle_hours < min_idle_hours {
-            if seen_hot_parents.insert(canon) {
-                let exclude_patterns = policy
-                    .roots
-                    .get(&cand.root)
-                    .map(|r| r.protect.clone())
-                    .unwrap_or_default();
-                hot_parents.push(HotParentCandidate {
-                    path: cand.path.clone(),
-                    zone_or_root: format!("root:{}", cand.root),
-                    is_git_hint,
-                    t3_state_hint: None,
-                    exclude_patterns,
-                });
-            }
-            continue;
-        }
-        if !seen.insert(canon) {
-            continue;
-        }
-        let mut ext_map = BTreeMap::new();
-        for (ext, bytes) in &cand.stats.extension_bytes {
-            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
-        }
-        raw_list.push(RawCandidate {
-            path: cand.path.clone(),
-            zone_or_root: format!("root:{}", cand.root),
-            size_bytes: cand.stats.total_bytes,
-            file_count: cand.stats.file_count,
-            idle_hours: cand.idle_hours,
-            extension_bytes: ext_map,
-            is_git_hint,
-            t3_state_hint: None,
-        });
-    }
-
-    // 1-level cold subdir descent for massive partially-active top-level directories
-    // rejected ONLY due to `idle_hours < min_idle_hours`.
-    for parent in hot_parents {
-        if is_hard_denied_path(&parent.path) || is_hard_denied_root(&parent.path) {
-            continue;
-        }
-        if parent.is_git_hint || parent.path.join(".git").exists() {
-            continue;
-        }
-        let Ok(parent_meta) = std::fs::symlink_metadata(&parent.path) else {
-            continue;
-        };
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            continue;
-        }
-        if !check_btrfs_compression_safety(&parent.path).is_empty()
-            || extra_veto.is_some_and(|f| f(&parent.path).is_some())
+impl<'a> CompressEvalContext<'a> {
+    fn parent_allows_descent(
+        &self,
+        path: &Path,
+        is_git_hint: bool,
+        t3_state_hint: Option<&str>,
+    ) -> Option<u64> {
+        if is_hard_denied_path(path)
+            || is_hard_denied_root(path)
+            || is_protected_vm_path(path)
         {
-            continue;
+            return None;
         }
-        if let Some(ref hint) = parent.t3_state_hint
+        if is_git_hint || path.join(".git").exists() {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        if !check_btrfs_compression_safety(path).is_empty()
+            || self.extra_veto.is_some_and(|f| f(path).is_some())
+        {
+            return None;
+        }
+        if let Some(hint) = t3_state_hint
             && hint != "idle"
         {
-            continue;
+            return None;
         }
-        if t3_snap.check_path(&parent.path, true).state != ActivityState::Idle
-            || proc_snap.check_path(&parent.path).state != ActivityState::Idle
-            || lease_store
-                .check_path(&parent.path, false, false)
-                .state
-                != ActivityState::Idle
+        if self.t3_snap.check_path(path, true).state != ActivityState::Idle
+            || self.proc_snap.check_path(path).state != ActivityState::Idle
+            || self.lease_store.check_path(path, false, false).state != ActivityState::Idle
         {
-            continue;
+            return None;
         }
-
-        let parent_dev = parent_meta.dev();
-        let excludes = build_exclude_globset(&parent.exclude_patterns);
-        let Ok(rd) = std::fs::read_dir(&parent.path) else {
-            continue;
-        };
-        let mut child_dirs: Vec<PathBuf> = Vec::new();
-        for entry in rd.flatten() {
-            let child_path = entry.path();
-            let child_name = entry.file_name().to_string_lossy().into_owned();
-            if child_name == ".git"
-                || excludes.is_match(&child_name)
-                || excludes.is_match(&child_path)
-            {
-                continue;
-            }
-            if is_hard_denied_path(&child_path) || is_hard_denied_root(&child_path) {
-                continue;
-            }
-            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
-                continue;
-            };
-            if child_meta.file_type().is_symlink()
-                || !child_meta.is_dir()
-                || child_meta.dev() != parent_dev
-            {
-                continue;
-            }
-            if child_path.join(".git").exists() {
-                continue;
-            }
-            if !check_btrfs_compression_safety(&child_path).is_empty()
-                || extra_veto.is_some_and(|f| f(&child_path).is_some())
-            {
-                continue;
-            }
-            child_dirs.push(child_path);
-        }
-        child_dirs.sort();
-
-        for child_path in child_dirs {
-            let canon_child = canonical_or_raw(&child_path);
-            if seen.contains(&canon_child) {
-                continue;
-            }
-            let Ok(stats) = measure_directory_cached(
-                dir_cache.as_ref(),
-                &child_path,
-                parent_dev,
-                now_ts,
-                RADAR_DIR_CACHE_STABLE_SECS,
-                RADAR_DIR_CACHE_TTL_SECS,
-            ) else {
-                continue;
-            };
-            if stats.total_bytes == 0 || stats.total_bytes < min_child_bytes {
-                continue;
-            }
-            let child_idle_hours = ((now_ts - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
-            if child_idle_hours < min_idle_hours {
-                continue;
-            }
-            if !seen.insert(canon_child) {
-                continue;
-            }
-            let mut ext_map = BTreeMap::new();
-            for (ext, bytes) in stats.extension_bytes {
-                *ext_map.entry(normalize_ext(&ext)).or_insert(0) += bytes;
-            }
-            let is_git_hint = stats.markers.iter().any(|m| m == ".git");
-            raw_list.push(RawCandidate {
-                path: child_path,
-                zone_or_root: parent.zone_or_root.clone(),
-                size_bytes: stats.total_bytes,
-                file_count: stats.file_count,
-                idle_hours: child_idle_hours,
-                extension_bytes: ext_map,
-                is_git_hint,
-                t3_state_hint: None,
-            });
-        }
+        Some(meta.dev())
     }
 
-    let mut candidates = Vec::with_capacity(raw_list.len());
-    for raw in raw_list {
+    /// Evaluate a single cold candidate directory and return `(candidate, descendable_if_blocked)`.
+    fn evaluate_candidate(&self, raw: RawCandidate) -> (CompressionCandidate, bool) {
         let mut block_reasons = Vec::new();
         let mut ext_map = raw.extension_bytes;
 
-        let hard_denied = is_hard_denied_path(&raw.path) || is_hard_denied_root(&raw.path);
+        let hard_denied = is_hard_denied_path(&raw.path)
+            || is_hard_denied_root(&raw.path)
+            || is_protected_vm_path(&raw.path);
         if hard_denied {
-            block_reasons.push("hard-denied system, personal, or credential path".into());
+            if is_protected_vm_path(&raw.path) {
+                block_reasons.push(
+                    "hard-denied VM disk image path (/var/lib/libvirt/images; never compress)".into(),
+                );
+            } else {
+                block_reasons.push("hard-denied system, personal, or credential path".into());
+            }
         }
 
         let meta_opt = std::fs::symlink_metadata(&raw.path).ok();
@@ -426,12 +267,15 @@ fn plan_cold_compression_inner(
         }
 
         // Check for `.git`, credentials, and databases.
-        if raw.is_git_hint || raw.path.join(".git").exists() {
+        let self_is_git = raw.is_git_hint || raw.path.join(".git").exists();
+        if self_is_git {
             block_reasons.push("contains .git repository (never compress git internals)".into());
         }
+        let mut has_descendant_or_mixed_block = false;
         for ext in ext_map.keys() {
             if DATABASE_EXTENSIONS.contains(&ext.as_str()) {
                 block_reasons.push(format!("contains database files ({})", ext));
+                has_descendant_or_mixed_block = true;
                 break;
             }
         }
@@ -448,34 +292,60 @@ fn plan_cold_compression_inner(
             let full_walk = raw.size_bytes < 512 * 1024 * 1024 && raw.file_count <= 10_000;
             for reason in inspect_protected_content(&raw.path, m.dev(), full_walk) {
                 if !block_reasons.contains(&reason) {
+                    if reason.contains("database") || reason.contains(".git") {
+                        has_descendant_or_mixed_block = true;
+                    }
                     block_reasons.push(reason);
                 }
             }
         }
 
+        // Incompressible-extension pre-filter (>= 80% already-compressed media/archives).
         let compressible_ratio = compute_compressible_ratio(&ext_map);
-        if compressible_ratio < MIN_COMPRESSIBLE_RATIO {
+        let incompressible_ratio = compute_incompressible_ratio(&ext_map);
+        let vetoed_incompressible_prefilter = !ext_map.is_empty()
+            && incompressible_ratio >= MAX_INCOMPRESSIBLE_RATIO;
+        if vetoed_incompressible_prefilter {
+            has_descendant_or_mixed_block = true;
+            block_reasons.push(format!(
+                "already-compressed media/archives (>80% incompressible extensions) [compressible_ratio {:.2} < {:.2}]",
+                compressible_ratio, MIN_COMPRESSIBLE_RATIO
+            ));
+        } else if compressible_ratio < MIN_COMPRESSIBLE_RATIO {
+            has_descendant_or_mixed_block = true;
             block_reasons.push(format!(
                 "compressible_ratio {:.2} < {:.2} (mostly already-compressed media/archives)",
                 compressible_ratio, MIN_COMPRESSIBLE_RATIO
             ));
         }
 
+        let mut self_btrfs_veto = false;
         let (already_compressed_ratio, btrfs_sample_veto) = if is_valid_dir
             && !hard_denied
             && let Some(ref m) = meta_opt
         {
-            for reason in check_btrfs_compression_safety(&raw.path) {
+            let ancestor_vetoes = check_btrfs_compression_safety(&raw.path);
+            if !ancestor_vetoes.is_empty() {
+                self_btrfs_veto = true;
+                for reason in ancestor_vetoes {
+                    push_unique(&mut block_reasons, &reason);
+                }
+            }
+            if let Some(reason) = self.extra_veto.and_then(|f| f(&raw.path)) {
+                self_btrfs_veto = true;
                 push_unique(&mut block_reasons, &reason);
             }
-            if let Some(reason) = extra_veto.and_then(|f| f(&raw.path)) {
-                push_unique(&mut block_reasons, &reason);
+            // Skip expensive on-disk extent sampling when already vetoed by the >=80% extension pre-filter.
+            if vetoed_incompressible_prefilter || self_btrfs_veto {
+                (0.0, None)
+            } else {
+                sample_already_compressed_ratio(&raw.path, m.dev())
             }
-            sample_already_compressed_ratio(&raw.path, m.dev())
         } else {
             (0.0, None)
         };
         if let Some(veto) = btrfs_sample_veto {
+            has_descendant_or_mixed_block = true;
             push_unique(&mut block_reasons, &veto);
         }
         let estimated_uncompressed_bytes = ((raw.size_bytes as f64)
@@ -489,27 +359,34 @@ fn plan_cold_compression_inner(
         }
 
         // Live safety checks: T3, open FDs/processes, leases, UPS, timing lease.
+        let mut live_or_host_veto = false;
         if let Some(ref hint) = raw.t3_state_hint
             && hint != "idle"
         {
+            live_or_host_veto = true;
             block_reasons.push(format!("t3_code: radar reported state '{}'", hint));
         }
-        let tv = t3_snap.check_path(&raw.path, true);
+        let tv = self.t3_snap.check_path(&raw.path, true);
         if tv.state != ActivityState::Idle {
+            live_or_host_veto = true;
             block_reasons.push(format!("t3_code: {}", tv.reason));
         }
-        let pv = proc_snap.check_path(&raw.path);
+        let pv = self.proc_snap.check_path(&raw.path);
         if pv.state != ActivityState::Idle {
+            live_or_host_veto = true;
             block_reasons.push(format!("os_process: {}", pv.reason));
         }
-        let lv = lease_store.check_path(&raw.path, false, false);
+        let lv = self.lease_store.check_path(&raw.path, false, false);
         if lv.state != ActivityState::Idle {
+            live_or_host_veto = true;
             block_reasons.push(format!("cooperative_leases: {}", lv.reason));
         }
-        if ups_blocked {
+        if self.ups_blocked {
+            live_or_host_veto = true;
             block_reasons.push("UPS workload-block sentinel active".into());
         }
-        if let Some(ref veto) = timing_veto {
+        if let Some(ref veto) = self.timing_veto {
+            live_or_host_veto = true;
             block_reasons.push(format!("timing_lease_veto: {}", veto));
         }
 
@@ -527,19 +404,364 @@ fn plan_cold_compression_inner(
         let suggested_command = build_suggested_command(&backend, &raw.path);
         let eligible = block_reasons.is_empty();
 
-        candidates.push(CompressionCandidate {
-            path: raw.path,
-            zone_or_root: raw.zone_or_root,
-            size_bytes: raw.size_bytes,
-            idle_days: raw.idle_hours / 24.0,
-            compressible_ratio,
-            already_compressed_ratio,
-            estimated_uncompressed_bytes,
-            backend,
-            eligible,
-            block_reasons,
-            suggested_command,
+        // Allow descending into this blocked cold directory ONLY when it has no ancestor-level
+        // safety veto on itself and the block comes from mixed/descendant content (incompressible
+        // media sibling, descendant NOCOW/NOCOMP, or descendant DB/`.git` subdir).
+        let descendable = !eligible
+            && has_descendant_or_mixed_block
+            && is_valid_dir
+            && !hard_denied
+            && !self_is_git
+            && !self_btrfs_veto
+            && !live_or_host_veto
+            && already_compressed_ratio < MAX_ALREADY_COMPRESSED_RATIO
+            && backend != "unsupported";
+
+        (
+            CompressionCandidate {
+                path: raw.path,
+                zone_or_root: raw.zone_or_root,
+                size_bytes: raw.size_bytes,
+                idle_days: raw.idle_hours / 24.0,
+                compressible_ratio,
+                already_compressed_ratio,
+                estimated_uncompressed_bytes,
+                backend,
+                eligible,
+                block_reasons,
+                suggested_command,
+            },
+            descendable,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn descend_cold_children(
+        &self,
+        parent_path: &Path,
+        zone_or_root: &str,
+        is_git_hint: bool,
+        t3_state_hint: Option<&str>,
+        excludes: &GlobSet,
+        depth: usize,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Vec<CompressionCandidate>,
+    ) {
+        if depth >= MAX_DESCENT_DEPTH {
+            return;
+        }
+        let Some(parent_dev) = self.parent_allows_descent(parent_path, is_git_hint, t3_state_hint)
+        else {
+            return;
+        };
+
+        let Ok(rd) = std::fs::read_dir(parent_path) else {
+            return;
+        };
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            let child_path = entry.path();
+            let child_name = entry.file_name().to_string_lossy().into_owned();
+            if child_name == ".git"
+                || excludes.is_match(&child_name)
+                || excludes.is_match(&child_path)
+            {
+                continue;
+            }
+            if is_hard_denied_path(&child_path)
+                || is_hard_denied_root(&child_path)
+                || is_protected_vm_path(&child_path)
+            {
+                continue;
+            }
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink()
+                || !child_meta.is_dir()
+                || child_meta.dev() != parent_dev
+            {
+                continue;
+            }
+            if child_path.join(".git").exists() {
+                continue;
+            }
+            if !check_btrfs_compression_safety(&child_path).is_empty()
+                || self.extra_veto.is_some_and(|f| f(&child_path).is_some())
+            {
+                continue;
+            }
+            child_dirs.push(child_path);
+        }
+        child_dirs.sort();
+
+        for child_path in child_dirs {
+            let canon_child = canonical_or_raw(&child_path);
+            if seen.contains(&canon_child) {
+                continue;
+            }
+            let Ok(stats) = measure_directory_cached(
+                self.dir_cache,
+                &child_path,
+                parent_dev,
+                self.now_ts,
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
+            ) else {
+                continue;
+            };
+            if stats.total_bytes == 0 || stats.total_bytes < self.min_child_bytes {
+                continue;
+            }
+            let child_idle_hours =
+                ((self.now_ts - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+            let child_git_hint = stats.markers.iter().any(|m| m == ".git");
+
+            if child_idle_hours < self.min_idle_hours {
+                // Child is still hot/mixed active: recurse deeper (up to MAX_DESCENT_DEPTH = 3).
+                if depth + 1 < MAX_DESCENT_DEPTH {
+                    self.descend_cold_children(
+                        &child_path,
+                        zone_or_root,
+                        child_git_hint,
+                        None,
+                        excludes,
+                        depth + 1,
+                        seen,
+                        out,
+                    );
+                }
+                continue;
+            }
+
+            let mut ext_map = BTreeMap::new();
+            for (ext, bytes) in stats.extension_bytes {
+                *ext_map.entry(normalize_ext(&ext)).or_insert(0) += bytes;
+            }
+            let (cand, descendable) = self.evaluate_candidate(RawCandidate {
+                path: child_path.clone(),
+                zone_or_root: zone_or_root.to_string(),
+                size_bytes: stats.total_bytes,
+                file_count: stats.file_count,
+                idle_hours: child_idle_hours,
+                extension_bytes: ext_map,
+                is_git_hint: child_git_hint,
+                t3_state_hint: None,
+                exclude_patterns: Vec::new(),
+            });
+
+            if cand.eligible {
+                if seen.insert(canon_child) {
+                    out.push(cand);
+                }
+            } else if descendable && depth + 1 < MAX_DESCENT_DEPTH {
+                self.descend_cold_children(
+                    &child_path,
+                    zone_or_root,
+                    child_git_hint,
+                    None,
+                    excludes,
+                    depth + 1,
+                    seen,
+                    out,
+                );
+            } else if cand.backend == "unsupported"
+                && !cand
+                    .block_reasons
+                    .iter()
+                    .any(|r| r != "filesystem does not support transparent cold compression (requires Linux btrfs or macOS APFS)")
+            {
+                // Preserve dry-run reporting on unsupported FS (e.g. Linux ext4 / CI) for
+                // otherwise-clean cold children, matching existing unit tests!
+                if seen.insert(canon_child) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+}
+
+fn plan_cold_compression_inner(
+    policy: &Policy,
+    plan: &Plan,
+    min_idle_days: u64,
+    min_size_gib: u64,
+    extra_veto: Option<&ExtraVetoFn<'_>>,
+) -> ColdCompressionReport {
+    let min_idle_hours = (min_idle_days as f64) * 24.0;
+    let min_bytes = min_size_gib.saturating_mul(GIB);
+    let min_child_bytes = cold_child_min_bytes(min_size_gib);
+    let now_ts = plan.created_at.timestamp();
+
+    let ups_blocked = plan.ups_blocked || policy.ups_sentinels.iter().any(|p| p.exists());
+    let timing_veto = plan.timing_lease_veto.clone();
+
+    let t3_snap = T3Snapshot::load(&policy.t3);
+    let proc_snap = ProcessSnapshot::capture();
+    let lease_store = LeaseStore::load(&policy.state_dir);
+    let dir_cache = DirSizeCache::open_optional(&policy.state_dir);
+
+    let mut raw_list: Vec<RawCandidate> = Vec::new();
+    let mut hot_parents: Vec<HotParentCandidate> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen_hot_parents: HashSet<PathBuf> = HashSet::new();
+
+    for entry in &plan.radar.entries {
+        if entry.size_bytes == 0 || entry.size_bytes < min_bytes {
+            continue;
+        }
+        let canon = canonical_or_raw(&entry.path);
+        let is_git_hint = entry.is_git_repo
+            || entry.has_worktrees
+            || entry.markers.iter().any(|m| m == ".git");
+        let exclude_patterns = policy
+            .radar
+            .zones
+            .iter()
+            .find(|z| z.name == entry.zone)
+            .map(|z| z.exclude.clone())
+            .unwrap_or_default();
+        if entry.idle_hours < min_idle_hours {
+            if seen_hot_parents.insert(canon) {
+                hot_parents.push(HotParentCandidate {
+                    path: entry.path.clone(),
+                    zone_or_root: format!("radar:{}", entry.zone),
+                    is_git_hint,
+                    t3_state_hint: Some(entry.t3_state.clone()),
+                    exclude_patterns,
+                });
+            }
+            continue;
+        }
+        if !seen.insert(canon) {
+            continue;
+        }
+        let mut ext_map = BTreeMap::new();
+        for (ext, bytes) in &entry.top_extensions {
+            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
+        }
+        raw_list.push(RawCandidate {
+            path: entry.path.clone(),
+            zone_or_root: format!("radar:{}", entry.zone),
+            size_bytes: entry.size_bytes,
+            file_count: entry.file_count,
+            idle_hours: entry.idle_hours,
+            extension_bytes: ext_map,
+            is_git_hint,
+            t3_state_hint: Some(entry.t3_state.clone()),
+            exclude_patterns,
         });
+    }
+
+    for cand in &plan.candidates {
+        if cand.class != ArtifactClass::UnknownLarge {
+            continue;
+        }
+        if cand.stats.total_bytes == 0 || cand.stats.total_bytes < min_bytes {
+            continue;
+        }
+        let canon = canonical_or_raw(&cand.path);
+        let is_git_hint = cand.stats.markers.iter().any(|m| m == ".git");
+        let exclude_patterns = policy
+            .roots
+            .get(&cand.root)
+            .map(|r| r.protect.clone())
+            .unwrap_or_default();
+        if cand.idle_hours < min_idle_hours {
+            if seen_hot_parents.insert(canon) {
+                hot_parents.push(HotParentCandidate {
+                    path: cand.path.clone(),
+                    zone_or_root: format!("root:{}", cand.root),
+                    is_git_hint,
+                    t3_state_hint: None,
+                    exclude_patterns,
+                });
+            }
+            continue;
+        }
+        if !seen.insert(canon) {
+            continue;
+        }
+        let mut ext_map = BTreeMap::new();
+        for (ext, bytes) in &cand.stats.extension_bytes {
+            *ext_map.entry(normalize_ext(ext)).or_insert(0) += *bytes;
+        }
+        raw_list.push(RawCandidate {
+            path: cand.path.clone(),
+            zone_or_root: format!("root:{}", cand.root),
+            size_bytes: cand.stats.total_bytes,
+            file_count: cand.stats.file_count,
+            idle_hours: cand.idle_hours,
+            extension_bytes: ext_map,
+            is_git_hint,
+            t3_state_hint: None,
+            exclude_patterns,
+        });
+    }
+
+    let ctx = CompressEvalContext {
+        min_idle_hours,
+        min_child_bytes,
+        now_ts,
+        ups_blocked,
+        timing_veto,
+        t3_snap: &t3_snap,
+        proc_snap: &proc_snap,
+        lease_store: &lease_store,
+        dir_cache: dir_cache.as_ref(),
+        extra_veto,
+    };
+
+    let mut candidates = Vec::with_capacity(raw_list.len());
+
+    // 1. Multi-level cold subdir descent (up to MAX_DESCENT_DEPTH = 3) for massive partially-active
+    // top-level directories rejected ONLY due to `idle_hours < min_idle_hours`.
+    for parent in hot_parents {
+        let excludes = build_exclude_globset(&parent.exclude_patterns);
+        ctx.descend_cold_children(
+            &parent.path,
+            &parent.zone_or_root,
+            parent.is_git_hint,
+            parent.t3_state_hint.as_deref(),
+            &excludes,
+            0,
+            &mut seen,
+            &mut candidates,
+        );
+    }
+
+    // 2. Evaluate cold top-level candidates; if an outer cold directory is blocked ONLY by mixed
+    // subdirs (incompressible media, descendant NOCOW/NOCOMP, descendant DB/`.git`), descend
+    // up to MAX_DESCENT_DEPTH = 3 to surface clean compressible subdirs instead!
+    for raw in raw_list {
+        let parent_path = raw.path.clone();
+        let zone_or_root = raw.zone_or_root.clone();
+        let is_git_hint = raw.is_git_hint;
+        let t3_state_hint = raw.t3_state_hint.clone();
+        let exclude_patterns = raw.exclude_patterns.clone();
+
+        let (cand, descendable) = ctx.evaluate_candidate(raw);
+        if descendable {
+            let excludes = build_exclude_globset(&exclude_patterns);
+            let before_len = candidates.len();
+            ctx.descend_cold_children(
+                &parent_path,
+                &zone_or_root,
+                is_git_hint,
+                t3_state_hint.as_deref(),
+                &excludes,
+                0,
+                &mut seen,
+                &mut candidates,
+            );
+            // If descending surfaced >= 1 clean descendant target, prefer those targets;
+            // otherwise keep the top-level blocked candidate for diagnostic visibility.
+            if candidates.len() == before_len {
+                candidates.push(cand);
+            }
+        } else {
+            candidates.push(cand);
+        }
     }
 
     let est_savings = |c: &CompressionCandidate| -> u64 {
@@ -626,7 +848,10 @@ pub fn apply_cold_compression(
             continue;
         }
 
-        if is_hard_denied_path(&cand.path) || is_hard_denied_root(&cand.path) {
+        if is_hard_denied_path(&cand.path)
+            || is_hard_denied_root(&cand.path)
+            || is_protected_vm_path(&cand.path)
+        {
             cand.eligible = false;
             cand.block_reasons
                 .push("recheck: hard-denied path refused".into());
@@ -1101,6 +1326,22 @@ pub fn compute_compressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f6
     }
     let compressible = total.saturating_sub(incompressible);
     (compressible as f64) / (total as f64)
+}
+
+pub fn compute_incompressible_ratio(extension_bytes: &BTreeMap<String, u64>) -> f64 {
+    let mut total = 0u64;
+    let mut incompressible = 0u64;
+    for (ext, bytes) in extension_bytes {
+        let norm = normalize_ext(ext);
+        total = total.saturating_add(*bytes);
+        if INCOMPRESSIBLE_EXTENSIONS.contains(&norm.as_str()) {
+            incompressible = incompressible.saturating_add(*bytes);
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    (incompressible as f64) / (total as f64)
 }
 
 /// Pure helper: check Linux ext2/btrfs inode flags (`FS_IOC_GETFLAGS`) for attributes that
@@ -1949,5 +2190,223 @@ mod tests {
             blocked_rep.candidates.is_empty(),
             "hot parent with NOCOMP veto must never descend into children"
         );
+    }
+
+    #[test]
+    fn incompressible_extension_prefilter_vetoes_fq_gz_mp4_zip_parquet() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).timestamp();
+
+        let seq_dir = base.join("genomics-reads");
+        let media_dir = base.join("videos-archive");
+        let zip_dir = base.join("zips-archive");
+        let parquet_dir = base.join("lakehouse-parquet");
+        for d in [&seq_dir, &media_dir, &zip_dir, &parquet_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(seq_dir.join("sample_R1.fq.gz"), vec![0x1fu8; 90_000]).unwrap();
+        std::fs::write(seq_dir.join("sample_R2.fq"), vec![b'A'; 5_000]).unwrap();
+        std::fs::write(seq_dir.join("meta.txt"), vec![b'x'; 5_000]).unwrap();
+        std::fs::write(media_dir.join("clip.mp4"), vec![0x42u8; 95_000]).unwrap();
+        std::fs::write(media_dir.join("notes.txt"), vec![b'n'; 5_000]).unwrap();
+        std::fs::write(zip_dir.join("bundle.zip"), vec![0x50u8; 85_000]).unwrap();
+        std::fs::write(zip_dir.join("readme.md"), vec![b'r'; 15_000]).unwrap();
+        std::fs::write(parquet_dir.join("part-0.parquet"), vec![0x77u8; 92_000]).unwrap();
+        std::fs::write(parquet_dir.join("schema.json"), vec![b's'; 8_000]).unwrap();
+        for d in [&seq_dir, &media_dir, &zip_dir, &parquet_dir] {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                set_mtime_secs(&e.path(), old_ts);
+            }
+            set_mtime_secs(d, old_ts);
+        }
+
+        let mk = |id: &str, p: &Path, exts: Vec<(&str, u64)>| RadarEntry {
+            id: id.into(),
+            zone: "share".into(),
+            path: p.to_path_buf(),
+            sanitized_name: sanitize_basename(p),
+            size_bytes: exts.iter().map(|(_, b)| *b).sum(),
+            file_count: exts.len() as u64,
+            idle_hours: 45.0 * 24.0,
+            is_git_repo: false,
+            has_worktrees: false,
+            has_cachedir_tag: false,
+            t3_state: "idle".into(),
+            t3_detail: "idle".into(),
+            markers: Vec::new(),
+            top_extensions: exts.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            is_dated_backup: false,
+            regenerable_hint_bytes: 0,
+        };
+
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-incomp-prefilter".into(),
+            created_at: now,
+            mode: Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar: RadarReport {
+                enabled: true,
+                min_size_gib: 0,
+                zones: Vec::new(),
+                entries: vec![
+                    mk("r1", &seq_dir, vec![(".gz", 90_000), (".fq", 5_000), (".txt", 5_000)]),
+                    mk("r2", &media_dir, vec![(".mp4", 95_000), (".txt", 5_000)]),
+                    mk("r3", &zip_dir, vec![(".zip", 85_000), (".md", 15_000)]),
+                    mk("r4", &parquet_dir, vec![(".parquet", 92_000), (".json", 8_000)]),
+                ],
+            },
+            provenance: Default::default(),
+        };
+
+        let policy = make_test_policy(base);
+        let rep = plan_cold_compression(&policy, &plan, 30, 0);
+        assert_eq!(rep.candidates.len(), 4);
+        for c in &rep.candidates {
+            assert!(!c.eligible, "{} should be vetoed", c.path.display());
+            assert!(
+                c.block_reasons
+                    .iter()
+                    .any(|r| r.contains("already-compressed media/archives (>80% incompressible extensions)")),
+                "missing >80% prefilter veto on {}: {:?}",
+                c.path.display(),
+                c.block_reasons
+            );
+        }
+        assert!(is_protected_vm_path(Path::new("/var/lib/libvirt/images/win11")));
+    }
+
+    #[test]
+    fn multi_level_depth_3_descent_surfaces_cold_compressible_target_past_mixed_siblings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).timestamp();
+        let hot_ts = (now - chrono::Duration::days(2)).timestamp();
+
+        // Depth 0 (cold outer dir blocked by mixed incompressible media + duckdb + NOCOW):
+        //   outer/
+        //     media_bulk/        (depth 1: 95% .mp4 -> blocked, no eligible children)
+        //     project_a/         (depth 1: cold, mixed subdirs -> descends to depth 2!)
+        //       analytics_db/    (depth 2: contains .duckdb -> blocked!)
+        //       fpga_suite/      (depth 2: mixed active + NOCOW + cold compressible -> descends to depth 3!)
+        //         active_run/    (depth 3: 2d old -> skipped!)
+        //         nocow_run/     (depth 3: NOCOW -> vetoed!)
+        //         cold_waveforms/ (depth 3: 45d old, .vcd/.log -> SURFACES ELIGIBLE!)
+        let outer = base.join("outer");
+        let media_bulk = outer.join("media_bulk");
+        let project_a = outer.join("project_a");
+        let analytics_db = project_a.join("analytics_db");
+        let fpga_suite = project_a.join("fpga_suite");
+        let active_run = fpga_suite.join("active_run");
+        let nocow_run = fpga_suite.join("nocow_run");
+        let cold_waveforms = fpga_suite.join("cold_waveforms");
+
+        for d in [
+            &media_bulk,
+            &analytics_db,
+            &active_run,
+            &nocow_run,
+            &cold_waveforms,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let log_payload = "waveform signal clk=1 val=0xdeadbeef\n".repeat(4000);
+        std::fs::write(media_bulk.join("huge.mp4"), vec![0x99u8; 2_000_000]).unwrap();
+        std::fs::write(analytics_db.join("metrics.duckdb"), vec![0u8; 100_000]).unwrap();
+        std::fs::write(active_run.join("live.log"), &log_payload).unwrap();
+        std::fs::write(nocow_run.join("sim.log"), &log_payload).unwrap();
+        std::fs::write(cold_waveforms.join("trace.vcd"), &log_payload).unwrap();
+
+        for p in [
+            media_bulk.join("huge.mp4"),
+            media_bulk.clone(),
+            analytics_db.join("metrics.duckdb"),
+            analytics_db.clone(),
+            nocow_run.join("sim.log"),
+            nocow_run.clone(),
+            cold_waveforms.join("trace.vcd"),
+            cold_waveforms.clone(),
+            project_a.clone(),
+            outer.clone(),
+        ] {
+            set_mtime_secs(&p, old_ts);
+        }
+        set_mtime_secs(&active_run.join("live.log"), hot_ts);
+        set_mtime_secs(&active_run, hot_ts);
+        set_mtime_secs(&fpga_suite, hot_ts);
+
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-depth3".into(),
+            created_at: now,
+            mode: Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar: RadarReport {
+                enabled: true,
+                min_size_gib: 0,
+                zones: Vec::new(),
+                entries: vec![RadarEntry {
+                    id: "rad_outer".into(),
+                    zone: "share".into(),
+                    path: outer.clone(),
+                    sanitized_name: sanitize_basename(&outer),
+                    size_bytes: 2_500_000,
+                    file_count: 5,
+                    idle_hours: 45.0 * 24.0, // outer reported cold, blocked by 95% .mp4 + .duckdb!
+                    is_git_repo: false,
+                    has_worktrees: false,
+                    has_cachedir_tag: false,
+                    t3_state: "idle".into(),
+                    t3_detail: "idle".into(),
+                    markers: Vec::new(),
+                    top_extensions: vec![(".mp4".into(), 2_000_000), (".vcd".into(), 148_000)],
+                    is_dated_backup: false,
+                    regenerable_hint_bytes: 0,
+                }],
+            },
+            provenance: Default::default(),
+        };
+
+        let policy = make_test_policy(base);
+        let nocow_target = nocow_run.clone();
+        let veto_hook = move |p: &Path| -> Option<String> {
+            if p == nocow_target {
+                inode_flags_disallow_compression(FS_NOCOW_FL).map(str::to_string)
+            } else {
+                None
+            }
+        };
+
+        let rep = plan_cold_compression_inner(&policy, &plan, 30, 0, Some(&veto_hook));
+        let paths: Vec<&Path> = rep.candidates.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![cold_waveforms.as_path()],
+            "depth-3 descent must surface ONLY cold_waveforms while skipping media/duckdb/active/NOCOW: {:?}",
+            rep.candidates
+        );
+        if rep.backend != "unsupported" {
+            assert!(
+                rep.candidates[0].eligible,
+                "expected depth-3 cold_waveforms eligible, got {:?}",
+                rep.candidates[0].block_reasons
+            );
+        }
     }
 }
