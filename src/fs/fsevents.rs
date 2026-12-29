@@ -1,6 +1,8 @@
 use crate::fs::DirSizeCache;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -36,6 +38,7 @@ pub struct FsChangeDelta {
     pub dirty_dirs: HashSet<PathBuf>,
     pub dirty_ancestors: HashSet<PathBuf>,
     pub must_rescan_subtrees: HashSet<PathBuf>,
+    pub untracked_subtrees: HashSet<PathBuf>,
     pub fd_write_only_mounts: Vec<PathBuf>,
     pub clean_btrfs_subvols: HashSet<PathBuf>,
     pub next_bookmark: Option<FsBookmark>,
@@ -152,10 +155,34 @@ impl FsChangeDelta {
         self.event_count = self.event_count.saturating_add(1);
     }
 
+    /// Record a subtree whose underlying volume lacks kernel FSEvents tracking (e.g. SMB/NFS
+    /// or sandboxed `/nix`). Unlike `record_must_rescan_subtree`, callers may still fall back
+    /// to standard cold `(dev, top_mtime, top_ctime)` caching rather than treating the subtree
+    /// as actively mutated.
+    pub fn record_untracked_subtree(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let norm = normalize_event_path(dir);
+        if !norm.as_os_str().is_empty() {
+            self.untracked_subtrees.insert(norm);
+        }
+    }
+
+    /// Returns `true` when `dir` lies under a volume/subtree with no kernel event coverage.
+    pub fn is_untracked_subtree(&self, dir: &Path) -> bool {
+        if self.untracked_subtrees.is_empty() {
+            return false;
+        }
+        let norm = normalize_event_path(dir);
+        norm.ancestors()
+            .any(|anc| self.untracked_subtrees.contains(anc))
+    }
+
     /// Returns `true` ONLY when kernel telemetry proves that NOTHING inside `dir`
     /// (at any depth) has changed since the last persisted bookmark.
     pub fn is_subtree_clean(&self, dir: &Path) -> bool {
-        if !self.available {
+        if !self.available || self.is_untracked_subtree(dir) {
             return false;
         }
         let norm = normalize_event_path(dir);
@@ -175,7 +202,7 @@ impl FsChangeDelta {
     /// Returns `true` ONLY when kernel telemetry proves that the immediate directory
     /// listing of `dir` itself did not change (even if a deeper subdirectory changed).
     pub fn is_dir_itself_clean(&self, dir: &Path) -> bool {
-        if !self.available {
+        if !self.available || self.is_untracked_subtree(dir) {
             return false;
         }
         let norm = normalize_event_path(dir);
@@ -964,7 +991,7 @@ mod macos {
                 ..Default::default()
             };
             for m in &untracked_mounts {
-                delta.record_must_rescan_subtree(m);
+                delta.record_untracked_subtree(m);
             }
             return delta;
         }
@@ -979,7 +1006,7 @@ mod macos {
                     ..Default::default()
                 };
                 for m in &untracked_mounts {
-                    delta.record_must_rescan_subtree(m);
+                    delta.record_untracked_subtree(m);
                 }
                 for (path, flags) in batches {
                     if (flags

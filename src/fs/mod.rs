@@ -894,7 +894,7 @@ pub fn measure_directory_cached_with_delta(
     ttl_secs: i64,
     delta: Option<&fsevents::FsChangeDelta>,
 ) -> Result<DirStats> {
-    let active_delta = delta.filter(|d| d.available);
+    let active_delta = delta.filter(|d| d.available && !d.is_untracked_subtree(path));
 
     // Zero-syscall O(1) fast path: kernel proves neither `path`'s subtree nor its immediate
     // parent entry changed since the last scan, and SQLite holds a fresh row on `expected_dev`.
