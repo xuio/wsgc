@@ -423,7 +423,7 @@ pub fn collect_with_index_in_home(
             && group.parsed.is_shard_ext
             && primary.size >= stale_shard_min_bytes
             && idle_secs >= stale_shard_idle_secs
-            && is_stale_shard_location(&primary.path, &primary.file_name)
+            && is_stale_shard_location(&primary.path, &primary.file_name, &scan_roots)
         {
             stale_shards += 1;
             let idle_days = idle_secs.max(0) / 86_400;
@@ -537,8 +537,10 @@ fn find_matching_sibling_dir(parsed: &ParsedArchive, sibling_dirs: &[String]) ->
 }
 
 /// Returns `true` when `path`/`file_name` matches a work/CI/staging shard location
-/// or explicit shard basename (`setup.iso`, `shard-*.tar*`).
-fn is_stale_shard_location(path: &Path, file_name: &str) -> bool {
+/// (checked strictly within the relative path below the matching scan root so system
+/// mount prefixes like `/build` or `/work` never cause false positives) or explicit
+/// shard basename (`setup.iso`, `shard-*.tar*`).
+fn is_stale_shard_location(path: &Path, file_name: &str, scan_roots: &[PathBuf]) -> bool {
     let lower_name = file_name.to_ascii_lowercase();
     if lower_name == "setup.iso" {
         return true;
@@ -551,7 +553,15 @@ fn is_stale_shard_location(path: &Path, file_name: &str) -> bool {
         return true;
     }
 
-    if let Some(parent) = path.parent() {
+    // Strip the longest matching scan_root prefix so ancestor components above the
+    // scan root (e.g. `/build` in a Nix sandbox or a `/work` mount point) are ignored.
+    let rel_path = scan_roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok())
+        .min_by_key(|rel| rel.components().count())
+        .unwrap_or(path);
+
+    if let Some(parent) = rel_path.parent() {
         for comp in parent.components() {
             let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
             if STALE_SHARD_DIR_TOKENS.iter().any(|&tok| {
@@ -838,5 +848,24 @@ mod tests {
                 .iter()
                 .any(|i| i.label.contains("unmatched") || i.label.contains("family-backup"))
         );
+
+        // Regression test: ancestor components ABOVE the scan root (such as `/build` in a Nix
+        // sandbox or `/work` mount prefix) must NOT trigger `stale_archive_shard`.
+        let root_under_build = PathBuf::from("/build/sandbox/share");
+        let personal_under_build = root_under_build.join("about/docs/family-backup.tar");
+        assert!(
+            !is_stale_shard_location(
+                &personal_under_build,
+                "family-backup.tar",
+                std::slice::from_ref(&root_under_build)
+            ),
+            "ancestor /build above scan root must not classify personal archive as stale shard"
+        );
+        let work_under_build = root_under_build.join("corpus-work/tars/out-ax.tar");
+        assert!(is_stale_shard_location(
+            &work_under_build,
+            "out-ax.tar",
+            std::slice::from_ref(&root_under_build)
+        ));
     }
 }
