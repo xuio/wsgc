@@ -285,8 +285,33 @@ fn check_timing_lease(cfg: &ExternalQueueConfig) -> bool {
     if !out.status.success() {
         return false;
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    // fsq prints "no lease" when idle; any active timing line without "no lease" counts as active.
-    text.lines()
-        .any(|l| l.contains("timing") && l.contains("lease") && !l.contains("no lease"))
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_fsq_timing_lease(&text)
+}
+
+pub fn parse_fsq_timing_lease(status_output: &str) -> bool {
+    // fsq prints a line starting with `timing (` and includes "no lease" when idle.
+    status_output
+        .lines()
+        .map(|l| l.trim_start().to_ascii_lowercase())
+        .any(|l| l.starts_with("timing (") && !l.contains("no lease"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fsq_timing_lease;
+
+    #[test]
+    fn fsq_timing_lease_parser_ignores_header_and_detects_active_lease() {
+        let idle = "\
+timing (mmm): open until 08:00; share 0/60 min in the last hour; no lease; last: job 21748 ended
+queued id needs slots wait prio rank name / reason (rank T<n>: n-th in the timing-lease queue)
+";
+        assert!(!parse_fsq_timing_lease(idle));
+
+        let active = "\
+timing (mmm): open until 08:00; share 12/60 min; lease held by job 22199 (remaining 4m)
+";
+        assert!(parse_fsq_timing_lease(active));
+    }
 }
