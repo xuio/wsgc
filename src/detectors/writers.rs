@@ -341,14 +341,19 @@ fn pick_best_write_target(node: &ProcNode) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn collect_user_processes() -> HashMap<u32, ProcNode> {
+    use jwalk::rayon::prelude::*;
     use std::os::unix::fs::MetadataExt;
+
     let my_uid = unsafe { libc::geteuid() };
     let my_pid = std::process::id();
-    let mut map = HashMap::new();
 
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return map;
+        return HashMap::new();
     };
+
+    // Filter by UID BEFORE opening `/proc/<pid>/{stat,cmdline,cwd,io}` (root PIDs
+    // return EACCES on `/proc/<pid>/io` anyway).
+    let mut user_pids: Vec<(u32, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
@@ -364,12 +369,12 @@ fn collect_user_processes() -> HashMap<u32, ProcNode> {
         if meta.uid() != my_uid {
             continue;
         }
-        let Ok(stat_raw) = std::fs::read_to_string(pdir.join("stat")) else {
-            continue;
-        };
-        let Some((comm, ppid)) = parse_linux_proc_stat(&stat_raw) else {
-            continue;
-        };
+        user_pids.push((pid, pdir));
+    }
+
+    let read_node = |(pid, pdir): &(u32, PathBuf)| -> Option<ProcNode> {
+        let stat_raw = std::fs::read_to_string(pdir.join("stat")).ok()?;
+        let (comm, ppid) = parse_linux_proc_stat(&stat_raw)?;
         let args = std::fs::read(pdir.join("cmdline"))
             .map(|bytes| {
                 let s = bytes
@@ -385,21 +390,24 @@ fn collect_user_processes() -> HashMap<u32, ProcNode> {
             .and_then(|s| parse_linux_proc_io_write_bytes(&s))
             .unwrap_or(0);
 
-        map.insert(
-            pid,
-            ProcNode {
-                pid,
-                ppid,
-                comm,
-                args,
-                cwd,
-                write_bytes,
-                open_paths: Vec::new(),
-            },
-        );
-    }
+        Some(ProcNode {
+            pid: *pid,
+            ppid,
+            comm,
+            args,
+            cwd,
+            write_bytes,
+            open_paths: Vec::new(),
+        })
+    };
 
-    map
+    let nodes: Vec<ProcNode> = if user_pids.len() > 16 {
+        user_pids.par_iter().filter_map(read_node).collect()
+    } else {
+        user_pids.iter().filter_map(read_node).collect()
+    };
+
+    nodes.into_iter().map(|n| (n.pid, n)).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -426,7 +434,287 @@ fn enrich_heavy_writers(procs: &mut HashMap<u32, ProcNode>, heavy_pids: &[u32]) 
 }
 
 #[cfg(target_os = "macos")]
+mod macos_writers {
+    use super::ProcNode;
+    use jwalk::rayon::prelude::*;
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_int, c_void};
+    use std::mem::{offset_of, size_of};
+    use std::path::Path;
+    use std::ptr;
+
+    // Darwin `<sys/proc_info.h>` constants (verified against macOS SDK).
+    const PROC_UID_ONLY: u32 = 4;
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const MAXCOMLEN: usize = 16;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: libc::uid_t,
+        pbi_gid: libc::gid_t,
+        pbi_ruid: libc::uid_t,
+        pbi_rgid: libc::gid_t,
+        pbi_svuid: libc::uid_t,
+        pbi_svgid: libc::gid_t,
+        rfu_1: u32,
+        pbi_comm: [c_char; MAXCOMLEN],
+        pbi_name: [c_char; 2 * MAXCOMLEN],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    const _: () = assert!(size_of::<ProcBsdInfo>() == 136);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_ppid) == 16);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_comm) == 48);
+    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_name) == 64);
+
+    unsafe extern "C" {
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    fn c_char_buf_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn list_uid_pids(uid: libc::uid_t) -> Option<Vec<libc::pid_t>> {
+        let est_bytes = unsafe { proc_listpids(PROC_UID_ONLY, uid, ptr::null_mut(), 0) };
+        if est_bytes <= 0 {
+            return None;
+        }
+        let est_count = (est_bytes as usize) / size_of::<libc::pid_t>();
+        let mut pids = vec![0 as libc::pid_t; est_count.saturating_add(64)];
+        let got_bytes = unsafe {
+            proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast::<c_void>(),
+                (pids.len() * size_of::<libc::pid_t>()) as c_int,
+            )
+        };
+        if got_bytes <= 0 {
+            return None;
+        }
+        let got_count = ((got_bytes as usize) / size_of::<libc::pid_t>()).min(pids.len());
+        pids.truncate(got_count);
+        pids.retain(|&p| p > 0);
+        Some(pids)
+    }
+
+    pub(super) fn pid_bytes_written(pid: u32) -> Option<u64> {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            Some(info.ri_diskio_byteswritten)
+        } else {
+            None
+        }
+    }
+
+    /// Decode a Darwin `KERN_PROCARGS2` buffer into a space-delimited argument string
+    /// (capped at 512 chars).
+    pub(super) fn parse_procargs2(buf: &[u8]) -> String {
+        if buf.len() < 4 {
+            return String::new();
+        }
+        let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if argc <= 0 {
+            return String::new();
+        }
+        // Skip exec_path up to its trailing NUL, then skip NUL padding before argv[0].
+        let mut idx = 4;
+        while idx < buf.len() && buf[idx] != 0 {
+            idx += 1;
+        }
+        while idx < buf.len() && buf[idx] == 0 {
+            idx += 1;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut total_chars = 0usize;
+        for _ in 0..argc.min(64) {
+            if idx >= buf.len() {
+                break;
+            }
+            let start = idx;
+            while idx < buf.len() && buf[idx] != 0 {
+                idx += 1;
+            }
+            if idx > start {
+                let tok = String::from_utf8_lossy(&buf[start..idx]).into_owned();
+                total_chars = total_chars.saturating_add(tok.chars().count() + 1);
+                parts.push(tok);
+                if total_chars >= 512 {
+                    break;
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+        parts.join(" ").chars().take(512).collect()
+    }
+
+    /// Read a user process's command line via `KERN_PROCARGS2` (with `proc_pidpath` fallback),
+    /// called lazily ONLY for heavy writers and their ancestor chain.
+    pub(super) fn pid_args(pid: u32) -> String {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && size > 4 {
+            let cap = size.min(64 * 1024);
+            let mut buf = vec![0u8; cap];
+            let mut out_len = cap;
+            let rc2 = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    &mut out_len,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc2 == 0 && out_len > 4 {
+                let parsed = parse_procargs2(&buf[..out_len.min(buf.len())]);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+
+        let mut path_buf = [0u8; 4096];
+        let n = unsafe {
+            proc_pidpath(
+                pid as c_int,
+                path_buf.as_mut_ptr().cast::<c_void>(),
+                path_buf.len() as u32,
+            )
+        };
+        if n > 0 {
+            let len = (n as usize).min(path_buf.len());
+            let nul = path_buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+            return String::from_utf8_lossy(&path_buf[..nul])
+                .chars()
+                .take(512)
+                .collect();
+        }
+        String::new()
+    }
+
+    fn inspect_uid_pid(pid: libc::pid_t) -> Option<ProcNode> {
+        let mut bsd: ProcBsdInfo = unsafe { std::mem::zeroed() };
+        let bsd_size = size_of::<ProcBsdInfo>() as c_int;
+        let br = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd as *mut ProcBsdInfo).cast::<c_void>(),
+                bsd_size,
+            )
+        };
+        if br < bsd_size {
+            return None;
+        }
+        let name = c_char_buf_to_string(&bsd.pbi_name);
+        let raw_comm = if !name.is_empty() {
+            name
+        } else {
+            let c = c_char_buf_to_string(&bsd.pbi_comm);
+            if c.is_empty() {
+                String::from("process")
+            } else {
+                c
+            }
+        };
+        let comm = Path::new(&raw_comm)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(raw_comm);
+        let pid_u32 = pid as u32;
+        let write_bytes = pid_bytes_written(pid_u32).unwrap_or(0);
+
+        Some(ProcNode {
+            pid: pid_u32,
+            ppid: bsd.pbi_ppid,
+            comm,
+            args: String::new(),
+            cwd: None,
+            write_bytes,
+            open_paths: Vec::new(),
+        })
+    }
+
+    /// Zero-subprocess UID-filtered macOS process I/O sampler using
+    /// `proc_listpids(PROC_UID_ONLY, my_uid)` + `PROC_PIDTBSDINFO` + `proc_pid_rusage`.
+    pub(super) fn collect_user_processes_libproc() -> Option<HashMap<u32, ProcNode>> {
+        let my_uid = unsafe { libc::geteuid() };
+        let my_pid = std::process::id() as libc::pid_t;
+        let mut pids = list_uid_pids(my_uid)?;
+        pids.retain(|&p| p != my_pid);
+
+        let nodes: Vec<ProcNode> = if pids.len() > 24 {
+            pids.par_iter()
+                .copied()
+                .filter_map(inspect_uid_pid)
+                .collect()
+        } else {
+            pids.iter().copied().filter_map(inspect_uid_pid).collect()
+        };
+
+        Some(nodes.into_iter().map(|n| (n.pid, n)).collect())
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn collect_user_processes() -> HashMap<u32, ProcNode> {
+    if let Some(map) = macos_writers::collect_user_processes_libproc() {
+        return map;
+    }
+
     let my_uid = unsafe { libc::geteuid() };
     let my_pid = std::process::id();
     let mut map = HashMap::new();
@@ -472,7 +760,7 @@ fn collect_user_processes() -> HashMap<u32, ProcNode> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| comm_raw.to_string());
         let args: String = parts.collect::<Vec<_>>().join(" ").chars().take(512).collect();
-        let write_bytes = darwin_pid_bytes_written(pid).unwrap_or(0);
+        let write_bytes = macos_writers::pid_bytes_written(pid).unwrap_or(0);
 
         map.insert(
             pid,
@@ -492,29 +780,13 @@ fn collect_user_processes() -> HashMap<u32, ProcNode> {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_pid_bytes_written(pid: u32) -> Option<u64> {
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            pid as libc::c_int,
-            libc::RUSAGE_INFO_V2,
-            (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
-        )
-    };
-    if rc == 0 {
-        Some(info.ri_diskio_byteswritten)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn enrich_heavy_writers(procs: &mut HashMap<u32, ProcNode>, heavy_pids: &[u32]) {
-    // Collect heavy PIDs plus their direct ancestor PIDs so we also resolve ancestor agent CWDs.
+    // Collect heavy PIDs plus their ancestor PIDs (matching `trace_pid_to_agent`'s 16-deep walk)
+    // so we resolve ancestor agent args, CWDs, and open paths lazily.
     let mut target_pids: HashSet<u32> = HashSet::new();
     for &p in heavy_pids {
         let mut cur = p;
-        for _ in 0..8 {
+        for _ in 0..16 {
             if cur <= 1 || !target_pids.insert(cur) {
                 break;
             }
@@ -527,6 +799,16 @@ fn enrich_heavy_writers(procs: &mut HashMap<u32, ProcNode>, heavy_pids: &[u32]) 
     if target_pids.is_empty() {
         return;
     }
+
+    // Lazily populate `args` via `KERN_PROCARGS2` / `proc_pidpath` for traced targets.
+    for &pid in &target_pids {
+        if let Some(node) = procs.get_mut(&pid)
+            && node.args.is_empty()
+        {
+            node.args = macos_writers::pid_args(pid);
+        }
+    }
+
     let pid_list = target_pids
         .iter()
         .take(32)
@@ -657,5 +939,26 @@ mod tests {
         assert_eq!(traced.agent, "claude_code");
         assert_eq!(traced.root_pid, 100);
         assert_eq!(traced.ancestor_chain, vec!["sim_runner", "zsh", "claude"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uid_filtered_libproc_writers_and_procargs2_parser() {
+        // Synthetic KERN_PROCARGS2 buffer: argc=2, exec_path="/usr/bin/claude", argv=["claude", "--flag"]
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_ne_bytes());
+        raw.extend_from_slice(b"/usr/bin/claude\0\0\0");
+        raw.extend_from_slice(b"claude\0--flag\0HOME=/tmp\0");
+        assert_eq!(macos_writers::parse_procargs2(&raw), "claude --flag");
+
+        // Live UID-filtered libproc sampler must succeed and skip PID 1 (root launchd).
+        let procs = macos_writers::collect_user_processes_libproc()
+            .expect("native UID-filtered libproc writer sampler must succeed");
+        assert!(!procs.is_empty());
+        assert!(!procs.contains_key(&1));
+
+        // Live procargs2 on our own process must return non-empty args.
+        let own_args = macos_writers::pid_args(std::process::id());
+        assert!(!own_args.is_empty());
     }
 }

@@ -89,6 +89,8 @@ pub struct CollectorsConfig {
     pub system_junk: SystemJunkCollectorConfig,
     #[serde(default)]
     pub fs_health: FsHealthCollectorConfig,
+    #[serde(default)]
+    pub ai_sessions: AiSessionsCollectorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +306,15 @@ fn default_package_cache_targets() -> Vec<String> {
         "cargo_cache".into(),
         "shipit_updaters".into(),
         "xdg_cache_untracked".into(),
+        "rustup_cache".into(),
+        "gradle_maven".into(),
+        "conda_mamba".into(),
+        "bun_yarn_deno".into(),
+        "cocoapods".into(),
+        "coredevice".into(),
+        "xcode_caches".into(),
+        "macos_library_caches_untracked".into(),
+        "homebrew_old_versions".into(),
     ]
 }
 
@@ -415,6 +426,51 @@ impl Default for SystemJunkCollectorConfig {
 }
 
 fn default_system_junk_min_mib() -> u64 {
+    256
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSessionsCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_ai_sessions_min_mib")]
+    pub min_size_mib: u64,
+    #[serde(default = "default_collector_cache_idle_hours")]
+    pub idle_hours: u64,
+    #[serde(default = "default_true")]
+    pub scan_claude: bool,
+    #[serde(default = "default_true")]
+    pub scan_codex: bool,
+    #[serde(default = "default_true")]
+    pub scan_t3: bool,
+    #[serde(default = "default_true")]
+    pub scan_antigravity: bool,
+    #[serde(default = "default_true")]
+    pub scan_cursor: bool,
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+impl Default for AiSessionsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            min_size_mib: default_ai_sessions_min_mib(),
+            idle_hours: default_collector_cache_idle_hours(),
+            scan_claude: true,
+            scan_codex: true,
+            scan_t3: true,
+            scan_antigravity: true,
+            scan_cursor: true,
+            extra_dirs: Vec::new(),
+        }
+    }
+}
+
+fn default_ai_sessions_min_mib() -> u64 {
     256
 }
 
@@ -894,6 +950,9 @@ impl Policy {
             *p = expand_tilde(p);
         }
         for d in &mut self.collectors.dedup.dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.ai_sessions.extra_dirs {
             *d = expand_tilde(d);
         }
         for z in &mut self.radar.zones {

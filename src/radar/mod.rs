@@ -32,6 +32,21 @@ const PERSONAL_EXCLUDES: &[&str] = &[
     ".cache",
 ];
 
+/// Immediate child directory names inspected (best-effort via `DirSizeCache`) for
+/// `RadarEntry::regenerable_hint_bytes` on already-discovered `>= min_bytes` entries.
+const RADAR_REGENERABLE_CHILDREN: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".build",
+    "build",
+    ".next",
+    ".gradle",
+    "zig-out",
+    ".zig-cache",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadarEntry {
     pub id: String,
@@ -48,6 +63,10 @@ pub struct RadarEntry {
     pub t3_detail: String,
     pub markers: Vec<String>,
     pub top_extensions: Vec<(String, u64)>,
+    #[serde(default)]
+    pub is_dated_backup: bool,
+    #[serde(default)]
+    pub regenerable_hint_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,7 +221,7 @@ pub fn scan_radar_with_delta(
         });
 
         let excludes = build_zone_excludes(&zone.exclude);
-        let depth = zone.max_depth.clamp(1, 2);
+        let depth = zone.max_depth.clamp(1, 3);
 
         let mut zone_candidates: Vec<PathBuf> = Vec::new();
         collect_zone_dirs(
@@ -258,6 +277,31 @@ pub fn scan_radar_with_delta(
             || dir.join(".worktrees").is_dir()
             || dir.join(".claude/worktrees").is_dir();
         let has_cachedir_tag = dir.join("CACHEDIR.TAG").is_file();
+        let is_dated_backup = is_dated_backup_dir(dir);
+
+        let expected_dev = meta.dev();
+        let mut regenerable_hint_bytes = 0u64;
+        for child_name in RADAR_REGENERABLE_CHILDREN {
+            let child = dir.join(child_name);
+            if let Ok(cmeta) = std::fs::symlink_metadata(&child)
+                && cmeta.is_dir()
+                && !cmeta.file_type().is_symlink()
+                && cmeta.dev() == expected_dev
+                && !is_hard_denied_path(&child)
+                && let Ok(cstats) = measure_directory_cached_with_delta(
+                    dir_cache,
+                    &child,
+                    expected_dev,
+                    now_ts,
+                    RADAR_DIR_CACHE_STABLE_SECS,
+                    RADAR_DIR_CACHE_TTL_SECS,
+                    delta,
+                )
+            {
+                regenerable_hint_bytes = regenerable_hint_bytes.saturating_add(cstats.total_bytes);
+            }
+        }
+        regenerable_hint_bytes = regenerable_hint_bytes.min(stats.total_bytes);
 
         Some((
             *summary_idx,
@@ -276,6 +320,8 @@ pub fn scan_radar_with_delta(
                 t3_detail: tv.reason,
                 markers,
                 top_extensions: exts,
+                is_dated_backup,
+                regenerable_hint_bytes,
             },
         ))
     };
@@ -387,11 +433,20 @@ fn collect_zone_dirs(
             continue;
         }
         if cur_depth < target_depth && !known_paths.iter().any(|k| k.starts_with(&p)) {
-            // If this dir has subdirectories and we want depth 2 (e.g. /srv/share/<proj>/<subproj>), descend.
+            // If this dir has non-excluded subdirectories and we want depth 2/3
+            // (e.g. /srv/share/<proj>/<subproj>/<run>), descend.
             let mut sub_found = false;
             if let Ok(sub_rd) = std::fs::read_dir(&p) {
                 for s in sub_rd.flatten() {
-                    if let Ok(sm) = std::fs::symlink_metadata(s.path())
+                    let sp = s.path();
+                    let sname = s.file_name().to_string_lossy().into_owned();
+                    if PERSONAL_EXCLUDES.contains(&sname.as_str())
+                        || excludes.is_match(&sname)
+                        || is_hard_denied_path(&sp)
+                    {
+                        continue;
+                    }
+                    if let Ok(sm) = std::fs::symlink_metadata(&sp)
                         && sm.is_dir()
                         && !sm.file_type().is_symlink()
                     {
@@ -421,6 +476,31 @@ fn collect_zone_dirs(
         }
         out.push(p);
     }
+}
+
+fn matches_backup_marker(lower: &str, marker: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(marker) {
+        let after = start + rel + marker.len();
+        if after == lower.len() || !lower.as_bytes()[after].is_ascii_alphabetic() {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
+/// Returns true if a directory basename matches common dated/suffixed backup patterns
+/// (`.backup-`, `.bak`, `_bak`, `-bak`, `.old`, `-old`, `_old`, case-insensitive).
+fn is_dated_backup_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        ".backup", "-backup", "_backup", ".bak", "_bak", "-bak", ".old", "-old", "_old",
+    ];
+    MARKERS.iter().any(|m| matches_backup_marker(&lower, m))
 }
 
 fn build_zone_excludes(extra: &[String]) -> GlobSet {
@@ -461,6 +541,8 @@ mod tests {
             t3_detail: String::new(),
             markers: Vec::new(),
             top_extensions: Vec::new(),
+            is_dated_backup: false,
+            regenerable_hint_bytes: 0,
         }
     }
 
@@ -607,5 +689,102 @@ mod tests {
             (1, 3),
             "2h-idle dir must hit 1h radar cache while 5m-idle dir must miss"
         );
+    }
+
+    #[test]
+    fn radar_supports_max_depth_3_dated_backups_and_regenerable_hint_bytes() {
+        use crate::config::{Mode, Policy, QuarantineConfig, RadarZoneConfig, T3Config};
+        use tempfile::TempDir;
+
+        // Direct unit check on dated-backup name matching (case-insensitive, no false positives).
+        assert!(is_dated_backup_dir(Path::new(
+            "/srv/share/SMIP-1P-Debug.backup-2026-12-23"
+        )));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/corpus.BAK")));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/exp_bak")));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/exp-bak-2025")));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/run.OLD")));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/run-old-01")));
+        assert!(is_dated_backup_dir(Path::new("/srv/share/run_old")));
+        assert!(!is_dated_backup_dir(Path::new("/srv/share/my-folder")));
+        assert!(!is_dated_backup_dir(Path::new("/srv/share/my-older-repo")));
+        assert!(!is_dated_backup_dir(Path::new("/srv/share/my-bakery")));
+
+        let tmp = TempDir::new().unwrap();
+        let share_zone = tmp.path().join("share");
+        let run_backup = share_zone.join("papercut/corpus-work/SMIP-1P-Debug.backup-2026-12-23");
+        let run_build = share_zone.join("papercut/corpus-work/exp-run-02");
+        std::fs::create_dir_all(&run_backup).unwrap();
+        std::fs::create_dir_all(run_build.join("target")).unwrap();
+        std::fs::create_dir_all(run_build.join("node_modules")).unwrap();
+        std::fs::create_dir_all(run_build.join("src")).unwrap();
+
+        std::fs::write(run_backup.join("dump.bin"), vec![1u8; 80 * 1024]).unwrap();
+        std::fs::write(run_build.join("target/out.o"), vec![2u8; 40 * 1024]).unwrap();
+        std::fs::write(run_build.join("node_modules/pkg.js"), vec![3u8; 25 * 1024]).unwrap();
+        std::fs::write(run_build.join("src/main.rs"), vec![4u8; 10 * 1024]).unwrap();
+
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig {
+                dir_name: ".wsgc-quarantine".into(),
+                grace_hours: 168,
+                max_bytes_per_run: 1024 * 1024 * 1024,
+            },
+            volumes: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: RadarConfig {
+                enabled: true,
+                min_size_gib: 0,
+                zones: vec![RadarZoneConfig {
+                    name: "share".into(),
+                    path: share_zone,
+                    max_depth: 3,
+                    exclude: Vec::new(),
+                }],
+            },
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let cache = DirSizeCache::open(&policy.state_dir).unwrap();
+        let t3 = T3Snapshot::disabled();
+        let report = scan_radar_with_cache(&policy, Utc::now(), &t3, &[], Some(&cache));
+        assert_eq!(
+            report.entries.len(),
+            2,
+            "max_depth=3 must surface individual depth-3 runs: {:?}",
+            report.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        let backup_entry = report
+            .entries
+            .iter()
+            .find(|e| e.path == run_backup)
+            .expect("depth-3 backup run must be discovered");
+        assert!(backup_entry.is_dated_backup);
+        assert_eq!(backup_entry.regenerable_hint_bytes, 0);
+
+        let build_entry = report
+            .entries
+            .iter()
+            .find(|e| e.path == run_build)
+            .expect("depth-3 build run must be discovered");
+        assert!(!build_entry.is_dated_backup);
+        assert!(
+            build_entry.regenerable_hint_bytes >= (40 + 25) * 1024,
+            "expected regenerable_hint_bytes >= 65 KiB (target + node_modules), got {}",
+            build_entry.regenerable_hint_bytes
+        );
+        assert!(build_entry.regenerable_hint_bytes < build_entry.size_bytes);
     }
 }

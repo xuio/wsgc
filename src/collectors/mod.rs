@@ -1,3 +1,4 @@
+pub mod ai_sessions;
 pub mod containers;
 pub mod dedup;
 pub mod fs_health;
@@ -261,9 +262,22 @@ pub fn collect_all_with_profile_and_delta(
                 )
             })
         });
+        let h_ai = (run_cold && policy.collectors.ai_sessions.enabled).then(|| {
+            s.spawn(|| {
+                let mut local_id = 1usize;
+                ai_sessions::collect_with_delta(
+                    &policy.collectors.ai_sessions,
+                    now,
+                    proc_snap,
+                    dir_cache,
+                    active_delta,
+                    &mut local_id,
+                )
+            })
+        });
 
-        let mut out = Vec::with_capacity(9);
-        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 9] = [
+        let mut out = Vec::with_capacity(10);
+        let handles: [(&str, Option<std::thread::ScopedJoinHandle<'_, CollectorReport>>); 10] = [
             ("nix_store", h_nix),
             ("containers", h_containers),
             ("xcode_simulators", h_xcode),
@@ -273,6 +287,7 @@ pub fn collect_all_with_profile_and_delta(
             ("dedup", h_dedup),
             ("system_junk", h_junk),
             ("fs_health", h_fs_health),
+            ("ai_sessions", h_ai),
         ];
 
         for (name, handle) in handles {

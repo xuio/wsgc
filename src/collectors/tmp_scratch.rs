@@ -47,6 +47,12 @@ const TMP_CACHE_LARGE_REVERIFY_IDLE_SECS: i64 = 24 * 3_600;
 /// Prune stale cache rows older than 7 days.
 const TMP_CACHE_PRUNE_SECS: i64 = 7 * 86_400;
 
+/// Key inside `tmp_meta` tracking the last time `TmpDirCache::prune_stale` ran.
+const TMP_META_LAST_PRUNE_KEY: &str = "last_prune_at";
+
+/// Minimum interval (1 hour) between `TmpDirCache` stale-row prune write transactions.
+const TMP_CACHE_PRUNE_INTERVAL_SECS: i64 = 3_600;
+
 /// Maximum cache TTL (6 hours) for kernel-clean whole-root snapshots in `tmp_root_snapshots`.
 const TMP_ROOT_SNAPSHOT_TTL_SECS: i64 = 6 * 3_600;
 
@@ -90,6 +96,8 @@ struct TmpRootSnapshotRow {
     tiny_idle_count: usize,
     tiny_idle_bytes: u64,
     items_json: String,
+    top_mtime: i64,
+    top_ctime: i64,
 }
 
 struct TmpRootSnapshotUpsert {
@@ -100,6 +108,8 @@ struct TmpRootSnapshotUpsert {
     tiny_idle_count: usize,
     tiny_idle_bytes: u64,
     items_json: String,
+    top_mtime: i64,
+    top_ctime: i64,
 }
 
 struct NonEmptyDirCand {
@@ -142,17 +152,51 @@ impl TmpDirCache {
                  cached_at INTEGER NOT NULL,
                  tiny_idle_count INTEGER NOT NULL,
                  tiny_idle_bytes INTEGER NOT NULL,
-                 items_json TEXT NOT NULL
+                 items_json TEXT NOT NULL,
+                 top_mtime INTEGER NOT NULL DEFAULT 0,
+                 top_ctime INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS tmp_meta (
+                 k TEXT PRIMARY KEY,
+                 v INTEGER NOT NULL
              );",
         )
         .ok()?;
+        // Safe idempotent migration for pre-existing `tmp_cache.sqlite` databases.
+        let mut has_top_mtime = false;
+        let mut has_top_ctime = false;
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(tmp_root_snapshots)")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+        {
+            for col in rows.flatten() {
+                if col == "top_mtime" {
+                    has_top_mtime = true;
+                } else if col == "top_ctime" {
+                    has_top_ctime = true;
+                }
+            }
+        }
+        if !has_top_mtime {
+            conn.execute(
+                "ALTER TABLE tmp_root_snapshots ADD COLUMN top_mtime INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .ok()?;
+        }
+        if !has_top_ctime {
+            conn.execute(
+                "ALTER TABLE tmp_root_snapshots ADD COLUMN top_ctime INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .ok()?;
+        }
         Some(Self { conn })
     }
 
     fn get_root_snapshot(&self, root_path: &str) -> Option<TmpRootSnapshotRow> {
         self.conn
             .query_row(
-                "SELECT dev, min_bytes, idle_hours, cached_at, tiny_idle_count, tiny_idle_bytes, items_json
+                "SELECT dev, min_bytes, idle_hours, cached_at, tiny_idle_count, tiny_idle_bytes, items_json, top_mtime, top_ctime
                  FROM tmp_root_snapshots
                  WHERE root_path = ?1",
                 params![root_path],
@@ -165,6 +209,8 @@ impl TmpDirCache {
                         tiny_idle_count: r.get::<_, i64>(4)?.max(0) as usize,
                         tiny_idle_bytes: r.get::<_, i64>(5)?.max(0) as u64,
                         items_json: r.get(6)?,
+                        top_mtime: r.get(7)?,
+                        top_ctime: r.get(8)?,
                     })
                 },
             )
@@ -212,26 +258,66 @@ impl TmpDirCache {
         map
     }
 
-    /// Batch-upsert all newly measured dirs and root snapshots, and prune rows older than 7 days
-    /// in ONE single `BEGIN IMMEDIATE ... COMMIT` transaction.
+    fn should_prune(&self, now_ts: i64) -> bool {
+        let last_prune: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT v FROM tmp_meta WHERE k = ?1",
+                params![TMP_META_LAST_PRUNE_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        !matches!(
+            last_prune,
+            Some(ts) if ts > 0 && now_ts.saturating_sub(ts) < TMP_CACHE_PRUNE_INTERVAL_SECS
+        )
+    }
+
+    /// Prune stale rows older than 7 days, throttled to once per hour via `tmp_meta`
+    /// so clean Fast Path A scans execute zero SQLite write transactions.
+    fn prune_stale(&mut self, now_ts: i64) {
+        if !self.should_prune(now_ts) {
+            return;
+        }
+        let prune_cutoff = now_ts.saturating_sub(TMP_CACHE_PRUNE_SECS);
+        let Ok(tx) = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let _ = tx.execute(
+            "DELETE FROM tmp_dir_sizes WHERE cached_at < ?1",
+            params![prune_cutoff],
+        );
+        let _ = tx.execute(
+            "DELETE FROM tmp_root_snapshots WHERE cached_at < ?1",
+            params![prune_cutoff],
+        );
+        let _ = tx.execute(
+            "INSERT INTO tmp_meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![TMP_META_LAST_PRUNE_KEY, now_ts],
+        );
+        let _ = tx.commit();
+    }
+
+    /// Batch-upsert all newly measured dirs and root snapshots, and (at most once per hour)
+    /// prune rows older than 7 days in ONE single `BEGIN IMMEDIATE ... COMMIT` transaction.
     fn upsert_batch_and_prune(
         &mut self,
         rows: &[TmpDirUpsertRow],
         root_snapshots: &[TmpRootSnapshotUpsert],
         now_ts: i64,
     ) {
-        let prune_cutoff = now_ts.saturating_sub(TMP_CACHE_PRUNE_SECS);
         if rows.is_empty() && root_snapshots.is_empty() {
-            let _ = self.conn.execute(
-                "DELETE FROM tmp_dir_sizes WHERE cached_at < ?1",
-                params![prune_cutoff],
-            );
-            let _ = self.conn.execute(
-                "DELETE FROM tmp_root_snapshots WHERE cached_at < ?1",
-                params![prune_cutoff],
-            );
+            self.prune_stale(now_ts);
             return;
         }
+        let do_prune = self.should_prune(now_ts);
+        let prune_cutoff = now_ts.saturating_sub(TMP_CACHE_PRUNE_SECS);
         let Ok(tx) = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -269,9 +355,9 @@ impl TmpDirCache {
             && let Ok(mut stmt) = tx.prepare_cached(
                 "INSERT INTO tmp_root_snapshots (
                      root_path, dev, min_bytes, idle_hours, cached_at,
-                     tiny_idle_count, tiny_idle_bytes, items_json
+                     tiny_idle_count, tiny_idle_bytes, items_json, top_mtime, top_ctime
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(root_path) DO UPDATE SET
                      dev = excluded.dev,
                      min_bytes = excluded.min_bytes,
@@ -279,7 +365,9 @@ impl TmpDirCache {
                      cached_at = excluded.cached_at,
                      tiny_idle_count = excluded.tiny_idle_count,
                      tiny_idle_bytes = excluded.tiny_idle_bytes,
-                     items_json = excluded.items_json",
+                     items_json = excluded.items_json,
+                     top_mtime = excluded.top_mtime,
+                     top_ctime = excluded.top_ctime",
             )
         {
             for snap in root_snapshots {
@@ -292,17 +380,26 @@ impl TmpDirCache {
                     snap.tiny_idle_count as i64,
                     snap.tiny_idle_bytes as i64,
                     &snap.items_json,
+                    snap.top_mtime,
+                    snap.top_ctime,
                 ]);
             }
         }
-        let _ = tx.execute(
-            "DELETE FROM tmp_dir_sizes WHERE cached_at < ?1",
-            params![prune_cutoff],
-        );
-        let _ = tx.execute(
-            "DELETE FROM tmp_root_snapshots WHERE cached_at < ?1",
-            params![prune_cutoff],
-        );
+        if do_prune {
+            let _ = tx.execute(
+                "DELETE FROM tmp_dir_sizes WHERE cached_at < ?1",
+                params![prune_cutoff],
+            );
+            let _ = tx.execute(
+                "DELETE FROM tmp_root_snapshots WHERE cached_at < ?1",
+                params![prune_cutoff],
+            );
+            let _ = tx.execute(
+                "INSERT INTO tmp_meta (k, v) VALUES (?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![TMP_META_LAST_PRUNE_KEY, now_ts],
+            );
+        }
         let _ = tx.commit();
     }
 }
@@ -721,12 +818,25 @@ fn collect_inner(
 
         // Fast path A: entire temp root clean according to kernel event stream -> skip
         // enumerating potentially 200k+ entries and re-evaluate ONLY the cached large items!
-        if let Some(clean_fn) = is_subtree_clean
-            && clean_fn(&resolved_dir)
+        // Also hits on Linux Btrfs `fd_write_only` mounts (where fanotify proves zero writes
+        // anywhere in the subtree) IF AND ONLY IF `(top_mtime, top_ctime)` match `dir_meta`
+        // (proving zero top-level additions, deletions, or renames).
+        let fast_path_a_direct = is_subtree_clean.is_some_and(|clean_fn| clean_fn(&resolved_dir));
+        let fast_path_a_meta_checked = !fast_path_a_direct
+            && delta.is_some_and(|d| {
+                d.available
+                    && d.is_subtree_clean(&resolved_dir)
+                    && d.requires_meta_check_for(&resolved_dir)
+            });
+        if (fast_path_a_direct || fast_path_a_meta_checked)
             && let Some(ref cache) = tmp_cache
             && let Some(root_key) = resolved_dir.to_str()
             && let Some(snap) = cache.get_root_snapshot(root_key)
             && is_tmp_root_snapshot_hit(&snap, expected_dev, min_bytes, cfg.idle_hours, now_ts)
+            && (!fast_path_a_meta_checked
+                || (snap.top_mtime != 0
+                    && snap.top_mtime == dir_meta.mtime()
+                    && snap.top_ctime == dir_meta.ctime()))
             && let Ok(cached_items) = serde_json::from_str::<Vec<CachedTmpRootItem>>(&snap.items_json)
         {
             scanned_dirs += 1;
@@ -920,6 +1030,8 @@ fn collect_inner(
                         tiny_idle_count: snap.tiny_idle_count,
                         tiny_idle_bytes: snap.tiny_idle_bytes,
                         items_json,
+                        top_mtime: dir_meta.mtime(),
+                        top_ctime: dir_meta.ctime(),
                     });
                 }
 
@@ -1308,6 +1420,8 @@ fn collect_inner(
                 tiny_idle_count,
                 tiny_idle_bytes,
                 items_json,
+                top_mtime: dir_meta.mtime(),
+                top_ctime: dir_meta.ctime(),
             });
         }
 
@@ -1705,6 +1819,189 @@ mod tests {
         assert_eq!(
             rep4.items[0].path.as_deref(),
             Some(canon_existing_big.as_path())
+        );
+    }
+
+    #[test]
+    fn tmp_scratch_fd_write_only_fast_path_a_verifies_top_mtime_ctime_and_throttles_prune() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("var_tmp");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let big_a = scratch.join("artifact_a.bin");
+        let big_b = scratch.join("artifact_b.bin");
+        std::fs::write(&big_a, vec![1u8; 1_300 * 1024]).unwrap();
+        std::fs::write(&big_b, vec![2u8; 1_200 * 1024]).unwrap();
+
+        let canon_root = std::fs::canonicalize(&scratch).unwrap();
+        // Pre-seed a legacy `tmp_cache.sqlite` WITHOUT `top_mtime`/`top_ctime` columns to verify
+        // seamless idempotent `PRAGMA table_info` + `ALTER TABLE` migration!
+        std::fs::create_dir_all(&state_dir).unwrap();
+        {
+            let conn = Connection::open(state_dir.join("tmp_cache.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tmp_root_snapshots (
+                     root_path TEXT PRIMARY KEY,
+                     dev INTEGER NOT NULL,
+                     min_bytes INTEGER NOT NULL,
+                     idle_hours INTEGER NOT NULL,
+                     cached_at INTEGER NOT NULL,
+                     tiny_idle_count INTEGER NOT NULL,
+                     tiny_idle_bytes INTEGER NOT NULL,
+                     items_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        // Back-date `scratch` mtime relative to real wall-clock `Utc::now()` so a later
+        // unlink/rename deterministically bumps `mtime` even within the same wall-clock second.
+        let wall_now = Utc::now();
+        let now = wall_now + ChronoDuration::hours(2);
+        set_mtime(&scratch, wall_now.timestamp() - 120);
+
+        let cfg = TmpScratchCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![scratch.clone()],
+            include_user_tmpdir: false,
+            idle_hours: 1,
+            min_size_mib: 1,
+            exclude: Vec::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let proc_snap = idle_proc_snap();
+
+        // Run 1: migrates DB and persists `(top_mtime, top_ctime)` into `tmp_root_snapshots`.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_fs_delta(&cfg, Some(&state_dir), now, &t3, &proc_snap, None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 2);
+
+        // Construct an `fd_write_only` delta covering `canon_root` (simulating Btrfs `/var/tmp`).
+        let fd_write_only_delta = crate::fs::fsevents::FsChangeDelta {
+            available: true,
+            source: "linux:fanotify:fd_write_only (0 events)".into(),
+            fd_write_only_mounts: vec![canon_root.clone()],
+            ..Default::default()
+        };
+        assert!(fd_write_only_delta.is_subtree_clean(&canon_root));
+        assert!(fd_write_only_delta.requires_meta_check_for(&canon_root));
+
+        // Run 2: `(top_mtime, top_ctime)` match -> HITS Fast Path A on `fd_write_only`!
+        let mut id2 = 1usize;
+        let rep2 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(60),
+            &t3,
+            &proc_snap,
+            Some(&fd_write_only_delta),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert_eq!(rep2.items.len(), 2);
+        assert!(
+            rep2.detail.contains("root_delta_hits=1"),
+            "expected fd_write_only Fast Path A hit when (top_mtime, top_ctime) match, got: {}",
+            rep2.detail
+        );
+
+        // Verify `prune_stale` throttling: insert a >7d stale row and confirm a Fast Path A scan
+        // within `< 3600s` does NOT execute a DELETE write transaction, while `>= 3600s` DOES prune!
+        {
+            let conn = Connection::open(state_dir.join("tmp_cache.sqlite")).unwrap();
+            conn.execute(
+                "INSERT INTO tmp_dir_sizes (path, dev, top_mtime, top_ctime, size_bytes, newest_mtime, cached_at)
+                 VALUES ('/tmp/old_stale_entry', 1, 100, 100, 1024, 100, ?1)",
+                params![now.timestamp() - 10 * 86_400],
+            )
+            .unwrap();
+        }
+        let mut id2b = 1usize;
+        let _ = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(120),
+            &t3,
+            &proc_snap,
+            Some(&fd_write_only_delta),
+            &mut id2b,
+        );
+        {
+            let mut cache = TmpDirCache::open(&state_dir).unwrap();
+            let count_before: i64 = cache
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM tmp_dir_sizes WHERE path = '/tmp/old_stale_entry'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count_before, 1,
+                "throttled prune_stale within 1h must not execute DELETE on clean Fast Path A scan"
+            );
+
+            cache.prune_stale(now.timestamp() + 3_600);
+            let count_after: i64 = cache
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM tmp_dir_sizes WHERE path = '/tmp/old_stale_entry'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count_after, 0, "prune_stale after >= 3600s must delete stale row");
+        }
+
+        // Rename/delete a top-level entry in `scratch` (simulating an unlink/rename invisible to
+        // `fd_write_only` fanotify): bumps `scratch` `top_mtime`/`top_ctime`!
+        let renamed_b = scratch.join("artifact_b_renamed.bin");
+        std::fs::rename(&big_b, &renamed_b).unwrap();
+        std::fs::remove_file(&big_a).unwrap();
+
+        // Run 3: `fd_write_only` delta still claims subtree clean, but `(top_mtime, top_ctime)`
+        // mismatch -> MUST immediately miss Fast Path A and re-enumerate live!
+        let mut id3 = 1usize;
+        let rep3 = collect_with_fs_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(180),
+            &t3,
+            &proc_snap,
+            Some(&fd_write_only_delta),
+            &mut id3,
+        );
+        assert!(rep3.ok);
+        assert!(
+            !rep3.detail.contains("root_delta_hits=1"),
+            "top-level unlink/rename must immediately miss fd_write_only Fast Path A, got: {}",
+            rep3.detail
+        );
+        assert_eq!(rep3.items.len(), 1);
+        assert_eq!(
+            rep3.items[0].path.as_deref(),
+            Some(std::fs::canonicalize(&renamed_b).unwrap().as_path())
         );
     }
 }

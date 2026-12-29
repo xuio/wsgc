@@ -20,26 +20,71 @@ pub struct ProcessSnapshot {
 
 impl ProcessSnapshot {
     pub fn capture() -> Self {
+        #[cfg(target_os = "macos")]
         let (tmux_paths, docker_mounts, running_comms, (proc_ok, proc_paths, proc_path_comms)) =
             std::thread::scope(|s| {
-                let h_tmux = s.spawn(collect_tmux_pane_paths);
                 let h_docker = s.spawn(collect_container_bind_mounts);
-                let h_comms = s.spawn(collect_running_process_names);
+                let h_comms_and_tmux = s.spawn(|| {
+                    let running_comms = collect_macos_running_comms()
+                        .unwrap_or_else(collect_running_process_names);
+                    let tmux_paths = if should_query_tmux(&running_comms) {
+                        collect_tmux_pane_paths()
+                    } else {
+                        Vec::new()
+                    };
+                    (running_comms, tmux_paths)
+                });
 
-                #[cfg(target_os = "linux")]
-                let proc_res = {
-                    let (ok, paths) = collect_linux_proc_paths();
-                    (ok, paths, Vec::new())
-                };
-                #[cfg(target_os = "macos")]
                 let proc_res = collect_macos_proc_snapshot();
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let proc_res = (true, Vec::new(), Vec::new());
 
-                let tmux_paths = h_tmux.join().unwrap_or_default();
+                let (running_comms, tmux_paths) = h_comms_and_tmux.join().unwrap_or_default();
                 let docker_mounts = h_docker.join().unwrap_or_default();
-                let running_comms = h_comms.join().unwrap_or_default();
                 (tmux_paths, docker_mounts, running_comms, proc_res)
+            });
+
+        #[cfg(target_os = "linux")]
+        let (tmux_paths, docker_mounts, running_comms, (proc_ok, proc_paths, proc_path_comms)) =
+            std::thread::scope(|s| {
+                let h_docker = s.spawn(collect_container_bind_mounts);
+                let (ok, user_pid_dirs, mut running_comms) = scan_linux_proc_entries(true);
+                if !ok {
+                    running_comms = collect_running_process_names();
+                }
+                let h_tmux =
+                    should_query_tmux(&running_comms).then(|| s.spawn(collect_tmux_pane_paths));
+                let proc_paths = if ok {
+                    collect_linux_user_pid_paths(&user_pid_dirs)
+                } else {
+                    Vec::new()
+                };
+
+                let tmux_paths = h_tmux.and_then(|h| h.join().ok()).unwrap_or_default();
+                let docker_mounts = h_docker.join().unwrap_or_default();
+                (
+                    tmux_paths,
+                    docker_mounts,
+                    running_comms,
+                    (ok, proc_paths, Vec::new()),
+                )
+            });
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (tmux_paths, docker_mounts, running_comms, (proc_ok, proc_paths, proc_path_comms)) =
+            std::thread::scope(|s| {
+                let h_docker = s.spawn(collect_container_bind_mounts);
+                let running_comms = collect_running_process_names();
+                let tmux_paths = if should_query_tmux(&running_comms) {
+                    collect_tmux_pane_paths()
+                } else {
+                    Vec::new()
+                };
+                let docker_mounts = h_docker.join().unwrap_or_default();
+                (
+                    tmux_paths,
+                    docker_mounts,
+                    running_comms,
+                    (true, Vec::new(), Vec::new()),
+                )
             });
 
         Self {
@@ -207,50 +252,26 @@ fn collect_macos_proc_snapshot() -> (bool, Vec<PathBuf>, Vec<(PathBuf, String)>)
 #[cfg(target_os = "macos")]
 type MacosProcPaths = (Vec<PathBuf>, Vec<(PathBuf, String)>);
 
-/// Zero-subprocess native macOS open-file/CWD inspector using `libproc` FFI
-/// (`proc_listallpids`, `PROC_PIDTBSDINFO`, `PROC_PIDVNODEPATHINFO`,
-/// `PROC_PIDLISTFDS`, and `PROC_PIDFDVNODEPATHINFO`).
 #[cfg(target_os = "macos")]
-fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
-    use std::ffi::{OsStr, c_char, c_int, c_void};
+mod macos_libproc {
+    use super::is_interesting_macos_proc_path;
+    use jwalk::rayon::prelude::*;
+    use std::collections::HashSet;
+    use std::ffi::{OsStr, c_int, c_void};
     use std::mem::{offset_of, size_of};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::ptr;
 
-    const MAXCOMLEN: usize = 16;
+    // Darwin `<sys/proc_info.h>` constants (verified against macOS SDK).
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+
     const MAXPATHLEN: usize = 1024;
     const PROC_PIDLISTFDS: c_int = 1;
-    const PROC_PIDTBSDINFO: c_int = 3;
     const PROC_PIDVNODEPATHINFO: c_int = 9;
     const PROC_PIDFDVNODEPATHINFO: c_int = 2;
     const PROX_FDTYPE_VNODE: u32 = 1;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ProcBsdInfo {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: libc::uid_t,
-        pbi_gid: libc::gid_t,
-        pbi_ruid: libc::uid_t,
-        pbi_rgid: libc::gid_t,
-        pbi_svuid: libc::uid_t,
-        pbi_svgid: libc::gid_t,
-        rfu_1: u32,
-        pbi_comm: [c_char; MAXCOMLEN],
-        pbi_name: [c_char; 2 * MAXCOMLEN],
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -326,23 +347,27 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
     }
 
     // Compile-time Darwin ABI verification against <sys/proc_info.h>.
-    const _: () = assert!(size_of::<ProcBsdInfo>() == 136);
-    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_uid) == 20);
-    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_comm) == 48);
-    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_name) == 64);
-    const _: () = assert!(offset_of!(ProcBsdInfo, pbi_nfiles) == 96);
     const _: () = assert!(size_of::<ProcFdInfo>() == 8);
     const _: () = assert!(size_of::<VinfoStat>() == 136);
     const _: () = assert!(size_of::<VnodeInfo>() == 152);
     const _: () = assert!(size_of::<VnodeInfoPath>() == 1176);
     const _: () = assert!(size_of::<ProcFileInfo>() == 24);
     const _: () = assert!(size_of::<ProcVnodePathInfo>() == 2352);
-    const _: () = assert!(offset_of!(ProcVnodePathInfo, pvi_cdir) + offset_of!(VnodeInfoPath, vip_path) == 152);
+    const _: () =
+        assert!(offset_of!(ProcVnodePathInfo, pvi_cdir) + offset_of!(VnodeInfoPath, vip_path) == 152);
     const _: () = assert!(size_of::<VnodeFdInfoWithPath>() == 1200);
-    const _: () = assert!(offset_of!(VnodeFdInfoWithPath, pvip) + offset_of!(VnodeInfoPath, vip_path) == 176);
+    const _: () =
+        assert!(offset_of!(VnodeFdInfoWithPath, pvip) + offset_of!(VnodeInfoPath, vip_path) == 176);
 
     unsafe extern "C" {
-        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
         fn proc_pidinfo(
             pid: c_int,
             flavor: c_int,
@@ -359,13 +384,51 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
         ) -> c_int;
     }
 
-    fn c_char_buf_to_string(buf: &[c_char]) -> String {
-        let bytes: Vec<u8> = buf
-            .iter()
-            .take_while(|&&b| b != 0)
-            .map(|&b| b as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+    fn list_pids(kind: u32, typeinfo: u32) -> Option<Vec<libc::pid_t>> {
+        let est_bytes = unsafe { proc_listpids(kind, typeinfo, ptr::null_mut(), 0) };
+        if est_bytes <= 0 {
+            return None;
+        }
+        let est_count = (est_bytes as usize) / size_of::<libc::pid_t>();
+        let mut pids = vec![0 as libc::pid_t; est_count.saturating_add(128)];
+        let got_bytes = unsafe {
+            proc_listpids(
+                kind,
+                typeinfo,
+                pids.as_mut_ptr().cast::<c_void>(),
+                (pids.len() * size_of::<libc::pid_t>()) as c_int,
+            )
+        };
+        if got_bytes <= 0 {
+            return None;
+        }
+        let got_count = ((got_bytes as usize) / size_of::<libc::pid_t>()).min(pids.len());
+        pids.truncate(got_count);
+        pids.retain(|&p| p > 0);
+        Some(pids)
+    }
+
+    fn read_proc_name(pid: libc::pid_t) -> Option<String> {
+        let mut buf = [0u8; 64];
+        let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        let len = (n as usize).min(buf.len());
+        let nul = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        if nul == 0 {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&buf[..nul]);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+        Some(base)
     }
 
     fn path_buf_from_c_bytes(buf: &[u8]) -> Option<PathBuf> {
@@ -381,69 +444,143 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
         Some(PathBuf::from(OsStr::from_bytes(slice)))
     }
 
-    let my_uid = unsafe { libc::geteuid() };
-    let est_count = unsafe { proc_listallpids(ptr::null_mut(), 0) };
-    if est_count <= 0 {
-        return None;
-    }
-
-    let mut pids = vec![0 as libc::pid_t; (est_count as usize).saturating_add(128)];
-    let got_pids = unsafe {
-        proc_listallpids(
-            pids.as_mut_ptr().cast::<c_void>(),
-            (pids.len() * size_of::<libc::pid_t>()) as c_int,
-        )
-    };
-    if got_pids <= 0 {
-        return None;
-    }
-    pids.truncate((got_pids as usize).min(pids.len()));
-
-    let mut paths = Vec::new();
-    let mut path_comms = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    let mut bsd: ProcBsdInfo = unsafe { std::mem::zeroed() };
-    let mut vpi: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
-    let mut vfd: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
-    let mut fd_buf: Vec<ProcFdInfo> = Vec::with_capacity(128);
-
-    let bsd_size = size_of::<ProcBsdInfo>() as c_int;
-    let vpi_size = size_of::<ProcVnodePathInfo>() as c_int;
-    let vfd_size = size_of::<VnodeFdInfoWithPath>() as c_int;
-    let fd_elem_size = size_of::<ProcFdInfo>();
-
-    for pid in pids {
-        if pid <= 0 {
-            continue;
+    fn read_proc_basename(pid: libc::pid_t) -> Option<String> {
+        let mut buf = [0u8; 4096];
+        let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
         }
-        let br = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDTBSDINFO,
+        let len = (n as usize).min(buf.len());
+        let nul = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        if nul == 0 {
+            return None;
+        }
+        let path = Path::new(OsStr::from_bytes(&buf[..nul]));
+        path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn insert_comm_name(comms: &mut HashSet<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+        comms.insert(base.to_ascii_lowercase());
+    }
+
+    /// Populate `running_comms` across ALL live PIDs (root + user daemons such as `backupd`,
+    /// `launchd`, `nix-daemon`, `tmux`, and Xcode services) in ~0.3ms via a single
+    /// `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)` call — zero subprocesses and zero
+    /// `PROC_PIDVNODEPATHINFO`/`PROC_PIDLISTFDS` calls on root/system daemons.
+    ///
+    /// For any process whose 16-byte `kinfo_proc.kp_proc.p_comm` is potentially truncated
+    /// (`len >= 15`), enriches with `proc_pidpath` / `proc_name` so long service names like
+    /// `CoreSimulatorService` / `com.apple.CoreSimulator.CoreSimulatorService` are preserved.
+    pub(super) fn collect_running_comms() -> Option<HashSet<String>> {
+        // Frozen 64-bit Darwin `<sys/sysctl.h>` `struct kinfo_proc` ABI layout (arm64 & x86_64).
+        const KINFO_PROC_SIZE: usize = 648;
+        const KINFO_P_PID_OFFSET: usize = 40;
+        const KINFO_P_COMM_OFFSET: usize = 243;
+        const KINFO_P_COMM_LEN: usize = 17; // MAXCOMLEN + 1
+
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
                 0,
-                (&mut bsd as *mut ProcBsdInfo).cast::<c_void>(),
-                bsd_size,
             )
         };
-        if br < bsd_size {
-            continue;
-        }
-        if bsd.pbi_uid != my_uid && bsd.pbi_ruid != my_uid {
-            continue;
+        if rc == 0 && size >= KINFO_PROC_SIZE && size.is_multiple_of(KINFO_PROC_SIZE) {
+            let cap_entries = (size / KINFO_PROC_SIZE).saturating_add(64);
+            let buf_bytes = cap_entries * KINFO_PROC_SIZE;
+            // Allocate as `Vec<u64>` so buffer is 8-byte aligned for Darwin `kinfo_proc`.
+            let mut aligned_buf = vec![0u64; buf_bytes.div_ceil(size_of::<u64>())];
+            let mut out_bytes = aligned_buf.len() * size_of::<u64>();
+            let rc2 = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    aligned_buf.as_mut_ptr().cast::<c_void>(),
+                    &mut out_bytes,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc2 == 0
+                && out_bytes >= KINFO_PROC_SIZE
+                && out_bytes.is_multiple_of(KINFO_PROC_SIZE)
+            {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        aligned_buf.as_ptr().cast::<u8>(),
+                        out_bytes.min(aligned_buf.len() * size_of::<u64>()),
+                    )
+                };
+                let count = raw.len() / KINFO_PROC_SIZE;
+                let mut comms = HashSet::with_capacity(count);
+                for chunk in raw.chunks_exact(KINFO_PROC_SIZE) {
+                    let pid = i32::from_ne_bytes([
+                        chunk[KINFO_P_PID_OFFSET],
+                        chunk[KINFO_P_PID_OFFSET + 1],
+                        chunk[KINFO_P_PID_OFFSET + 2],
+                        chunk[KINFO_P_PID_OFFSET + 3],
+                    ]);
+                    let comm_field =
+                        &chunk[KINFO_P_COMM_OFFSET..KINFO_P_COMM_OFFSET + KINFO_P_COMM_LEN];
+                    let nul = comm_field
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(comm_field.len());
+                    if nul > 0 {
+                        let s = String::from_utf8_lossy(&comm_field[..nul]);
+                        insert_comm_name(&mut comms, &s);
+                    }
+                    // `p_comm` is capped at MAXCOMLEN (16 bytes -> 15 chars + NUL);
+                    // enrich truncated names with `proc_pidpath` / `proc_name`.
+                    if nul >= 15 && pid > 0 {
+                        if let Some(full) = read_proc_basename(pid) {
+                            insert_comm_name(&mut comms, &full);
+                        } else if let Some(name) = read_proc_name(pid) {
+                            insert_comm_name(&mut comms, &name);
+                        }
+                    }
+                }
+                if !comms.is_empty() {
+                    return Some(comms);
+                }
+            }
         }
 
-        let name = c_char_buf_to_string(&bsd.pbi_name);
-        let comm = if !name.is_empty() {
-            name
-        } else {
-            let c = c_char_buf_to_string(&bsd.pbi_comm);
-            if c.is_empty() {
-                String::from("process")
-            } else {
-                c
+        // Fallback: `proc_listpids(PROC_ALL_PIDS)` + `proc_name`.
+        let pids = list_pids(PROC_ALL_PIDS, 0)?;
+        let mut comms = HashSet::with_capacity(pids.len());
+        for pid in pids {
+            if let Some(name) = read_proc_name(pid) {
+                insert_comm_name(&mut comms, &name);
             }
-        };
+        }
+        if comms.is_empty() { None } else { Some(comms) }
+    }
+
+    fn inspect_user_pid(pid: libc::pid_t, fd_buf: &mut Vec<ProcFdInfo>) -> Vec<(PathBuf, String)> {
+        let comm = read_proc_name(pid).unwrap_or_else(|| String::from("process"));
+        let mut out = Vec::new();
+        let mut vpi: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
+        let mut vfd: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+
+        let vpi_size = size_of::<ProcVnodePathInfo>() as c_int;
+        let vfd_size = size_of::<VnodeFdInfoWithPath>() as c_int;
+        let fd_elem_size = size_of::<ProcFdInfo>();
 
         // 1. Current working directory (CWD)
         let vr = unsafe {
@@ -457,16 +594,14 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
         };
         if vr >= vpi_size
             && let Some(p) = path_buf_from_c_bytes(&vpi.pvi_cdir.vip_path)
-            && seen.insert(p.clone())
         {
-            paths.push(p.clone());
-            path_comms.push((p, comm.clone()));
+            out.push((p, comm.clone()));
         }
 
         // 2. Open vnode file descriptors
         let fd_bytes = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
         if fd_bytes <= 0 {
-            continue;
+            return out;
         }
         let needed_fds = (fd_bytes as usize / fd_elem_size).saturating_add(32);
         if fd_buf.len() < needed_fds {
@@ -488,7 +623,7 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
             )
         };
         if got_fd_bytes <= 0 {
-            continue;
+            return out;
         }
         let n_fds = (got_fd_bytes as usize / fd_elem_size).min(fd_buf.len());
         for fd_entry in &fd_buf[..n_fds] {
@@ -506,15 +641,62 @@ fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
             };
             if fr >= vfd_size
                 && let Some(p) = path_buf_from_c_bytes(&vfd.pvip.vip_path)
-                && seen.insert(p.clone())
             {
-                paths.push(p.clone());
-                path_comms.push((p, comm.clone()));
+                out.push((p, comm.clone()));
             }
         }
+        out
     }
 
-    Some((paths, path_comms))
+    /// UID-filtered + Rayon-parallel macOS open-file/CWD snapshot using `proc_listpids(PROC_UID_ONLY)`.
+    pub(super) fn collect_open_paths_snapshot() -> Option<super::MacosProcPaths> {
+        let my_uid = unsafe { libc::geteuid() };
+        let user_pids = list_pids(PROC_UID_ONLY, my_uid)?;
+
+        let per_pid: Vec<Vec<(PathBuf, String)>> = if user_pids.len() > 24 {
+            user_pids
+                .par_iter()
+                .copied()
+                .map_init(
+                    || Vec::<ProcFdInfo>::with_capacity(128),
+                    |fd_buf, pid| inspect_user_pid(pid, fd_buf),
+                )
+                .collect()
+        } else {
+            let mut fd_buf = Vec::<ProcFdInfo>::with_capacity(128);
+            user_pids
+                .iter()
+                .copied()
+                .map(|pid| inspect_user_pid(pid, &mut fd_buf))
+                .collect()
+        };
+
+        let mut paths = Vec::new();
+        let mut path_comms = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for batch in per_pid {
+            for (p, comm) in batch {
+                if seen.insert(p.clone()) {
+                    paths.push(p.clone());
+                    path_comms.push((p, comm));
+                }
+            }
+        }
+        Some((paths, path_comms))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_running_comms() -> Option<HashSet<String>> {
+    macos_libproc::collect_running_comms()
+}
+
+/// Zero-subprocess native macOS open-file/CWD inspector using UID-filtered `libproc` FFI
+/// (`proc_listpids(PROC_UID_ONLY)`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDLISTFDS`,
+/// and `PROC_PIDFDVNODEPATHINFO`), parallelized via Rayon when `user_pids.len() > 24`.
+#[cfg(target_os = "macos")]
+fn collect_macos_libproc_snapshot() -> Option<MacosProcPaths> {
+    macos_libproc::collect_open_paths_snapshot()
 }
 
 /// Capture all open file/CWD paths for our UID in ONE fast kernel-table `lsof` pass
@@ -739,33 +921,126 @@ pub fn is_uv_mutator_active() -> bool {
     }
 }
 
+/// Single-pass `/proc` scan on Linux: checks `meta.uid()` FIRST so root/other-UID
+/// processes ONLY read `/proc/<pid>/comm` (for `running_comms`) and skip `/proc/<pid>/cwd`,
+/// `/proc/<pid>/fd`, and `/proc/<pid>/exe` (eliminating hundreds of `EACCES` syscalls).
 #[cfg(target_os = "linux")]
-fn collect_linux_proc_paths() -> (bool, Vec<PathBuf>) {
+fn scan_linux_proc_entries(collect_comms: bool) -> (bool, Vec<PathBuf>, HashSet<String>) {
+    use std::os::unix::fs::MetadataExt;
+
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return (false, Vec::new());
+        return (false, Vec::new(), HashSet::new());
     };
-    let mut set = HashSet::new();
+    let my_uid = unsafe { libc::geteuid() };
+    let mut user_pid_dirs = Vec::new();
+    let mut running_comms = HashSet::new();
+
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if !s.chars().all(|c| c.is_ascii_digit()) {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let pid_dir = entry.path();
-        if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd")) {
-            set.insert(cwd);
+        let Ok(meta) = std::fs::metadata(&pid_dir) else {
+            continue;
+        };
+        if collect_comms
+            && let Ok(raw_comm) = std::fs::read_to_string(pid_dir.join("comm"))
+        {
+            let trimmed = raw_comm.trim();
+            if !trimmed.is_empty() {
+                running_comms.insert(trimmed.to_ascii_lowercase());
+            }
         }
-        if let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) {
-            for fd in fds.flatten() {
-                if let Ok(target) = std::fs::read_link(fd.path()) {
-                    if target.is_absolute() {
-                        set.insert(target);
-                    }
-                }
+        if meta.uid() == my_uid {
+            user_pid_dirs.push(pid_dir);
+        }
+    }
+
+    (true, user_pid_dirs, running_comms)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_pid_dir(pid_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd")) {
+        out.push(cwd);
+    }
+    if let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) {
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path())
+                && target.is_absolute()
+            {
+                out.push(target);
             }
         }
     }
-    (true, set.into_iter().collect())
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_user_pid_paths(user_pid_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    use jwalk::rayon::prelude::*;
+
+    let per_pid: Vec<Vec<PathBuf>> = if user_pid_dirs.len() > 16 {
+        user_pid_dirs
+            .par_iter()
+            .map(|p| inspect_linux_pid_dir(p))
+            .collect()
+    } else {
+        user_pid_dirs
+            .iter()
+            .map(|p| inspect_linux_pid_dir(p))
+            .collect()
+    };
+
+    let mut set = HashSet::new();
+    for paths in per_pid {
+        for p in paths {
+            set.insert(p);
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_proc_paths() -> (bool, Vec<PathBuf>) {
+    let (ok, user_pid_dirs, _) = scan_linux_proc_entries(false);
+    if !ok {
+        return (false, Vec::new());
+    }
+    (true, collect_linux_user_pid_paths(&user_pid_dirs))
+}
+
+fn is_tmux_running_comm(running_comms: &HashSet<String>) -> bool {
+    running_comms
+        .iter()
+        .any(|c| c == "tmux" || c.starts_with("tmux:") || c.starts_with("tmux "))
+}
+
+fn has_tmux_socket_dir() -> bool {
+    let uid = unsafe { libc::geteuid() };
+    let mut dirs = vec![PathBuf::from(format!("/tmp/tmux-{}", uid))];
+    if let Some(tmpdir) = std::env::var_os("TMUX_TMPDIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(tmpdir).join(format!("tmux-{}", uid)));
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(tmpdir).join(format!("tmux-{}", uid)));
+    }
+    dirs.into_iter().any(|d| {
+        std::fs::read_dir(&d)
+            .ok()
+            .is_some_and(|mut rd| rd.next().is_some())
+    })
+}
+
+/// Only spawn `tmux list-panes` when tmux is actually running (present in `running_comms`),
+/// `$TMUX` is set, or a non-empty tmux socket directory exists.
+fn should_query_tmux(running_comms: &HashSet<String>) -> bool {
+    is_tmux_running_comm(running_comms)
+        || std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+        || has_tmux_socket_dir()
 }
 
 fn collect_tmux_pane_paths() -> Vec<PathBuf> {
@@ -1028,5 +1303,23 @@ mod tests {
 
         drop(held);
         assert_eq!(has_open_files_now(tmp.path()), Ok(false));
+
+        // Native running_comms must see PID 1 (`launchd`) without calling /bin/ps.
+        let comms = collect_macos_running_comms().expect("native macOS running_comms must succeed");
+        assert!(
+            comms.contains("launchd"),
+            "expected launchd in native running_comms (len={})",
+            comms.len()
+        );
+    }
+
+    #[test]
+    fn tmux_running_comm_detection_handles_server_and_plain_names() {
+        assert!(!is_tmux_running_comm(&HashSet::new()));
+        assert!(!is_tmux_running_comm(&HashSet::from(["zsh".to_string()])));
+        assert!(is_tmux_running_comm(&HashSet::from(["tmux".to_string()])));
+        assert!(is_tmux_running_comm(&HashSet::from([
+            "tmux: server".to_string()
+        ])));
     }
 }

@@ -237,16 +237,53 @@ fn read_local_fsq_jobs(
     Ok((active, host_jobs))
 }
 
+fn shell_single_quote(s: &str) -> Result<String, String> {
+    if s.as_bytes().contains(&0) {
+        return Err("remote_dir contains NUL byte".into());
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+fn build_remote_fsq_jobs_cmd(remote_dir: &str) -> Result<String, String> {
+    let quoted = shell_single_quote(remote_dir)?;
+    // Pure zero-Python POSIX `sh` reader wrapped in `sh -c` so remote zsh `NOMATCH`
+    // cannot fail when 0 `*.json` files exist, and `if [ -f "$f" ]` keeps exit code 0.
+    Ok(format!(
+        "sh -c 'd=$1; case \"$d\" in \"~/\"*) d=\"$HOME/${{d#~/}}\" ;; \"~\") d=\"$HOME\" ;; esac; for f in \"$d\"/*.json; do if [ -f \"$f\" ]; then cat \"$f\" && printf \"\\n\"; fi; done' _ {}",
+        quoted
+    ))
+}
+
+fn parse_fsq_jobs_stream(
+    bytes: &[u8],
+    host_alias: &str,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut active = Vec::new();
+    let stream = serde_json::Deserializer::from_slice(bytes).into_iter::<serde_json::Value>();
+    for item in stream {
+        let val = item.map_err(|e| format!("parse remote fsq JSON: {}", e))?;
+        extract_fsq_job_dir(&val, host_alias, &mut active);
+    }
+    Ok(active)
+}
+
 fn fetch_remote_fsq_jobs(
     ssh_host: &str,
     remote_dir: &str,
     host_alias: &str,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    // Read all JSON files in remote_jobs_dir in a single multiplexed SSH round-trip.
-    let remote_cmd = format!(
-        "python3 -c 'import glob,json,os; d=os.path.expanduser({:?}); print(json.dumps([json.load(open(f)) for f in glob.glob(os.path.join(d, \"*.json\"))]))'",
-        remote_dir
-    );
+    // Read all JSON files in remote_jobs_dir in a single zero-Python multiplexed SSH round-trip.
+    let remote_cmd = build_remote_fsq_jobs_cmd(remote_dir)?;
     let out = Command::new("ssh")
         .args(SSH_MUX_ARGS)
         .args([ssh_host, &remote_cmd])
@@ -260,13 +297,7 @@ fn fetch_remote_fsq_jobs(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let arr: Vec<serde_json::Value> =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("parse remote fsq JSON: {}", e))?;
-    let mut active = Vec::new();
-    for val in &arr {
-        extract_fsq_job_dir(val, host_alias, &mut active);
-    }
-    Ok(active)
+    parse_fsq_jobs_stream(&out.stdout, host_alias)
 }
 
 fn extract_fsq_job_dir(
@@ -415,8 +446,12 @@ pub fn parse_fsq_timing_lease(status_output: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SSH_MUX_ARGS, check_local_fsq_timing_lease, parse_fsq_timing_lease};
+    use super::{
+        SSH_MUX_ARGS, build_remote_fsq_jobs_cmd, check_local_fsq_timing_lease,
+        parse_fsq_jobs_stream, parse_fsq_timing_lease, shell_single_quote,
+    };
     use serde_json::json;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[test]
@@ -564,5 +599,44 @@ timing (mmm): open until 08:00; share 12/60 min; lease held by job 22199 (remain
         assert!(SSH_MUX_ARGS.contains(&"ControlPersist=300"));
         assert!(SSH_MUX_ARGS.contains(&"BatchMode=yes"));
         assert!(SSH_MUX_ARGS.contains(&"ConnectTimeout=5"));
+    }
+
+    #[test]
+    fn remote_fsq_stream_parser_handles_empty_concatenated_and_newline_delimited_json() {
+        // 0 active jobs (empty or whitespace-only output)
+        assert!(parse_fsq_jobs_stream(b"", "mmm").unwrap().is_empty());
+        assert!(parse_fsq_jobs_stream(b"  \n\t\n", "mmm").unwrap().is_empty());
+
+        // Multiple concatenated + newline-delimited + multi-line pretty-printed objects
+        let stream = br#"{"id": 101, "host": "mmm", "dir": "/tmp/wsgc-fsq-a"}{"id": 102, "host": "other-host", "dir": "/tmp/wsgc-fsq-skip"}
+{
+  "id": 103,
+  "target_host": "mmm",
+  "work_dir": "/tmp/wsgc-fsq-b"
+}
+{"id": 104, "rdir": "/tmp/wsgc-fsq-c"}
+"#;
+        let parsed = parse_fsq_jobs_stream(stream, "mmm").unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].1, "fsq job 101");
+        assert!(parsed[0].0.ends_with(PathBuf::from("wsgc-fsq-a")));
+        assert_eq!(parsed[1].1, "fsq job 103");
+        assert!(parsed[1].0.ends_with(PathBuf::from("wsgc-fsq-b")));
+        assert_eq!(parsed[2].1, "fsq job 104");
+        assert!(parsed[2].0.ends_with(PathBuf::from("wsgc-fsq-c")));
+
+        // Malformed JSON fails closed
+        assert!(parse_fsq_jobs_stream(b"{\"id\": 101}\n{broken", "mmm").is_err());
+
+        // Zero-Python POSIX shell quoting & NUL rejection
+        assert_eq!(shell_single_quote("~/.fsq/jobs").unwrap(), "'~/.fsq/jobs'");
+        assert_eq!(
+            shell_single_quote("/tmp/a'b").unwrap(),
+            "'/tmp/a'\\''b'"
+        );
+        assert!(shell_single_quote("/tmp/bad\0dir").is_err());
+        let cmd = build_remote_fsq_jobs_cmd("~/.fsq/jobs").unwrap();
+        assert!(!cmd.contains("python3"));
+        assert!(cmd.contains("'~/.fsq/jobs'"));
     }
 }

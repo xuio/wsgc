@@ -431,8 +431,13 @@ fn unescape_mountinfo_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parse writable Btrfs mountpoints from `/proc/self/mountinfo`, skipping read-only mounts,
-/// `/nix/store`, and container overlay mounts.
+/// Parse writable Btrfs mountpoints from `/proc/self/mountinfo`, skipping genuinely
+/// read-only superblocks, `/nix/store`, and container overlay mounts.
+///
+/// NOTE: Under systemd `ProtectSystem=strict`, per-mount options (`tokens[5]`) are
+/// remounted `ro` inside the service's mount namespace even though the underlying host
+/// Btrfs superblock (`tokens[sep_idx + 3]`) is `rw`. Check ONLY `!super_ro` so all
+/// writable host Btrfs subvolumes are tracked.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_writable_btrfs_mountpoints(mountinfo: &str) -> Vec<String> {
     let mut mounts = BTreeSet::new();
@@ -448,12 +453,9 @@ fn parse_writable_btrfs_mountpoints(mountinfo: &str) -> Vec<String> {
         if fstype != "btrfs" {
             continue;
         }
-        let mount_opts = tokens[5];
         let super_opts = tokens[sep_idx + 3];
-        let mount_rw = mount_opts.split(',').any(|o| o == "rw")
-            && !mount_opts.split(',').any(|o| o == "ro");
         let super_ro = super_opts.split(',').any(|o| o == "ro");
-        if !mount_rw || super_ro {
+        if super_ro {
             continue;
         }
         let decoded = unescape_mountinfo_path(tokens[4]);
@@ -1347,18 +1349,19 @@ mod tests {
     #[test]
     fn parses_writable_btrfs_mountpoints_and_skips_ro_nix_store_and_overlay() {
         let sample = "\
-25 1 0:23 /@root / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:3,subvol=/@root
-70 25 0:23 /@share /srv/share rw,relatime shared:30 - btrfs /dev/nvme0n1p2 rw,subvol=/@share
-71 25 0:23 /@ads /var/lib/ads rw,relatime shared:31 - btrfs /dev/nvme0n1p2 rw,subvol=/@ads
-72 25 0:23 /@snapshots /var/lib/basement/snapshots rw,relatime shared:32 - btrfs /dev/nvme0n1p2 rw,subvol=/@snapshots
-73 25 0:23 /@nix /nix rw,noatime shared:33 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
+25 1 0:23 /@root / ro,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:3,subvol=/@root
+70 25 0:23 /@share /srv/share ro,relatime shared:30 - btrfs /dev/nvme0n1p2 rw,subvol=/@share
+71 25 0:23 /@ads /var/lib/ads ro,relatime shared:31 - btrfs /dev/nvme0n1p2 rw,subvol=/@ads
+72 25 0:23 /@snapshots /var/lib/basement/snapshots ro,relatime shared:32 - btrfs /dev/nvme0n1p2 rw,subvol=/@snapshots
+73 25 0:23 /@nix /nix ro,noatime shared:33 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
 74 73 0:23 /@nix/store /nix/store ro,relatime shared:34 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
 75 25 0:23 /@nix/store /nix/store rw,relatime shared:35 - btrfs /dev/nvme0n1p2 rw,subvol=/@nix
 76 25 0:23 /@ovl /var/lib/containers/storage/overlay/abc rw,relatime - btrfs /dev/nvme0n1p2 rw
-77 25 0:23 /@ro /mnt/ro_snap ro,relatime - btrfs /dev/nvme0n1p2 rw
+77 25 0:23 /@ns_ro /mnt/protect_system_ro ro,relatime - btrfs /dev/nvme0n1p2 rw,compress=zstd:3
 78 25 0:23 /@ro_super /mnt/ro_super rw,relatime - btrfs /dev/nvme0n1p2 ro
-79 25 0:30 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
-80 25 0:23 /@sp /mnt/my\\040share rw,relatime - btrfs /dev/nvme0n1p2 rw
+79 25 0:23 /@ro_both /mnt/ro_both ro,relatime - btrfs /dev/nvme0n1p2 ro,compress=zstd:3
+80 25 0:30 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
+81 25 0:23 /@sp /mnt/my\\040share rw,relatime - btrfs /dev/nvme0n1p2 rw
 ";
         let mounts = parse_writable_btrfs_mountpoints(sample);
         assert_eq!(
@@ -1366,6 +1369,7 @@ mod tests {
             vec![
                 "/".to_string(),
                 "/mnt/my share".to_string(),
+                "/mnt/protect_system_ro".to_string(),
                 "/nix".to_string(),
                 "/srv/share".to_string(),
                 "/var/lib/ads".to_string(),

@@ -79,6 +79,137 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
     build_plan_with_profile(policy, crate::collectors::ScanProfile::Full)
 }
 
+/// Minimum `.git` directory size (512 MiB) before emitting a strictly report-only bloat advisory.
+const BLOATED_GIT_MIN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Build the complete list of non-root watched directories passed to `capture_fs_delta`
+/// (covering every root, radar zone, dedup/tmp dir, and enabled collector cache directory
+/// WITHOUT ever including `"/"` or broad `policy.volumes` mount points).
+fn build_watch_roots(policy: &Policy) -> Vec<PathBuf> {
+    let mut watch_roots: Vec<PathBuf> = Vec::new();
+
+    let push_root = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        let s = p.to_string_lossy();
+        if s.trim_end_matches('/').is_empty() {
+            return;
+        }
+        out.push(p);
+    };
+    let push_if_exists = |out: &mut Vec<PathBuf>, raw: &str| {
+        let p = crate::config::expand_tilde(Path::new(raw));
+        if p.exists() {
+            push_root(out, p);
+        }
+    };
+
+    for r in policy.roots.values() {
+        push_root(&mut watch_roots, r.path.clone());
+    }
+    for z in &policy.radar.zones {
+        push_root(&mut watch_roots, z.path.clone());
+    }
+    for d in &policy.collectors.dedup.dirs {
+        push_root(&mut watch_roots, d.clone());
+    }
+    for d in &policy.collectors.tmp_scratch.dirs {
+        push_root(&mut watch_roots, d.clone());
+    }
+    if policy.collectors.tmp_scratch.include_user_tmpdir
+        && let Some(raw_tmpdir) = std::env::var_os("TMPDIR")
+    {
+        let p = PathBuf::from(raw_tmpdir);
+        if p.is_dir() {
+            let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+            push_root(&mut watch_roots, resolved);
+        }
+    }
+
+    if policy.collectors.package_caches.enabled {
+        for raw in [
+            "~/.cache",
+            "~/Library/Caches",
+            "~/Library/Application Support/Claude",
+            "~/.cargo/registry/cache",
+            "~/.cargo/git/checkouts",
+            "~/.pnpm-store",
+            "~/Library/pnpm/store",
+            "~/.npm/_cacache",
+            "~/.platformio",
+            "~/.rustup",
+            "~/.gradle/caches",
+            "~/.m2/repository",
+            "~/.conda/pkgs",
+            "~/.bun/install/cache",
+            "~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches",
+            "/Volumes/Dev/caches",
+            "/opt/homebrew/Cellar",
+        ] {
+            push_if_exists(&mut watch_roots, raw);
+        }
+    }
+
+    if policy.collectors.system_junk.enabled {
+        for raw in [
+            "~/.Trash",
+            "~/.local/share/Trash/files",
+            "~/Library/Logs/DiagnosticReports",
+            "/Library/Logs/DiagnosticReports",
+        ] {
+            push_if_exists(&mut watch_roots, raw);
+        }
+    }
+
+    if policy.collectors.vm_storage.enabled {
+        for raw in [
+            "~/.lima",
+            "~/Parallels",
+            "~/Library/Containers/com.utmapp.UTM/Data/Documents",
+            "~/Library/Application Support/Claude/vm_bundles",
+        ] {
+            push_if_exists(&mut watch_roots, raw);
+        }
+        for d in policy
+            .collectors
+            .vm_storage
+            .extra_vm_dirs
+            .iter()
+            .chain(policy.collectors.vm_storage.snapshot_dirs.iter())
+            .chain(policy.collectors.vm_storage.readonly_dirs.iter())
+        {
+            if d.exists() {
+                push_root(&mut watch_roots, d.clone());
+            }
+        }
+    }
+
+    if policy.collectors.xcode_simulators.enabled {
+        for raw in [
+            "~/Library/Developer/CoreSimulator/Caches",
+            "~/Library/Developer/Xcode/DerivedData",
+            "~/Library/Developer/Xcode/iOS DeviceSupport",
+        ] {
+            push_if_exists(&mut watch_roots, raw);
+        }
+    }
+
+    for raw in [
+        "~/.claude",
+        "~/.claude-3p",
+        "~/.codex",
+        "~/.t3/userdata",
+        "~/.t3/runtime",
+        "~/.antigravity",
+        "~/.gemini/antigravity/brain",
+        "~/Library/Application Support/Cursor/User/workspaceStorage",
+    ] {
+        push_if_exists(&mut watch_roots, raw);
+    }
+
+    watch_roots.sort();
+    watch_roots.dedup();
+    watch_roots
+}
+
 pub fn build_plan_with_profile(
     policy: &Policy,
     profile: crate::collectors::ScanProfile,
@@ -90,22 +221,7 @@ pub fn build_plan_with_profile(
 
     let dir_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
 
-    let mut watch_roots: Vec<PathBuf> = Vec::new();
-    for v in policy.volumes.values() {
-        watch_roots.push(v.mount_point.clone());
-    }
-    for r in policy.roots.values() {
-        watch_roots.push(r.path.clone());
-    }
-    for z in &policy.radar.zones {
-        watch_roots.push(z.path.clone());
-    }
-    for d in &policy.collectors.dedup.dirs {
-        watch_roots.push(d.clone());
-    }
-    for d in &policy.collectors.tmp_scratch.dirs {
-        watch_roots.push(d.clone());
-    }
+    let watch_roots = build_watch_roots(policy);
 
     // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
     let (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta) =
@@ -864,6 +980,22 @@ fn scan_root(
             }
         }
 
+        // 3b. Surface bloated `.git` directories (>= 512 MiB) strictly report-only
+        // (NEVER eligible for deletion/quarantine; `.git` is also hard-denied in executor).
+        if let Some(git_cand) = inspect_bloated_git_dir(
+            root_name,
+            &rcfg.volume,
+            proj_dir,
+            expected_dev,
+            now,
+            BLOATED_GIT_MIN_BYTES,
+            dir_cache,
+            delta,
+        ) {
+            discovered_any = true;
+            out.push(git_cand);
+        }
+
         // 4. Unknown large directories (strictly report-only for AI triage — NEVER eligible for deletion).
         if !discovered_any {
             if let Ok(stats) = measure_directory_cached_with_delta(
@@ -1144,6 +1276,57 @@ fn evaluate_candidate(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn inspect_bloated_git_dir(
+    root_name: &str,
+    volume_name: &str,
+    proj_dir: &Path,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    min_bytes: u64,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Option<Candidate> {
+    let dot_git = proj_dir.join(".git");
+    if !is_same_dev_dir(&dot_git, expected_dev) {
+        return None;
+    }
+    let stats = measure_directory_cached_with_delta(
+        dir_cache,
+        &dot_git,
+        expected_dev,
+        now.timestamp(),
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
+        delta,
+    )
+    .ok()?;
+    if stats.total_bytes < min_bytes {
+        return None;
+    }
+    let identity = FileIdentity::capture(&dot_git).ok()?;
+    let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+    Some(Candidate {
+        id: String::new(),
+        root: root_name.to_string(),
+        volume: volume_name.to_string(),
+        path: dot_git.clone(),
+        sanitized_name: sanitize_basename(&dot_git),
+        class: ArtifactClass::UnknownLarge,
+        identity,
+        stats,
+        idle_hours,
+        required_idle_hours: u64::MAX,
+        intended_action: ClassAction::Report,
+        eligible: false,
+        verdicts: Vec::new(),
+        block_reasons: vec![
+            "bloated .git directory (>=512 MiB, report-only; inspect or run `git gc --prune=now` manually)"
+                .into(),
+        ],
+    })
+}
+
 #[derive(Default)]
 struct CacheDirScan {
     has_cachedir_tag_file: bool,
@@ -1155,6 +1338,8 @@ struct CacheDirScan {
     has_build_zig: bool,
     has_cmake_lists: bool,
     has_gradle: bool,
+    has_podfile: bool,
+    has_podfile_lock: bool,
     has_envrc: bool,
     /// Immediate same-device, non-symlink subdirectories as `(name, dir_entry_count)`.
     subdirs: Vec<(String, Option<u32>)>,
@@ -1178,6 +1363,8 @@ impl CacheDirScan {
             | "build.gradle.kts"
             | "settings.gradle"
             | "settings.gradle.kts" => self.has_gradle = true,
+            "Podfile" => self.has_podfile = true,
+            "Podfile.lock" => self.has_podfile_lock = true,
             ".envrc" => self.has_envrc = true,
             _ => {}
         }
@@ -1203,6 +1390,8 @@ impl CacheDirScan {
                 | "build.gradle.kts"
                 | "settings.gradle"
                 | "settings.gradle.kts"
+                | "Podfile"
+                | "Podfile.lock"
                 | ".envrc"
         )
     }
@@ -1366,6 +1555,14 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                     matched_here.push(dir.join(sub));
                 }
             }
+            if let Some(cnt) = info.subdir_entry_count(".angular")
+                && cnt != Some(0)
+            {
+                let ang_cache = dir.join(".angular").join("cache");
+                if is_same_dev_dir(&ang_cache, expected_dev) {
+                    matched_here.push(ang_cache);
+                }
+            }
         }
 
         // 5. SwiftPM `.build/` — requires sibling Package.swift + SwiftPM build markers inside.
@@ -1405,16 +1602,35 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             }
         }
 
-        // 8. Gradle `.gradle/` and `build/` — requires sibling build.gradle / settings.gradle.
+        // 8. Gradle `.gradle/` and verified `build/` — requires sibling build.gradle / settings.gradle.
+        // Only match `build/` when Gradle build output subdirs exist so we never touch a source `build/` folder!
         if info.has_gradle {
-            for sub in [".gradle", "build"] {
-                if info.subdir_entry_count(sub).is_some() {
-                    matched_here.push(dir.join(sub));
+            if info.subdir_entry_count(".gradle").is_some() {
+                matched_here.push(dir.join(".gradle"));
+            }
+            if let Some(cnt) = info.subdir_entry_count("build")
+                && cnt != Some(0)
+            {
+                let gbuild = dir.join("build");
+                if gbuild.join("classes").is_dir()
+                    || gbuild.join("intermediates").is_dir()
+                    || gbuild.join("outputs").is_dir()
+                    || gbuild.join("libs").is_dir()
+                {
+                    matched_here.push(gbuild);
                 }
             }
         }
 
-        // 9. Direnv `.direnv/` — requires sibling `.envrc`.
+        // 9. CocoaPods `Pods/` — requires BOTH sibling `Podfile` AND `Podfile.lock`.
+        if info.has_podfile
+            && info.has_podfile_lock
+            && info.subdir_entry_count("Pods").is_some()
+        {
+            matched_here.push(dir.join("Pods"));
+        }
+
+        // 10. Direnv `.direnv/` — requires sibling `.envrc`.
         if info.has_envrc && info.subdir_entry_count(".direnv").is_some() {
             matched_here.push(dir.join(".direnv"));
         }
@@ -1423,39 +1639,48 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
             found.push(m.clone());
         }
 
-        // Recurse into non-empty, non-cache, non-denied child directories up to depth 2
-        // (so caches at depth 3 are found) without per-file lstat or empty-dir opens.
-        if depth < 2 {
+        // Recurse into non-empty, non-cache, non-denied child directories up to depth 3
+        // (supporting deep nested monorepos) while skipping `.git`, caches, and worktree pools.
+        if depth < 3 {
+            let in_dot_claude = dir
+                .file_name()
+                .is_some_and(|n| n == ".claude");
             for (name, cnt) in info.subdirs {
                 if cnt == Some(0) {
                     continue;
                 }
-                if matches!(
-                    name.as_str(),
-                    ".git"
-                        | ".codex-worktrees"
-                        | ".worktrees"
-                        | "node_modules"
-                        | "target"
-                        | ".venv"
-                        | "venv"
-                        | "__pycache__"
-                        | ".pytest_cache"
-                        | ".mypy_cache"
-                        | ".ruff_cache"
-                        | ".next"
-                        | ".turbo"
-                        | ".nuxt"
-                        | ".svelte-kit"
-                        | ".parcel-cache"
-                        | ".vite"
-                        | ".build"
-                        | ".zig-cache"
-                        | "zig-out"
-                        | ".gradle"
-                        | ".direnv"
-                        | ".wsgc-quarantine"
-                ) {
+                if name.ends_with("-worktrees")
+                    || name.ends_with("_worktrees")
+                    || (in_dot_claude && name == "worktrees")
+                    || matches!(
+                        name.as_str(),
+                        ".git"
+                            | ".codex-worktrees"
+                            | ".worktrees"
+                            | "node_modules"
+                            | "target"
+                            | ".venv"
+                            | "venv"
+                            | "__pycache__"
+                            | ".pytest_cache"
+                            | ".mypy_cache"
+                            | ".ruff_cache"
+                            | ".next"
+                            | ".turbo"
+                            | ".nuxt"
+                            | ".svelte-kit"
+                            | ".parcel-cache"
+                            | ".angular"
+                            | ".vite"
+                            | ".build"
+                            | ".zig-cache"
+                            | "zig-out"
+                            | ".gradle"
+                            | ".direnv"
+                            | ".wsgc-quarantine"
+                    )
+                    || (info.has_podfile && name == "Pods")
+                {
                     continue;
                 }
                 let child = dir.join(&name);
@@ -1668,5 +1893,245 @@ mod tests {
         let mut expected = vec![target, web_nm, custom_cache, py_venv, py_pytest, cmake_b, direnv];
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn find_verified_build_caches_covers_zig_pods_gradle_web_and_depth3_monorepo() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("workspace");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        // 1. Zig `.zig-cache` and `zig-out` (with `build.zig`)
+        let zig_pkg = proj.join("zigtool");
+        let zig_cache = zig_pkg.join(".zig-cache");
+        let zig_out = zig_pkg.join("zig-out");
+        std::fs::create_dir_all(&zig_cache).unwrap();
+        std::fs::create_dir_all(&zig_out).unwrap();
+        std::fs::write(zig_pkg.join("build.zig"), "pub fn build() void {}\n").unwrap();
+
+        // 2. CMake `cmake-build-debug` (with `CMakeLists.txt` + `CMakeCache.txt`)
+        let cmake_pkg = proj.join("native");
+        let cmake_dbg = cmake_pkg.join("cmake-build-debug");
+        std::fs::create_dir_all(&cmake_dbg).unwrap();
+        std::fs::write(cmake_pkg.join("CMakeLists.txt"), "project(native)\n").unwrap();
+        std::fs::write(cmake_dbg.join("CMakeCache.txt"), "CMAKE_BUILD_TYPE=Debug\n").unwrap();
+
+        // 3. CocoaPods `Pods` — matches ONLY when BOTH `Podfile` AND `Podfile.lock` exist.
+        let ios_valid = proj.join("ios");
+        let ios_pods = ios_valid.join("Pods");
+        std::fs::create_dir_all(&ios_pods).unwrap();
+        std::fs::write(ios_valid.join("Podfile"), "platform :ios, '17.0'\n").unwrap();
+        std::fs::write(ios_valid.join("Podfile.lock"), "PODS:\n").unwrap();
+
+        let ios_no_lock = proj.join("ios_nolock");
+        std::fs::create_dir_all(ios_no_lock.join("Pods")).unwrap();
+        std::fs::write(ios_no_lock.join("Podfile"), "platform :ios, '17.0'\n").unwrap();
+
+        // 4. Gradle `.gradle` + verified `build/outputs` vs unverified source `build/`
+        let gradle_ok = proj.join("android");
+        let gradle_dot = gradle_ok.join(".gradle");
+        let gradle_build = gradle_ok.join("build");
+        std::fs::create_dir_all(&gradle_dot).unwrap();
+        std::fs::create_dir_all(gradle_build.join("outputs")).unwrap();
+        std::fs::write(gradle_ok.join("build.gradle.kts"), "plugins {}\n").unwrap();
+
+        let gradle_src_build = proj.join("gradle_src");
+        std::fs::create_dir_all(gradle_src_build.join("build/scripts")).unwrap();
+        std::fs::write(gradle_src_build.join("settings.gradle"), "rootProject.name='x'\n")
+            .unwrap();
+        std::fs::write(gradle_src_build.join("build/scripts/deploy.sh"), "#!/bin/sh\n").unwrap();
+
+        // 5. Web frameworks: `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.angular/cache`
+        let web = proj.join("frontend");
+        let nuxt = web.join(".nuxt");
+        let svelte = web.join(".svelte-kit");
+        let parcel = web.join(".parcel-cache");
+        let angular_cache = web.join(".angular/cache");
+        for d in [&nuxt, &svelte, &parcel, &angular_cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(web.join("package.json"), "{}").unwrap();
+
+        // 6. Depth-3 nested monorepo package: `workspace/packages/services/api/{node_modules,target}`
+        let deep_api = proj.join("packages/services/api");
+        let deep_nm = deep_api.join("node_modules");
+        let deep_target = deep_api.join("target");
+        std::fs::create_dir_all(&deep_nm).unwrap();
+        std::fs::create_dir_all(deep_target.join("debug")).unwrap();
+        std::fs::write(deep_api.join("package.json"), "{}").unwrap();
+        std::fs::write(deep_api.join("Cargo.toml"), "[package]\nname = \"api\"\n").unwrap();
+
+        // 7. Worktree pools MUST NOT be recursed into by `find_verified_build_caches`.
+        let wt_pool = proj.join("agent-worktrees/wt1");
+        std::fs::create_dir_all(wt_pool.join("target/debug")).unwrap();
+        std::fs::write(wt_pool.join("Cargo.toml"), "[package]\nname = \"wt\"\n").unwrap();
+        let claude_wt = proj.join(".claude/worktrees/wt2");
+        std::fs::create_dir_all(claude_wt.join("target/debug")).unwrap();
+        std::fs::write(claude_wt.join("Cargo.toml"), "[package]\nname = \"cwt\"\n").unwrap();
+
+        let dev = std::fs::symlink_metadata(&proj).unwrap().dev();
+        let found = find_verified_build_caches(&proj, dev);
+
+        let mut expected = vec![
+            zig_cache,
+            zig_out,
+            cmake_dbg,
+            ios_pods,
+            gradle_dot,
+            gradle_build,
+            nuxt,
+            svelte,
+            parcel,
+            angular_cache,
+            deep_nm,
+            deep_target,
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn build_watch_roots_excludes_root_volume_and_includes_configured_dirs() {
+        use crate::config::{
+            CollectorsConfig, Mode, Policy, QuarantineConfig, RadarConfig, RadarZoneConfig,
+            RootConfig, T3Config, VolumeConfig,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let proj_root = tmp.path().join("projects");
+        let radar_zone = tmp.path().join("share");
+        let dedup_dir = tmp.path().join("dedup");
+        let tmp_dir = tmp.path().join("scratch");
+        let vm_extra = tmp.path().join("vms");
+        for d in [&proj_root, &radar_zone, &dedup_dir, &tmp_dir, &vm_extra] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "root".into(),
+            VolumeConfig {
+                mount_point: PathBuf::from("/"),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 50,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 25,
+                critical_free_percent: 5.0,
+                critical_free_gib: 10,
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "projects".into(),
+            RootConfig {
+                volume: "root".into(),
+                path: proj_root.clone(),
+                kind: RootKind::Projects,
+                allow_project_config: true,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: BTreeMap::new(),
+            },
+        );
+        let mut collectors = CollectorsConfig::default();
+        collectors.dedup.dirs = vec![dedup_dir.clone()];
+        collectors.tmp_scratch.dirs = vec![tmp_dir.clone()];
+        collectors.tmp_scratch.include_user_tmpdir = false;
+        collectors.vm_storage.enabled = true;
+        collectors.vm_storage.extra_vm_dirs = vec![vm_extra.clone()];
+
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config::default(),
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues: BTreeMap::new(),
+            collectors,
+            radar: RadarConfig {
+                enabled: true,
+                min_size_gib: 1,
+                zones: vec![RadarZoneConfig {
+                    name: "share".into(),
+                    path: radar_zone.clone(),
+                    max_depth: 3,
+                    exclude: Vec::new(),
+                }],
+            },
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let watch_roots = build_watch_roots(&policy);
+        assert!(
+            !watch_roots.iter().any(|p| p == Path::new("/")),
+            "watch_roots MUST NEVER include '/': {:?}",
+            watch_roots
+        );
+        for expected in [&proj_root, &radar_zone, &dedup_dir, &tmp_dir, &vm_extra] {
+            assert!(
+                watch_roots.contains(expected),
+                "watch_roots missing {}: {:?}",
+                expected.display(),
+                watch_roots
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_bloated_git_dir_emits_strictly_report_only_candidate_above_threshold() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("huge_repo");
+        let dot_git = repo.join(".git/objects/pack");
+        std::fs::create_dir_all(&dot_git).unwrap();
+        std::fs::write(dot_git.join("pack-001.pack"), vec![9u8; 128 * 1024]).unwrap();
+
+        let dev = std::fs::symlink_metadata(&repo).unwrap().dev();
+        let now = Utc::now();
+
+        // Below 512 MiB default threshold -> None.
+        assert!(
+            inspect_bloated_git_dir(
+                "projects",
+                "root",
+                &repo,
+                dev,
+                now,
+                BLOATED_GIT_MIN_BYTES,
+                None,
+                None,
+            )
+            .is_none()
+        );
+
+        // Above threshold -> emits strictly report-only, ineligible UnknownLarge candidate!
+        let cand = inspect_bloated_git_dir(
+            "projects",
+            "root",
+            &repo,
+            dev,
+            now,
+            64 * 1024,
+            None,
+            None,
+        )
+        .expect("bloated .git directory above threshold must emit advisory candidate");
+        assert_eq!(cand.path, repo.join(".git"));
+        assert_eq!(cand.class, ArtifactClass::UnknownLarge);
+        assert_eq!(cand.intended_action, ClassAction::Report);
+        assert!(!cand.eligible);
+        assert!(
+            cand.block_reasons
+                .iter()
+                .any(|r| r.contains("bloated .git directory"))
+        );
     }
 }

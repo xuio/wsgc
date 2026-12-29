@@ -4,13 +4,12 @@ use crate::detectors::{
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const T3_CACHE_SCHEMA_VERSION: u32 = 1;
+const T3_CACHE_SCHEMA_VERSION: u32 = 2;
 const T3_CACHE_TTL_SECS: i64 = 600;
 const T3_CACHE_FILENAME: &str = "t3_snapshot_cache.json";
 
@@ -95,6 +94,7 @@ struct CachedT3Snapshot {
     fingerprint: T3SqliteFingerprint,
     active_runs: usize,
     used_cli_fallback: bool,
+    v2_thread_count: usize,
     project_roots: Vec<PathBuf>,
     tracked_folders: Vec<PathBuf>,
     /// Compact tuple encoding `(thread_id, worktree_path, bitflags)` for sub-2ms deserialization.
@@ -227,7 +227,7 @@ fn try_load_cached_snapshot(
     let health_detail = format!(
         "ok (cached): {} projects, {} v2 threads, canary {}/{} worktrees matched",
         entry.project_roots.len(),
-        threads.len(),
+        entry.v2_thread_count,
         canary_checked,
         canary_checked
     );
@@ -252,6 +252,7 @@ fn save_cached_snapshot(
     now_secs: i64,
     active_runs: usize,
     used_cli_fallback: bool,
+    v2_thread_count: usize,
 ) {
     if std::fs::create_dir_all(state_dir).is_err() {
         return;
@@ -262,6 +263,7 @@ fn save_cached_snapshot(
         fingerprint: fp,
         active_runs,
         used_cli_fallback,
+        v2_thread_count,
         project_roots: snap.project_roots.clone(),
         tracked_folders: snap.tracked_folders.clone(),
         threads: snap
@@ -352,7 +354,7 @@ impl T3Snapshot {
         }
 
         match Self::load_inner(cfg) {
-            Ok((snap, active_runs, used_cli_fallback)) => {
+            Ok((snap, active_runs, used_cli_fallback, v2_thread_count)) => {
                 if let (Some(dir), Some(fp_b)) = (state_dir, fp_before)
                     && snap.healthy
                 {
@@ -367,6 +369,7 @@ impl T3Snapshot {
                             now_secs,
                             active_runs,
                             used_cli_fallback,
+                            v2_thread_count,
                         );
                     }
                 }
@@ -386,7 +389,7 @@ impl T3Snapshot {
         }
     }
 
-    fn load_inner(cfg: &T3Config) -> Result<(Self, usize, bool), String> {
+    fn load_inner(cfg: &T3Config) -> Result<(Self, usize, bool, usize), String> {
         // Strictly WAL-safe read-only mode (NEVER `immutable=1`).
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&cfg.db_path, flags)
@@ -429,6 +432,7 @@ impl T3Snapshot {
         let SqliteT3Data {
             project_roots,
             tracked_folders,
+            v2_thread_count,
             raw_threads,
             mut active_thread_ids,
         } = sqlite_res?;
@@ -492,7 +496,7 @@ impl T3Snapshot {
             format!(
                 "ok: {} projects, {} v2 threads, canary {}/{} worktrees matched",
                 project_roots.len(),
-                threads.len(),
+                v2_thread_count,
                 canary_checked,
                 canary_checked
             )
@@ -519,6 +523,7 @@ impl T3Snapshot {
             },
             active_runs,
             !has_v2_runs_table,
+            v2_thread_count,
         ))
     }
 
@@ -682,6 +687,7 @@ struct RawV2Thread {
 struct SqliteT3Data {
     project_roots: Vec<PathBuf>,
     tracked_folders: Vec<PathBuf>,
+    v2_thread_count: usize,
     raw_threads: Vec<RawV2Thread>,
     active_thread_ids: HashSet<String>,
 }
@@ -703,44 +709,6 @@ impl PendingTasksField {
             Self::Null => false,
         }
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PrStateRef<'a> {
-    #[serde(default, borrow)]
-    state: Option<Cow<'a, str>>,
-}
-
-/// Lightweight zero-allocation typed projection of `orchestration_v2_projection_threads.payload_json`.
-/// Uses `IgnoredAny` for presence-only timestamps and `Cow<'a, str>` to avoid heap allocations
-/// across thousands of rows on live SQLite reads.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct V2ThreadPayload<'a> {
-    #[serde(default, borrow)]
-    worktree_path: Option<Cow<'a, str>>,
-    #[serde(default)]
-    settled_at: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    archived_at: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    pinned_at: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    deleted_at: Option<serde::de::IgnoredAny>,
-    #[serde(default, borrow)]
-    linked_pull_request: Option<PrStateRef<'a>>,
-    #[serde(default, borrow)]
-    branch_pull_request: Option<PrStateRef<'a>>,
-    #[serde(default, borrow)]
-    pull_requests: Option<Vec<PrStateRef<'a>>>,
-    #[serde(default, borrow)]
-    status: Option<Cow<'a, str>>,
-    #[serde(default)]
-    waiting_for_input: Option<bool>,
-    #[serde(default)]
-    blocked_on_thread_wait: Option<bool>,
-    #[serde(default)]
-    pending_background_tasks: PendingTasksField,
 }
 
 fn is_active_status(status: &str) -> bool {
@@ -786,6 +754,9 @@ fn read_t3_sqlite(conn: &Connection, tables: &HashSet<String>) -> Result<SqliteT
 
     // Read live T3 v2 threads from `orchestration_v2_projection_threads` (the real live table;
     // `projection_threads` is legacy and often has NULL worktree_path).
+    // Push JSON extraction and filtering into SQLite so megabytes of settled NULL-worktree
+    // chat payloads are never transferred or deserialized in Rust.
+    let mut v2_thread_count: usize = 0;
     let mut raw_threads = Vec::new();
     if tables.contains("orchestration_v2_projection_threads") {
         let cols = table_columns(conn, "orchestration_v2_projection_threads")?;
@@ -795,8 +766,59 @@ fn read_t3_sqlite(conn: &Connection, tables: &HashSet<String>) -> Result<SqliteT
                     .into(),
             );
         }
+        v2_thread_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_threads",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("count v2 threads: {}", e))?
+            .max(0) as usize;
+
         let mut stmt = conn
-            .prepare("SELECT thread_id, payload_json FROM orchestration_v2_projection_threads")
+            .prepare(
+                r#"
+                SELECT thread_id,
+                       CASE WHEN json_type(payload_json, '$.worktreePath') = 'text'
+                            THEN json_extract(payload_json, '$.worktreePath')
+                       END,
+                       json_extract(payload_json, '$.settledAt') IS NOT NULL,
+                       json_extract(payload_json, '$.archivedAt') IS NOT NULL,
+                       (json_extract(payload_json, '$.pinnedAt') IS NOT NULL
+                            OR coalesce(json_extract(payload_json, '$.pinned') = 1, 0)),
+                       json_extract(payload_json, '$.deletedAt') IS NOT NULL,
+                       CASE WHEN json_type(payload_json, '$.status') = 'text'
+                            THEN json_extract(payload_json, '$.status')
+                       END,
+                       coalesce(json_extract(payload_json, '$.waitingForInput') = 1, 0),
+                       coalesce(json_extract(payload_json, '$.blockedOnThreadWait') = 1, 0),
+                       CASE json_type(payload_json, '$.pendingBackgroundTasks')
+                            WHEN 'integer' THEN coalesce(json_extract(payload_json, '$.pendingBackgroundTasks') > 0, 0)
+                            WHEN 'array' THEN coalesce(json_array_length(payload_json, '$.pendingBackgroundTasks') > 0, 0)
+                            ELSE 0
+                       END,
+                       (lower(coalesce(json_extract(payload_json, '$.linkedPullRequest.state'), '')) = 'open'
+                            OR lower(coalesce(json_extract(payload_json, '$.branchPullRequest.state'), '')) = 'open'
+                            OR coalesce(json_extract(payload_json, '$.hasOpenPr') = 1, 0)
+                            OR coalesce(json_type(payload_json, '$.openPr') = 'true', 0)
+                            OR lower(coalesce(json_extract(payload_json, '$.openPr.state'), '')) = 'open'
+                            OR CASE
+                                 WHEN json_type(payload_json, '$.pullRequests') = 'array'
+                                  AND json_array_length(payload_json, '$.pullRequests') > 0
+                                 THEN EXISTS (
+                                     SELECT 1
+                                     FROM json_each(payload_json, '$.pullRequests')
+                                     WHERE lower(coalesce(json_extract(value, '$.state'), '')) = 'open'
+                                 )
+                                 ELSE 0
+                            END)
+                FROM orchestration_v2_projection_threads
+                WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
+                   OR json_extract(payload_json, '$.settledAt') IS NULL
+                   OR json_extract(payload_json, '$.pinnedAt') IS NOT NULL
+                   OR json_extract(payload_json, '$.pinned') = 1
+                "#,
+            )
             .map_err(|e| format!("query v2 threads: {}", e))?;
         let mut rows = stmt
             .query([])
@@ -804,41 +826,24 @@ fn read_t3_sqlite(conn: &Connection, tables: &HashSet<String>) -> Result<SqliteT
 
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let thread_id: String = row.get(0).map_err(|e| e.to_string())?;
-            // Borrow `payload_json` directly from SQLite's row buffer without copying to a String.
-            let payload_raw = row
-                .get_ref(1)
+            let raw_worktree_path: Option<String> = row
+                .get::<_, Option<String>>(1)
                 .map_err(|e| e.to_string())?
-                .as_str()
-                .map_err(|e| format!("read v2 thread payload_json for {}: {}", thread_id, e))?;
-            let payload: V2ThreadPayload<'_> = serde_json::from_str(payload_raw)
-                .map_err(|e| format!("parse v2 thread payload_json for {}: {}", thread_id, e))?;
+                .filter(|s| !s.is_empty());
+            let settled: bool = row.get(2).map_err(|e| e.to_string())?;
+            let archived: bool = row.get(3).map_err(|e| e.to_string())?;
+            let pinned: bool = row.get(4).map_err(|e| e.to_string())?;
+            let deleted: bool = row.get(5).map_err(|e| e.to_string())?;
+            let status: Option<String> = row.get(6).map_err(|e| e.to_string())?;
+            let waiting_for_input: bool = row.get(7).map_err(|e| e.to_string())?;
+            let blocked_on_thread_wait: bool = row.get(8).map_err(|e| e.to_string())?;
+            let has_pending_bg: bool = row.get(9).map_err(|e| e.to_string())?;
+            let has_open_pr: bool = row.get(10).map_err(|e| e.to_string())?;
 
-            let raw_worktree_path = payload
-                .worktree_path
-                .filter(|s| !s.is_empty())
-                .map(Cow::into_owned);
-            let settled = payload.settled_at.is_some();
-            let archived = payload.archived_at.is_some();
-            let pinned = payload.pinned_at.is_some();
-            let deleted = payload.deleted_at.is_some();
-
-            let pr_is_open = |pr: &Option<PrStateRef<'_>>| {
-                pr.as_ref()
-                    .and_then(|p| p.state.as_deref())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("open"))
-            };
-            let has_open_pr = pr_is_open(&payload.linked_pull_request)
-                || pr_is_open(&payload.branch_pull_request)
-                || payload.pull_requests.iter().flatten().any(|p| {
-                    p.state
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("open"))
-                });
-
-            let inline_active = payload.waiting_for_input.unwrap_or(false)
-                || payload.blocked_on_thread_wait.unwrap_or(false)
-                || payload.pending_background_tasks.has_pending()
-                || payload.status.as_deref().is_some_and(is_active_status);
+            let inline_active = waiting_for_input
+                || blocked_on_thread_wait
+                || has_pending_bg
+                || status.as_deref().is_some_and(is_active_status);
 
             raw_threads.push(RawV2Thread {
                 thread_id,
@@ -899,13 +904,16 @@ fn read_t3_sqlite(conn: &Connection, tables: &HashSet<String>) -> Result<SqliteT
     Ok(SqliteT3Data {
         project_roots,
         tracked_folders,
+        v2_thread_count,
         raw_threads,
         active_thread_ids,
     })
 }
 
 /// Fast parent-cached canonicalization for thousands of historical T3 worktree paths:
-/// avoids thousands of failing `realpath(3)` syscalls on deleted worktrees under `worktrees_dir`.
+/// avoids expensive failing `realpath(3)` syscalls on deleted worktrees (both under
+/// `worktrees_dir` and arbitrary historical paths) while keeping normalized paths for
+/// exact/prefix checks.
 fn resolve_worktree_path_fast(
     raw: &Path,
     canon_wt_root: Option<&Path>,
@@ -913,7 +921,11 @@ fn resolve_worktree_path_fast(
     parent_canon_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
 ) -> PathBuf {
     let (Some(parent), Some(file_name)) = (raw.parent(), raw.file_name()) else {
-        return canonical_or_raw(raw);
+        return if std::fs::symlink_metadata(raw).is_ok() {
+            canonical_or_raw(raw)
+        } else {
+            crate::fs::fsevents::normalize_event_path(raw)
+        };
     };
     let canon_parent = parent_canon_cache
         .entry(parent.to_path_buf())
@@ -921,7 +933,7 @@ fn resolve_worktree_path_fast(
 
     let Some(cp) = canon_parent else {
         // Parent directory does not exist on disk -> `raw` cannot exist either.
-        return raw.to_path_buf();
+        return crate::fs::fsevents::normalize_event_path(raw);
     };
 
     let cand = cp.join(file_name);
@@ -933,7 +945,12 @@ fn resolve_worktree_path_fast(
         // deleted historical worktree (zero syscalls needed!).
         return cand;
     }
-    canonical_or_raw(&cand)
+    // Check existence before canonicalizing: if non-existent (deleted historical worktree)
+    // or a regular non-symlink entry under an already-canonical parent `cp`, skip `canonicalize`.
+    match std::fs::symlink_metadata(&cand) {
+        Ok(meta) if meta.file_type().is_symlink() => canonical_or_raw(&cand),
+        Ok(_) | Err(_) => cand,
+    }
 }
 
 fn list_tables(conn: &Connection) -> Result<HashSet<String>, String> {
@@ -1266,5 +1283,140 @@ mod tests {
             !snap7.health_detail.contains("cached"),
             "active_runs > 0 must bypass cache"
         );
+    }
+
+    #[test]
+    fn t3_sqlite_json_extract_pushdown_filters_settled_null_wt_and_preserves_all_fields() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("statev2.sqlite");
+        let wt_root = tmp.path().join("worktrees");
+        let wt_pr_arr = wt_root.join("proj/open-pr-arr");
+        let wt_bg = wt_root.join("proj/bg-tasks");
+        let wt_pinned = wt_root.join("proj/pinned-wt");
+        let wt_deleted_hist = tmp.path().join("gone-parent/deleted-wt");
+        for d in [&wt_pr_arr, &wt_bg, &wt_pinned] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(".git"), "gitdir: /tmp/fake").unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        let rows = [
+            // 1. Settled NULL-worktree unpinned thread -> skipped by WHERE pushdown, still counted in total!
+            (
+                "thr_skip_1",
+                serde_json::json!({
+                    "worktreePath": null,
+                    "settledAt": "2026-12-01T00:00:00Z",
+                    "archivedAt": "2026-12-02T00:00:00Z",
+                    "pinnedAt": null,
+                    "deletedAt": null
+                }),
+            ),
+            // 2. Settled thread with open PR in `pullRequests` array -> MUST block!
+            (
+                "thr_pr_arr",
+                serde_json::json!({
+                    "worktreePath": wt_pr_arr.to_string_lossy(),
+                    "settledAt": "2026-12-01T00:00:00Z",
+                    "pullRequests": [{"state": "CLOSED"}, {"state": "OPEN"}]
+                }),
+            ),
+            // 3. Settled thread with non-empty `pendingBackgroundTasks` array -> live_active!
+            (
+                "thr_bg",
+                serde_json::json!({
+                    "worktreePath": wt_bg.to_string_lossy(),
+                    "settledAt": "2026-12-01T00:00:00Z",
+                    "pendingBackgroundTasks": [{"id": "bg1"}]
+                }),
+            ),
+            // 4. Settled pinned thread (`pinnedAt` set) -> MUST block!
+            (
+                "thr_pinned",
+                serde_json::json!({
+                    "worktreePath": wt_pinned.to_string_lossy(),
+                    "settledAt": "2026-12-01T00:00:00Z",
+                    "pinnedAt": "2026-12-10T00:00:00Z"
+                }),
+            ),
+            // 5. Historical deleted worktree path (non-existent parent) -> kept normalized, no canonicalize failure.
+            (
+                "thr_hist_gone",
+                serde_json::json!({
+                    "worktreePath": wt_deleted_hist.to_string_lossy(),
+                    "settledAt": "2026-12-01T00:00:00Z"
+                }),
+            ),
+            // 6. Unsettled NULL-worktree thread with integer pendingBackgroundTasks -> retained.
+            (
+                "thr_unsettled_null",
+                serde_json::json!({
+                    "worktreePath": null,
+                    "settledAt": null,
+                    "pendingBackgroundTasks": 2
+                }),
+            ),
+        ];
+        for (id, payload) in rows {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads (thread_id, payload_json) VALUES (?1, ?2)",
+                (id, payload.to_string()),
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let cfg = T3Config {
+            enabled: true,
+            db_path,
+            worktrees_dir: wt_root,
+            cli_bin: "nonexistent-t3-cli".into(),
+            require_worktree_canary: true,
+        };
+        let snap = T3Snapshot::load(&cfg);
+        assert!(snap.healthy, "unexpected unhealthy: {}", snap.health_detail);
+        assert!(
+            snap.health_detail.contains("6 v2 threads"),
+            "expected total count 6 in health_detail, got: {}",
+            snap.health_detail
+        );
+        // `thr_skip_1` was filtered out in SQLite, leaving 5 tracked threads.
+        assert_eq!(snap.threads.len(), 5);
+        assert!(!snap.threads.iter().any(|t| t.thread_id == "thr_skip_1"));
+
+        assert_eq!(snap.check_path(&wt_pr_arr, true).state, ActivityState::Active);
+        assert_eq!(snap.check_path(&wt_bg, true).state, ActivityState::Active);
+        assert_eq!(snap.check_path(&wt_pinned, true).state, ActivityState::Active);
+
+        let hist_thread = snap
+            .threads
+            .iter()
+            .find(|t| t.thread_id == "thr_hist_gone")
+            .unwrap();
+        assert_eq!(
+            hist_thread.worktree_path.as_deref(),
+            Some(crate::fs::fsevents::normalize_event_path(&wt_deleted_hist).as_path())
+        );
+        let bg_int = snap
+            .threads
+            .iter()
+            .find(|t| t.thread_id == "thr_unsettled_null")
+            .unwrap();
+        assert!(bg_int.live_active);
     }
 }

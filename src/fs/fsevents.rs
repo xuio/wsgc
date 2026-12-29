@@ -1,6 +1,6 @@
 use crate::fs::DirSizeCache;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -79,6 +79,44 @@ pub fn normalize_event_path(p: &Path) -> PathBuf {
     }
 
     PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// Deduplicate and collapse redundant descendant paths: sorts shallowest-first and drops
+/// any path that already `starts_with` an earlier kept ancestor, returning a sorted list.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn collapse_watch_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.as_os_str().len().cmp(&b.as_os_str().len()))
+            .then_with(|| a.cmp(b))
+    });
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        if kept.iter().any(|existing| p.starts_with(existing)) {
+            continue;
+        }
+        kept.push(p);
+    }
+    kept.sort();
+    kept
+}
+
+/// Compact deterministic hash of a sorted canonical `paths_to_watch` list so any change
+/// to configured `watch_roots` automatically invalidates the saved FSEvents bookmark.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn hash_watch_paths(sorted_paths: &[PathBuf]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for p in sorted_paths {
+        hasher.update(p.as_os_str().as_bytes());
+        hasher.update(b"\0");
+    }
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..16].to_string()
 }
 
 impl FsChangeDelta {
@@ -572,7 +610,7 @@ mod macos {
     const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
     const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
 
-    const REPLAY_TIMEOUT: Duration = Duration::from_secs(2);
+    const REPLAY_TIMEOUT: Duration = Duration::from_millis(400);
 
     type FSEventStreamCallback = unsafe extern "C" fn(
         stream_ref: ConstFSEventStreamRef,
@@ -607,6 +645,7 @@ mod macos {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueueT);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        fn FSEventStreamFlushAsync(stream_ref: FSEventStreamRef) -> FSEventStreamEventId;
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -760,63 +799,89 @@ mod macos {
         None
     }
 
-    /// Collect `"/"` plus any distinct mounted `/Volumes/<Name>` volume roots referenced
-    /// by `watch_roots`, returning `(paths_to_watch, combined_uuid, untracked_mounts)`.
-    fn resolve_watch_volumes(watch_roots: &[PathBuf]) -> Option<(Vec<PathBuf>, String, Vec<PathBuf>)> {
-        let (root_dev, root_uuid) = uuid_for_root_volume()?;
-        let mut extra_mounts: Vec<PathBuf> = Vec::new();
-        let mut seen_devs: HashSet<u64> = HashSet::new();
-        seen_devs.insert(root_dev);
-
+    /// Normalize, deduplicate, and collapse `watch_roots` to the minimal set of existing
+    /// directories to pass directly to `FSEventStreamCreate` (never prepending `"/"` unless
+    /// `"/"` is explicitly requested or `watch_roots` yields zero existing directories).
+    ///
+    /// Returns `(paths_to_watch, combined_uuid, untracked_mounts)` where `combined_uuid`
+    /// combines the sorted distinct FSEvents device UUIDs with a compact hash of the
+    /// canonical sorted `paths_to_watch` list so any `watch_roots` change triggers a clean
+    /// re-bookmark.
+    pub(super) fn resolve_watch_volumes(
+        watch_roots: &[PathBuf],
+    ) -> Option<(Vec<PathBuf>, String, Vec<PathBuf>)> {
+        let mut existing_dirs: Vec<PathBuf> = Vec::with_capacity(watch_roots.len());
         for root in watch_roots {
-            let norm = normalize_event_path(root);
-            let mut comps = norm.components();
-            let is_volumes = matches!(
-                (comps.next(), comps.next()),
-                (
-                    Some(std::path::Component::RootDir),
-                    Some(std::path::Component::Normal(v))
-                ) if v == "Volumes"
-            );
-            if !is_volumes {
-                continue;
-            }
-            if let Some(std::path::Component::Normal(vol_name)) = comps.next() {
-                let mount_root = Path::new("/Volumes").join(vol_name);
-                if let Ok(meta) = std::fs::symlink_metadata(&mount_root)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_dir()
-                    && seen_devs.insert(meta.dev())
-                {
-                    extra_mounts.push(mount_root);
-                }
+            // Resolve symlinks (e.g. `/tmp` -> `/private/tmp`, `~/dev` -> `/Volumes/Dev`)
+            // so `fseventsd` receives real filesystem paths; fall back to `normalize_event_path`.
+            let norm = match std::fs::canonicalize(root) {
+                Ok(c) => normalize_event_path(&c),
+                Err(_) => normalize_event_path(root),
+            };
+            if std::fs::metadata(&norm).is_ok_and(|m| m.is_dir()) {
+                existing_dirs.push(norm);
             }
         }
 
-        extra_mounts.sort();
+        let candidate_paths = if existing_dirs.is_empty() {
+            vec![PathBuf::from("/")]
+        } else {
+            collapse_watch_paths(existing_dirs)
+        };
 
-        let mut paths_to_watch = vec![PathBuf::from("/")];
-        let mut uuid_parts = vec![root_uuid];
-        let mut untracked_mounts = Vec::new();
+        let mut dev_uuid_cache: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let mut tracked_uuids: BTreeSet<String> = BTreeSet::new();
+        let mut paths_to_watch: Vec<PathBuf> = Vec::with_capacity(candidate_paths.len());
+        let mut untracked_mounts: Vec<PathBuf> = Vec::new();
 
-        for mount in extra_mounts {
-            match std::fs::metadata(&mount)
-                .ok()
-                .and_then(|m| uuid_for_device(m.dev() as libc::dev_t))
-            {
+        for path in candidate_paths {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let dev = meta.dev();
+            let uuid_opt = if path == Path::new("/") {
+                dev_uuid_cache
+                    .entry(dev)
+                    .or_insert_with(|| {
+                        uuid_for_device(dev as libc::dev_t)
+                            .or_else(|| uuid_for_root_volume().map(|(_, u)| u))
+                    })
+                    .clone()
+            } else {
+                dev_uuid_cache
+                    .entry(dev)
+                    .or_insert_with(|| uuid_for_device(dev as libc::dev_t))
+                    .clone()
+            };
+
+            match uuid_opt {
                 Some(vol_uuid) => {
-                    uuid_parts.push(format!("{}={}", mount.display(), vol_uuid));
-                    paths_to_watch.push(mount);
+                    tracked_uuids.insert(vol_uuid);
+                    paths_to_watch.push(path);
                 }
                 None => {
                     // Read-only or non-FSEvents volume (e.g. SMB/NFS): force rescan of that
-                    // mountpoint while still accelerating `/`!
-                    untracked_mounts.push(mount);
+                    // subtree while still accelerating all other tracked watch roots.
+                    untracked_mounts.push(path);
                 }
             }
         }
 
-        Some((paths_to_watch, uuid_parts.join("|"), untracked_mounts))
+        if paths_to_watch.is_empty() {
+            return None;
+        }
+
+        paths_to_watch.sort();
+        untracked_mounts.sort();
+
+        let uuid_part = tracked_uuids.into_iter().collect::<Vec<_>>().join("|");
+        let paths_hash = hash_watch_paths(&paths_to_watch);
+        let combined_uuid = format!("{}#paths={}", uuid_part, paths_hash);
+
+        Some((paths_to_watch, combined_uuid, untracked_mounts))
     }
 
     pub(super) fn capture_macos_fsevents_delta(
@@ -1041,6 +1106,11 @@ mod macos {
 
         unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
         let started = unsafe { FSEventStreamStart(stream) } != 0;
+        if started {
+            unsafe {
+                let _ = FSEventStreamFlushAsync(stream);
+            }
+        }
 
         let outcome = if !started {
             ReplayOutcome::Failed("FSEventStreamStart failed")
@@ -1506,5 +1576,65 @@ mod tests {
             clean_dir.display()
         );
         commit_fs_bookmark(Some(&cache), &d1);
+    }
+
+    #[test]
+    fn collapse_watch_paths_dedups_descendants_without_prefix_false_positives() {
+        let collapsed = collapse_watch_paths(vec![
+            PathBuf::from("/Users/moritz/dev/projects/wsgc"),
+            PathBuf::from("/Users/moritz/dev"),
+            PathBuf::from("/Users/moritz/dev"),
+            PathBuf::from("/Users/moritz/dev2"),
+            PathBuf::from("/Users/moritz/dev/projects"),
+        ]);
+        assert_eq!(
+            collapsed,
+            vec![
+                PathBuf::from("/Users/moritz/dev"),
+                PathBuf::from("/Users/moritz/dev2"),
+            ]
+        );
+
+        let with_root = collapse_watch_paths(vec![
+            PathBuf::from("/Users/moritz/dev"),
+            PathBuf::from("/"),
+        ]);
+        assert_eq!(with_root, vec![PathBuf::from("/")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_resolve_watch_volumes_filters_paths_and_hashes_watch_set() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("alpha");
+        let a_child = a.join("nested");
+        let b = tmp.path().join("beta");
+        let missing = tmp.path().join("does_not_exist");
+        std::fs::create_dir_all(&a_child).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        let (paths_ab, uuid_ab, untracked_ab) = macos::resolve_watch_volumes(&[
+            a_child.clone(),
+            a.clone(),
+            b.clone(),
+            missing.clone(),
+        ])
+        .expect("resolve_watch_volumes must succeed for existing temp dirs");
+
+        let canon_a = normalize_event_path(&std::fs::canonicalize(&a).unwrap());
+        let canon_b = normalize_event_path(&std::fs::canonicalize(&b).unwrap());
+        assert_eq!(paths_ab, vec![canon_a.clone(), canon_b]);
+        assert!(!paths_ab.contains(&PathBuf::from("/")));
+        assert!(untracked_ab.is_empty());
+        assert!(uuid_ab.contains("#paths="));
+
+        // Changing watch_roots must change `combined_uuid` to force a clean re-bookmark.
+        let (paths_a, uuid_a, _) = macos::resolve_watch_volumes(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(paths_a, vec![canon_a]);
+        assert_ne!(uuid_ab, uuid_a);
+
+        // No existing dirs -> fallback to ["/"].
+        let (paths_fallback, _, _) = macos::resolve_watch_volumes(&[missing]).unwrap();
+        assert_eq!(paths_fallback, vec![PathBuf::from("/")]);
     }
 }

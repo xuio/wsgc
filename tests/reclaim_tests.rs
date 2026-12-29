@@ -405,6 +405,8 @@ fn plan_and_apply_cold_compression_respects_ratio_idle_age_and_safety_guards() {
             t3_detail: "idle".into(),
             markers: Vec::new(),
             top_extensions: exts.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            is_dated_backup: false,
+            regenerable_hint_bytes: 0,
         }
     };
 
@@ -1043,6 +1045,8 @@ fn compress_cold_detects_already_compressed_files_and_blocks_redundant_recompres
                 t3_detail: "idle".into(),
                 markers: Vec::new(),
                 top_extensions: vec![(".log".into(), total_size)],
+                is_dated_backup: false,
+                regenerable_hint_bytes: 0,
             }],
         },
         provenance: Default::default(),

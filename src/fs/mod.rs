@@ -61,6 +61,12 @@ const DEFAULT_MAX_CACHE_DEPTH: usize = 3;
 /// another level for finer-grained child caching before falling back to a direct bulk walk.
 const HIERARCHICAL_RECURSE_MIN_FILES: u64 = 500;
 
+/// Bookmark key inside `fs_bookmarks` tracking the last time `DirSizeCache::prune_stale` ran.
+const DIR_CACHE_LAST_PRUNE_KEY: &str = "wsgc:dir_cache_last_prune";
+
+/// Minimum interval (1 hour) between `DirSizeCache::prune_stale` write transactions.
+const DIR_CACHE_PRUNE_INTERVAL_SECS: i64 = 3_600;
+
 /// Hard-coded non-overridable path components that wsgc will NEVER delete or quarantine.
 const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets", "sops"];
 
@@ -423,15 +429,50 @@ impl DirSizeCache {
     }
 
     /// Drop cached directory and git-verdict entries older than 30 days relative to `now_ts`.
+    ///
+    /// Throttled to at most once per hour via `fs_bookmarks["wsgc:dir_cache_last_prune"]`
+    /// so warm scans execute zero SQLite write transactions.
     pub fn prune_stale(&self, now_ts: i64) -> usize {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let last_prune: Option<i64> = conn
+            .query_row(
+                "SELECT updated_at FROM fs_bookmarks WHERE key = ?1",
+                params![DIR_CACHE_LAST_PRUNE_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(updated_at) = last_prune
+            && updated_at > 0
+            && now_ts.saturating_sub(updated_at) < DIR_CACHE_PRUNE_INTERVAL_SECS
+        {
+            return 0;
+        }
+
         let cutoff = now_ts - 30 * 86_400;
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute(
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return 0;
+        };
+        let _ = tx.execute(
             "DELETE FROM git_verdicts WHERE cached_at < ?1",
             params![cutoff],
         );
-        conn.execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
-            .unwrap_or(0)
+        let deleted = tx
+            .execute("DELETE FROM dir_sizes WHERE cached_at < ?1", params![cutoff])
+            .unwrap_or(0);
+        let _ = tx.execute(
+            "INSERT INTO fs_bookmarks (
+                 key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+             )
+             VALUES (?1, '', 0, 0, ?2, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                 updated_at = excluded.updated_at,
+                 full_reconcile_at = excluded.full_reconcile_at",
+            params![DIR_CACHE_LAST_PRUNE_KEY, now_ts],
+        );
+        let _ = tx.commit();
+        deleted
     }
 
     /// Fetch a persisted kernel filesystem change bookmark (`fs_bookmarks` table).
@@ -2565,5 +2606,56 @@ mod tests {
             "expected clean_child sentinel + live dirty_child bytes, got {}",
             s_dirty.total_bytes
         );
+    }
+
+    #[test]
+    fn prune_stale_is_throttled_to_once_per_hour() {
+        let tmp = TempDir::new().unwrap();
+        let cache = DirSizeCache::open(tmp.path()).unwrap();
+        let base_ts: i64 = 1_800_000_000;
+
+        let insert_row = |path: &str, cached_at: i64| {
+            cache.upsert_batch(
+                &[CacheUpsertRow {
+                    path: PathBuf::from(path),
+                    dev: 1,
+                    top_mtime: cached_at,
+                    top_ctime: cached_at,
+                    stats: DirStats {
+                        total_bytes: 4096,
+                        file_count: 1,
+                        newest_mtime_secs: cached_at,
+                        ..Default::default()
+                    },
+                }],
+                cached_at,
+            );
+        };
+
+        // Insert a stale row (> 30 days old) and a fresh row.
+        insert_row("/tmp/stale_1", base_ts - 35 * 86_400);
+        insert_row("/tmp/fresh_1", base_ts - 60);
+
+        // First prune has no recorded timestamp -> runs immediately and deletes stale_1.
+        assert_eq!(cache.prune_stale(base_ts), 1);
+        assert!(cache.lookup("/tmp/stale_1").is_none());
+        assert!(cache.lookup("/tmp/fresh_1").is_some());
+        let bm = cache.get_fs_bookmark(DIR_CACHE_LAST_PRUNE_KEY).unwrap();
+        assert_eq!(bm.updated_at, base_ts);
+
+        // Insert another stale row and call prune_stale 5 minutes later (< 3600s) -> skipped!
+        insert_row("/tmp/stale_2", base_ts - 35 * 86_400);
+        assert_eq!(cache.prune_stale(base_ts + 300), 0);
+        assert!(
+            cache.lookup("/tmp/stale_2").is_some(),
+            "throttled prune_stale within 1h must not execute DELETE"
+        );
+
+        // Call prune_stale at +3600s -> runs and deletes stale_2!
+        assert_eq!(cache.prune_stale(base_ts + 3_600), 1);
+        assert!(cache.lookup("/tmp/stale_2").is_none());
+        assert!(cache.lookup("/tmp/fresh_1").is_some());
+        let bm2 = cache.get_fs_bookmark(DIR_CACHE_LAST_PRUNE_KEY).unwrap();
+        assert_eq!(bm2.updated_at, base_ts + 3_600);
     }
 }

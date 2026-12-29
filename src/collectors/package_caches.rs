@@ -554,6 +554,213 @@ fn collect_inner(
                     &mut local_items,
                 );
             }
+            "rustup_cache" => {
+                for (p, label) in [
+                    ("~/.rustup/tmp", "Rustup temporary download staging"),
+                    ("~/.rustup/downloads", "Rustup archive downloads cache"),
+                ] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        home_override,
+                        "rustup_cache",
+                        label,
+                        &["rustup", "rustc", "cargo"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    ) {
+                        local_matched += 1;
+                    }
+                }
+                if count_non_hidden_subdirs("~/.rustup/toolchains", home_override) >= 2
+                    && inspect_report_only_cache_dir(
+                        "~/.rustup/toolchains",
+                        home_override,
+                        "rustup_toolchains",
+                        "Rustup installed toolchains (report-only; prune unused with `rustup toolchain list`)",
+                        min_bytes,
+                        now,
+                        dir_cache,
+                        &mut local_items,
+                    )
+                {
+                    local_matched += 1;
+                }
+            }
+            "gradle_maven" => {
+                if inspect_removable_cache_dir(
+                    "~/.gradle/caches",
+                    home_override,
+                    "gradle_cache",
+                    "Gradle dependency & build cache",
+                    &["java", "gradle", "mvn"],
+                    cfg,
+                    min_bytes,
+                    now,
+                    proc_snap,
+                    dir_cache,
+                    &mut local_items,
+                ) {
+                    local_matched += 1;
+                }
+                if inspect_report_only_cache_dir(
+                    "~/.m2/repository",
+                    home_override,
+                    "maven_repository",
+                    "Maven local repository cache (report-only)",
+                    min_bytes,
+                    now,
+                    dir_cache,
+                    &mut local_items,
+                ) {
+                    local_matched += 1;
+                }
+            }
+            "conda_mamba" => {
+                for (p, label) in [
+                    ("~/.conda/pkgs", "Conda package cache (~/.conda/pkgs)"),
+                    ("~/miniforge3/pkgs", "Miniforge3 package cache"),
+                    ("~/miniconda3/pkgs", "Miniconda3 package cache"),
+                    (
+                        "~/.local/share/mamba/pkgs",
+                        "Mamba/Micromamba package cache",
+                    ),
+                ] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        home_override,
+                        "conda_pkgs_cache",
+                        label,
+                        &["conda", "mamba", "micromamba"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    ) {
+                        local_matched += 1;
+                    }
+                }
+            }
+            "bun_yarn_deno" => {
+                for (p, kind, label) in [
+                    (
+                        "~/.bun/install/cache",
+                        "bun_cache",
+                        "Bun package install cache",
+                    ),
+                    (
+                        "~/Library/Caches/Yarn",
+                        "yarn_cache",
+                        "Yarn package cache (macOS)",
+                    ),
+                    ("~/.cache/yarn", "yarn_cache", "Yarn package cache"),
+                    (
+                        "~/.cache/deno",
+                        "deno_cache",
+                        "Deno module & compile cache",
+                    ),
+                ] {
+                    if inspect_removable_cache_dir(
+                        p,
+                        home_override,
+                        kind,
+                        label,
+                        &["bun", "yarn", "deno", "node"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    ) {
+                        local_matched += 1;
+                    }
+                }
+            }
+            "cocoapods" => {
+                if inspect_removable_cache_dir(
+                    "~/Library/Caches/CocoaPods",
+                    home_override,
+                    "cocoapods_cache",
+                    "CocoaPods spec & pod cache",
+                    &["pod", "xcodebuild"],
+                    cfg,
+                    min_bytes,
+                    now,
+                    proc_snap,
+                    dir_cache,
+                    &mut local_items,
+                ) {
+                    local_matched += 1;
+                }
+            }
+            "coredevice" => {
+                if (cfg!(target_os = "macos") || home_override.is_some())
+                    && inspect_removable_cache_dir(
+                        "~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches",
+                        home_override,
+                        "coredevice_cache",
+                        "Apple CoreDevice service cache",
+                        &["CoreDeviceService", "Xcode", "devicectl"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    )
+                {
+                    local_matched += 1;
+                }
+            }
+            "xcode_caches" => {
+                if (cfg!(target_os = "macos") || home_override.is_some())
+                    && inspect_removable_cache_dir(
+                        "~/Library/Caches/com.apple.dt.Xcode",
+                        home_override,
+                        "xcode_caches",
+                        "Xcode IDE cache (com.apple.dt.Xcode)",
+                        &["Xcode", "xcodebuild", "swift-frontend"],
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    )
+                {
+                    local_matched += 1;
+                }
+            }
+            "macos_library_caches_untracked" => {
+                if cfg!(target_os = "macos") || home_override.is_some() {
+                    local_matched += inspect_untracked_macos_library_caches(
+                        home_override,
+                        min_bytes.max(512 * 1024 * 1024),
+                        now,
+                        dir_cache,
+                        &mut local_items,
+                    );
+                }
+            }
+            "homebrew_old_versions" => {
+                if cfg!(target_os = "macos") || home_override.is_some() {
+                    local_matched += inspect_homebrew_old_versions(
+                        home_override,
+                        cfg,
+                        min_bytes,
+                        now,
+                        proc_snap,
+                        dir_cache,
+                        &mut local_items,
+                    );
+                }
+            }
             _ => {}
         }
 
@@ -985,6 +1192,8 @@ fn inspect_untracked_xdg_caches(
         "codex-runtimes",
         "lima",
         "nix",
+        "yarn",
+        "deno",
     ];
     let Some(base) = resolve_cache_path("~/.cache", home_override) else {
         return 0;
@@ -1051,6 +1260,305 @@ fn inspect_untracked_xdg_caches(
     let count = found.len();
     out.extend(found);
     count
+}
+
+fn count_non_hidden_subdirs(raw_path: &str, home_override: Option<&Path>) -> usize {
+    let Some(base) = resolve_cache_path(raw_path, home_override) else {
+        return 0;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&base) else {
+        return 0;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                return false;
+            }
+            std::fs::symlink_metadata(entry.path())
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// macOS-only: discover large (`>= min_bytes`) subdirectories under `~/Library/Caches/*`
+/// not already covered by named targets or sensitive Apple system daemons, strictly report-only.
+fn inspect_untracked_macos_library_caches(
+    home_override: Option<&Path>,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    const NAMED_MACOS_LIBRARY_CACHES: &[&str] = &[
+        "Homebrew",
+        "org.swift.swiftpm",
+        "swiftpm-testing-helper",
+        "esphome",
+        "go-build",
+        "pip",
+        "ms-playwright",
+        "camoufox",
+        "rattler",
+        "com.openai.codex",
+        "lima",
+        "com.spotify.client",
+        "Arc",
+        "Yarn",
+        "CocoaPods",
+        "com.apple.dt.Xcode",
+    ];
+    const APPLE_SYSTEM_DAEMON_CACHES: &[&str] = &[
+        "CloudKit",
+        "GeoServices",
+        "PassKit",
+        "com.apple.bird",
+        "com.apple.nsurlsessiond",
+        "com.apple.Safari",
+        "com.apple.iCloudHelper",
+        "FamilyCircle",
+        "com.apple.helpd",
+    ];
+
+    let Some(base) = resolve_cache_path("~/Library/Caches", home_override) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return 0;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || name.ends_with(".ShipIt")
+            || name.ends_with("-updater")
+            || NAMED_MACOS_LIBRARY_CACHES.contains(&name.as_str())
+            || APPLE_SYSTEM_DAEMON_CACHES.contains(&name.as_str())
+        {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            candidates.push(p);
+        }
+    }
+    candidates.sort();
+
+    let eval_one = |p: &PathBuf| -> Option<CollectorItem> {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            p,
+            meta.dev(),
+            now.timestamp(),
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        if stats.total_bytes < min_bytes {
+            return None;
+        }
+        let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+        Some(CollectorItem {
+            id: String::new(),
+            collector: "package_caches".into(),
+            kind: "macos_library_cache_untracked".into(),
+            label: format!(
+                "Untracked ~/Library/Caches/{} (report-only)",
+                crate::fs::sanitize_basename(p)
+            ),
+            path: Some(p.clone()),
+            size_bytes: stats.total_bytes,
+            reclaimable_bytes: 0,
+            idle_hours: Some(idle_hours),
+            eligible: false,
+            action: crate::config::CollectorAction::Report,
+            prune_op: CollectorPruneOp::None,
+            block_reasons: vec!["unclassified ~/Library/Caches subdir (report-only)".into()],
+        })
+    };
+
+    let found: Vec<CollectorItem> = if candidates.len() > 1 {
+        candidates.par_iter().filter_map(eval_one).collect()
+    } else {
+        candidates.iter().filter_map(eval_one).collect()
+    };
+    let count = found.len();
+    out.extend(found);
+    count
+}
+
+/// macOS-only: inspect Homebrew Cellar directories directly via `read_dir` (zero subprocess!)
+/// to measure superseded formula versions when a formula has >= 2 installed versions.
+#[allow(clippy::too_many_arguments)]
+fn inspect_homebrew_old_versions(
+    home_override: Option<&Path>,
+    cfg: &PackageCachesCollectorConfig,
+    min_bytes: u64,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: DirCacheView<'_>,
+    out: &mut Vec<CollectorItem>,
+) -> usize {
+    let cellar_roots: [PathBuf; 2] = if let Some(home) = home_override {
+        [
+            home.join("opt/homebrew/Cellar"),
+            home.join("usr/local/Cellar"),
+        ]
+    } else {
+        [
+            PathBuf::from("/opt/homebrew/Cellar"),
+            PathBuf::from("/usr/local/Cellar"),
+        ]
+    };
+
+    let mut superseded_dirs: Vec<(PathBuf, u64)> = Vec::new();
+    let mut formula_count = 0usize;
+    let mut primary_cellar: Option<PathBuf> = None;
+
+    for cellar in cellar_roots {
+        let Ok(cmeta) = std::fs::symlink_metadata(&cellar) else {
+            continue;
+        };
+        if !cmeta.is_dir() || cmeta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(formulae) = std::fs::read_dir(&cellar) else {
+            continue;
+        };
+        for formula_entry in formulae.flatten() {
+            let fname = formula_entry.file_name();
+            if fname.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let formula_path = formula_entry.path();
+            let Ok(fmeta) = std::fs::symlink_metadata(&formula_path) else {
+                continue;
+            };
+            if !fmeta.is_dir() || fmeta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(ver_entries) = std::fs::read_dir(&formula_path) else {
+                continue;
+            };
+            let mut versions: Vec<(i64, PathBuf, u64)> = Vec::new();
+            for ver_entry in ver_entries.flatten() {
+                let vname = ver_entry.file_name();
+                if vname.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let ver_path = ver_entry.path();
+                if let Ok(vmeta) = std::fs::symlink_metadata(&ver_path)
+                    && vmeta.is_dir()
+                    && !vmeta.file_type().is_symlink()
+                {
+                    versions.push((vmeta.mtime(), ver_path, vmeta.dev()));
+                }
+            }
+            if versions.len() < 2 {
+                continue;
+            }
+            versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            formula_count += 1;
+            if primary_cellar.is_none() {
+                primary_cellar = Some(cellar.clone());
+            }
+            for (_, old_path, old_dev) in versions.into_iter().skip(1) {
+                superseded_dirs.push((old_path, old_dev));
+            }
+        }
+    }
+
+    if superseded_dirs.is_empty() {
+        return 0;
+    }
+
+    let measure_one = |(path, dev): &(PathBuf, u64)| -> Option<(u64, i64)> {
+        let stats = measure_directory_cached_with_delta(
+            dir_cache.cache,
+            path,
+            *dev,
+            now.timestamp(),
+            CACHE_DIR_STABLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            dir_cache.delta,
+        )
+        .ok()?;
+        Some((stats.total_bytes, stats.newest_mtime_secs))
+    };
+
+    let measured: Vec<(u64, i64)> = if superseded_dirs.len() > 1 {
+        superseded_dirs.par_iter().filter_map(measure_one).collect()
+    } else {
+        superseded_dirs.iter().filter_map(measure_one).collect()
+    };
+
+    let total_bytes: u64 = measured.iter().map(|(b, _)| *b).sum();
+    if total_bytes < min_bytes {
+        return 0;
+    }
+
+    let newest_mtime = measured
+        .iter()
+        .map(|(_, m)| *m)
+        .max()
+        .unwrap_or_else(|| now.timestamp());
+    let idle_hours = ((now.timestamp() - newest_mtime).max(0) as f64) / 3600.0;
+
+    let mut blocks = Vec::new();
+    if proc_snap.any_process_named(&["brew"]) {
+        blocks.push(format!("active tool process ({:?}) detected", ["brew"]));
+    }
+    if idle_hours < cfg.native_prune_cooldown_hours as f64 {
+        blocks.push(format!(
+            "idle {:.1}h < required {}h",
+            idle_hours, cfg.native_prune_cooldown_hours
+        ));
+    }
+    if !proc_snap.healthy {
+        blocks.push("os_process: process inspection unhealthy (fail-closed)".into());
+    } else {
+        for (old_path, _) in &superseded_dirs {
+            let pv = proc_snap.check_path(old_path);
+            if pv.state != ActivityState::Idle {
+                blocks.push(format!("os_process: {}", pv.reason));
+                break;
+            }
+        }
+    }
+
+    let eligible = blocks.is_empty();
+    out.push(CollectorItem {
+        id: String::new(),
+        collector: "package_caches".into(),
+        kind: "homebrew_superseded_cellar".into(),
+        label: format!(
+            "Homebrew superseded Cellar versions ({} old version(s) across {} formula(e))",
+            superseded_dirs.len(),
+            formula_count
+        ),
+        path: primary_cellar,
+        size_bytes: total_bytes,
+        reclaimable_bytes: total_bytes,
+        idle_hours: Some(idle_hours),
+        eligible,
+        action: cfg.action,
+        prune_op: CollectorPruneOp::BrewCleanup { prune_days: 1 },
+        block_reasons: blocks,
+    });
+    1
 }
 
 #[cfg(test)]
@@ -1192,6 +1700,259 @@ mod tests {
                 .block_reasons
                 .iter()
                 .any(|b| b.contains("os_process"))
+        );
+    }
+
+    fn idle_proc_snap() -> ProcessSnapshot {
+        ProcessSnapshot {
+            healthy: true,
+            detail: "synthetic idle".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        }
+    }
+
+    fn set_mtime_secs(path: &Path, secs: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: secs as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: secs as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn rustup_cache_surfaces_removable_tmp_downloads_and_multi_toolchains_report_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+
+        let rustup_tmp = home.join(".rustup/tmp");
+        let rustup_dl = home.join(".rustup/downloads");
+        let tc1 = home.join(".rustup/toolchains/stable-aarch64-apple-darwin");
+        std::fs::create_dir_all(&rustup_tmp).unwrap();
+        std::fs::create_dir_all(&rustup_dl).unwrap();
+        std::fs::create_dir_all(&tc1).unwrap();
+        std::fs::write(rustup_tmp.join("part.tar.xz"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(rustup_dl.join("rust.tar.xz"), vec![2u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(tc1.join("rustc"), vec![3u8; 2 * 1024 * 1024]).unwrap();
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 24,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["rustup_cache".into()],
+        };
+        let cold_now = Utc::now() + chrono::Duration::hours(48);
+
+        // With only 1 toolchain, toolchains MUST NOT be emitted.
+        let mut next_id = 1;
+        let rep1 = collect_with_cache_in_home(&cfg, home, cold_now, &idle_proc_snap(), None, &mut next_id);
+        assert_eq!(rep1.items.len(), 2);
+        assert!(rep1.items.iter().all(|i| i.kind == "rustup_cache" && i.eligible));
+
+        // Add a second toolchain -> ~/.rustup/toolchains MUST now be emitted strictly report-only!
+        let tc2 = home.join(".rustup/toolchains/nightly-aarch64-apple-darwin");
+        std::fs::create_dir_all(&tc2).unwrap();
+        std::fs::write(tc2.join("rustc"), vec![4u8; 2 * 1024 * 1024]).unwrap();
+
+        let mut next_id = 1;
+        let rep2 = collect_with_cache_in_home(&cfg, home, cold_now, &idle_proc_snap(), None, &mut next_id);
+        assert_eq!(rep2.items.len(), 3);
+        let tc_item = rep2
+            .items
+            .iter()
+            .find(|i| i.kind == "rustup_toolchains")
+            .expect("expected rustup_toolchains item when >= 2 toolchains");
+        assert!(!tc_item.eligible);
+        assert_eq!(tc_item.action, CollectorAction::Report);
+        assert!(matches!(tc_item.prune_op, CollectorPruneOp::None));
+        assert!(tc_item.label.contains("rustup toolchain list"));
+
+        // Active `cargo` process blocks removable tmp/downloads!
+        let mut busy = idle_proc_snap();
+        busy.running_comms.insert("cargo".into());
+        let mut next_id = 1;
+        let rep_busy = collect_with_cache_in_home(&cfg, home, cold_now, &busy, None, &mut next_id);
+        for item in rep_busy.items.iter().filter(|i| i.kind == "rustup_cache") {
+            assert!(!item.eligible);
+            assert!(item.block_reasons.iter().any(|r| r.contains("active tool")));
+        }
+    }
+
+    #[test]
+    fn bun_yarn_deno_caches_respect_process_and_idle_gates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+
+        for rel in [
+            ".bun/install/cache/pkg.tgz",
+            "Library/Caches/Yarn/v6/pkg.tgz",
+            ".cache/yarn/v6/pkg.tgz",
+            ".cache/deno/deps/mod.js",
+        ] {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![7u8; 2 * 1024 * 1024]).unwrap();
+        }
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 24,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["bun_yarn_deno".into()],
+        };
+        let cold_now = Utc::now() + chrono::Duration::hours(48);
+
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(&cfg, home, cold_now, &idle_proc_snap(), None, &mut next_id);
+        assert_eq!(rep.items.len(), 4);
+        assert!(rep.items.iter().all(|i| i.eligible));
+        assert!(rep.items.iter().all(|i| matches!(i.prune_op, CollectorPruneOp::RemoveDirChecked { .. })));
+
+        let mut busy = idle_proc_snap();
+        busy.running_comms.insert("deno".into());
+        let mut next_id = 1;
+        let rep_busy = collect_with_cache_in_home(&cfg, home, cold_now, &busy, None, &mut next_id);
+        assert_eq!(rep_busy.items.len(), 4);
+        assert!(rep_busy.items.iter().all(|i| !i.eligible));
+    }
+
+    #[test]
+    fn macos_library_caches_untracked_excludes_named_and_apple_daemons() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let lib_caches = home.join("Library/Caches");
+
+        let make_sparse_cache = |dir_name: &str, mib: u64| {
+            let dir = lib_caches.join(dir_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = std::fs::File::create(dir.join("blob.bin")).unwrap();
+            f.set_len(mib * 1024 * 1024).unwrap();
+        };
+
+        // Named targets, ShipIt/updater, and sensitive Apple system daemons MUST be skipped.
+        make_sparse_cache("Homebrew", 600);
+        make_sparse_cache("Yarn", 600);
+        make_sparse_cache("CocoaPods", 600);
+        make_sparse_cache("com.apple.dt.Xcode", 600);
+        make_sparse_cache("com.example.App.ShipIt", 600);
+        make_sparse_cache("foo-updater", 600);
+        make_sparse_cache("CloudKit", 600);
+        make_sparse_cache("com.apple.bird", 600);
+        make_sparse_cache("com.apple.Safari", 600);
+        // Below 512 MiB floor MUST be skipped even when cfg.min_size_mib = 1.
+        make_sparse_cache("com.example.SmallApp", 100);
+        // Large untracked app cache >= 512 MiB MUST be emitted strictly report-only!
+        make_sparse_cache("com.jetbrains.IntelliJ", 600);
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 24,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["macos_library_caches_untracked".into()],
+        };
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(
+            &cfg,
+            home,
+            Utc::now() + chrono::Duration::hours(48),
+            &idle_proc_snap(),
+            None,
+            &mut next_id,
+        );
+        assert_eq!(rep.items.len(), 1);
+        let item = &rep.items[0];
+        assert_eq!(item.kind, "macos_library_cache_untracked");
+        assert!(item.label.contains("com.jetbrains.IntelliJ"));
+        assert!(!item.eligible);
+        assert_eq!(item.action, CollectorAction::Report);
+        assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        assert_eq!(item.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn homebrew_old_versions_measures_only_superseded_versions_and_blocks_on_brew() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let cellar = home.join("opt/homebrew/Cellar");
+
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(30)).timestamp();
+        let mid_ts = (now - chrono::Duration::days(10)).timestamp();
+        let new_ts = (now - chrono::Duration::hours(2)).timestamp();
+
+        // Single-version formula -> MUST NOT contribute.
+        let single = cellar.join("ripgrep/14.1.0");
+        std::fs::create_dir_all(&single).unwrap();
+        std::fs::write(single.join("rg"), vec![1u8; 5 * 1024 * 1024]).unwrap();
+        set_mtime_secs(&single, old_ts);
+
+        // Multi-version formula -> keep newest (3.12.5, 4 MiB), count old (3.12.1, 2 MiB) + mid (3.12.3, 3 MiB) = 5 MiB!
+        let py_old = cellar.join("python@3.12/3.12.1");
+        let py_mid = cellar.join("python@3.12/3.12.3");
+        let py_new = cellar.join("python@3.12/3.12.5");
+        for (dir, mb, ts) in [
+            (&py_old, 2usize, old_ts),
+            (&py_mid, 3usize, mid_ts),
+            (&py_new, 4usize, new_ts),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let bin = dir.join("python3");
+            std::fs::write(&bin, vec![2u8; mb * 1024 * 1024]).unwrap();
+            set_mtime_secs(&bin, ts);
+            set_mtime_secs(dir, ts);
+        }
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["homebrew_old_versions".into()],
+        };
+
+        let mut next_id = 1;
+        let rep = collect_with_cache_in_home(&cfg, home, now, &idle_proc_snap(), None, &mut next_id);
+        assert_eq!(rep.items.len(), 1);
+        let item = &rep.items[0];
+        assert_eq!(item.kind, "homebrew_superseded_cellar");
+        assert!(matches!(
+            item.prune_op,
+            CollectorPruneOp::BrewCleanup { prune_days: 1 }
+        ));
+        // Only the two older versions (2 MiB + 3 MiB = 5 MiB) are counted, NOT newest (4 MiB) or ripgrep (5 MiB)!
+        assert_eq!(item.size_bytes, 5 * 1024 * 1024);
+        assert!(item.eligible, "expected eligible, got {:?}", item.block_reasons);
+
+        // Active `brew` process MUST block!
+        let mut busy_brew = idle_proc_snap();
+        busy_brew.running_comms.insert("brew".into());
+        let mut next_id = 1;
+        let rep_busy = collect_with_cache_in_home(&cfg, home, now, &busy_brew, None, &mut next_id);
+        assert_eq!(rep_busy.items.len(), 1);
+        assert!(!rep_busy.items[0].eligible);
+        assert!(
+            rep_busy.items[0]
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("brew"))
         );
     }
 }

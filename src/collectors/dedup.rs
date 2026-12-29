@@ -36,6 +36,12 @@ const DEDUP_DIR_INDEX_TTL_SECS: i64 = 6 * 3_600;
 /// Prune `dedup_dir_index` rows older than 7 days.
 const DEDUP_DIR_INDEX_PRUNE_SECS: i64 = 7 * 86_400;
 
+/// Key in `dedup_meta` tracking the last time `HashCache::prune_stale` ran.
+const DEDUP_META_LAST_PRUNE_KEY: &str = "last_prune_at";
+
+/// Minimum interval (1 hour) between `HashCache::prune_stale` write transactions.
+const DEDUP_PRUNE_INTERVAL_SECS: i64 = 3_600;
+
 /// Switch recursive directory traversal to an iterative heap stack past this depth.
 const MAX_RECURSIVE_DEPTH: usize = 64;
 
@@ -144,6 +150,10 @@ impl HashCache {
                  scanned_files INTEGER NOT NULL,
                  already_cloned_skipped INTEGER NOT NULL,
                  groups_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS dedup_meta (
+                 k TEXT PRIMARY KEY,
+                 v INTEGER NOT NULL
              );",
         )
         .ok()?;
@@ -410,21 +420,52 @@ impl HashCache {
         let _ = tx.commit();
     }
 
-    fn prune_stale(&self, now_ts: i64) {
+    /// Prune expired hash, dir-index, and report-cache rows, throttled to at most once
+    /// per hour via `dedup_meta["last_prune_at"]` so warm scans avoid SQLite write overhead.
+    fn prune_stale(&mut self, now_ts: i64) {
+        let last_prune: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT v FROM dedup_meta WHERE k = ?1",
+                params![DEDUP_META_LAST_PRUNE_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(ts) = last_prune
+            && ts > 0
+            && now_ts.saturating_sub(ts) < DEDUP_PRUNE_INTERVAL_SECS
+        {
+            return;
+        }
+
         let hash_cutoff = now_ts - 30 * 86_400;
-        let _ = self.conn.execute(
+        let dir_cutoff = now_ts - DEDUP_DIR_INDEX_PRUNE_SECS;
+        let Ok(tx) = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let _ = tx.execute(
             "DELETE FROM file_hashes_blake3 WHERE updated_at < ?1",
             params![hash_cutoff],
         );
-        let dir_cutoff = now_ts - DEDUP_DIR_INDEX_PRUNE_SECS;
-        let _ = self.conn.execute(
+        let _ = tx.execute(
             "DELETE FROM dedup_dir_index WHERE cached_at < ?1",
             params![dir_cutoff],
         );
-        let _ = self.conn.execute(
+        let _ = tx.execute(
             "DELETE FROM dedup_report_cache WHERE cached_at < ?1",
             params![dir_cutoff],
         );
+        let _ = tx.execute(
+            "INSERT INTO dedup_meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![DEDUP_META_LAST_PRUNE_KEY, now_ts],
+        );
+        let _ = tx.commit();
     }
 }
 
@@ -2082,5 +2123,64 @@ mod tests {
         assert_eq!(rep3.items.len(), 1);
         assert_eq!(rep3.items[0].size_bytes, (payload.len() as u64) * 3);
         assert_eq!(rep3.items[0].reclaimable_bytes, (payload.len() as u64) * 2);
+    }
+
+    #[test]
+    fn hash_cache_prune_stale_is_throttled_to_once_per_hour() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cache = HashCache::open(tmp.path()).unwrap();
+        let base_ts: i64 = 1_800_000_000;
+
+        // Seed stale entries in all three tables.
+        cache
+            .conn
+            .execute(
+                "INSERT INTO dedup_dir_index (dir_path, dev, top_mtime, top_ctime, min_bytes, max_depth, cached_at, files_json)
+                 VALUES ('/tmp/stale_dir_1', 1, 10, 10, 1024, 3, ?1, '[]')",
+                params![base_ts - 10 * 86_400],
+            )
+            .unwrap();
+        cache.put_report_cache(
+            "old_key",
+            "h",
+            "s",
+            base_ts - 10 * 86_400,
+            0,
+            0,
+            "[]",
+        );
+
+        // First call prunes immediately and records `last_prune_at`.
+        cache.prune_stale(base_ts);
+        let c1: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM dedup_dir_index", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(c1, 0);
+        assert!(cache.get_report_cache("old_key").is_none());
+
+        // Insert another stale row and call prune_stale 10 minutes later (< 3600s) -> skipped!
+        cache
+            .conn
+            .execute(
+                "INSERT INTO dedup_dir_index (dir_path, dev, top_mtime, top_ctime, min_bytes, max_depth, cached_at, files_json)
+                 VALUES ('/tmp/stale_dir_2', 1, 10, 10, 1024, 3, ?1, '[]')",
+                params![base_ts - 10 * 86_400],
+            )
+            .unwrap();
+        cache.prune_stale(base_ts + 600);
+        let c2: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM dedup_dir_index", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(c2, 1, "throttled prune_stale within 1h must not execute DELETE");
+
+        // Call prune_stale at +3600s -> runs and deletes stale_dir_2!
+        cache.prune_stale(base_ts + 3_600);
+        let c3: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM dedup_dir_index", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(c3, 0, "prune_stale after >= 3600s must delete stale rows");
     }
 }
