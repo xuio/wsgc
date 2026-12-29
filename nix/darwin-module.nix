@@ -9,8 +9,14 @@ let
   cfg = config.services.wsgc;
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
-    runtimeInputs = [ cfg.package ];
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+    ];
     text = ''
+      export PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
         run \
         ${lib.optionalString (cfg.prometheusOutputFile != null) "--prometheus-out ${lib.escapeShellArg cfg.prometheusOutputFile}"}

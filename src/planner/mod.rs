@@ -532,26 +532,101 @@ fn evaluate_candidate(
     })
 }
 
-/// Discover ONLY marker-verified regenerable build caches inside a project directory.
-/// Never matches arbitrary folders without sibling project manifest + cache evidence.
+/// Discover ONLY marker-verified regenerable build caches inside a project directory
+/// (up to depth 3 to support monorepos and nested sub-crates/packages).
+/// Never follows symlinks, never crosses devices, never descends inside an already-matched
+/// cache directory (preventing nested `node_modules` double-counting), and never matches
+/// arbitrary folders lacking sibling project manifests + cache markers.
 fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let has_root_node_lock = has_node_lockfile(proj_dir);
+    let mut pending: Vec<(PathBuf, usize)> = vec![(proj_dir.to_path_buf(), 0)];
 
-    // 1. Rust Cargo `target/` — requires sibling Cargo.toml AND cache marker inside target/.
-    let target = proj_dir.join("target");
-    if proj_dir.join("Cargo.toml").is_file()
-        && is_same_dev_dir(&target, expected_dev)
-        && (target.join("CACHEDIR.TAG").is_file()
-            || target.join(".rustc_info.json").is_file()
-            || target.join("debug").is_dir()
-            || target.join("release").is_dir())
-    {
-        found.push(target);
+    while let Some((dir, depth)) = pending.pop() {
+        let mut matched_here: Vec<PathBuf> = Vec::new();
+
+        // 1. Rust Cargo `target/` — requires sibling Cargo.toml AND cache evidence inside target/.
+        let target = dir.join("target");
+        if dir.join("Cargo.toml").is_file()
+            && is_same_dev_dir(&target, expected_dev)
+            && (target.join("CACHEDIR.TAG").is_file()
+                || target.join(".rustc_info.json").is_file()
+                || target.join("debug").is_dir()
+                || target.join("release").is_dir())
+        {
+            matched_here.push(target);
+        }
+
+        // 2. Node `node_modules/` — requires sibling package.json AND a lockfile in this dir or monorepo root.
+        let node_modules = dir.join("node_modules");
+        if dir.join("package.json").is_file()
+            && (has_root_node_lock || has_node_lockfile(&dir))
+            && is_same_dev_dir(&node_modules, expected_dev)
+        {
+            matched_here.push(node_modules);
+        }
+
+        // 3. Python `.venv/` — requires sibling pyproject.toml or requirements.txt + pyvenv.cfg inside.
+        let venv = dir.join(".venv");
+        if (dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file())
+            && is_same_dev_dir(&venv, expected_dev)
+            && venv.join("pyvenv.cfg").is_file()
+        {
+            matched_here.push(venv);
+        }
+
+        // 4. Web build caches `.next/`, `.turbo/` when sibling package.json exists.
+        if dir.join("package.json").is_file() {
+            for sub in [".next", ".turbo"] {
+                let p = dir.join(sub);
+                if is_same_dev_dir(&p, expected_dev) {
+                    matched_here.push(p);
+                }
+            }
+        }
+
+        for m in &matched_here {
+            found.push(m.clone());
+        }
+
+        // Recurse into non-cache, non-denied child directories up to depth 2 (so caches at depth 3 are found).
+        if depth < 2 {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if matched_here.iter().any(|m| m == &child) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if matches!(
+                    name.as_str(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | ".venv"
+                        | ".next"
+                        | ".turbo"
+                        | ".wsgc-quarantine"
+                ) || is_hard_denied_path(&child)
+                {
+                    continue;
+                }
+                if is_same_dev_dir(&child, expected_dev) {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
     }
 
-    // 2. Node `node_modules/` — requires sibling package.json AND a lockfile so it is 100% reproducible.
-    let node_modules = proj_dir.join("node_modules");
-    let has_node_lock = [
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn has_node_lockfile(dir: &Path) -> bool {
+    [
         "package-lock.json",
         "pnpm-lock.yaml",
         "yarn.lock",
@@ -559,34 +634,7 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
         "bun.lockb",
     ]
     .iter()
-    .any(|f| proj_dir.join(f).is_file());
-    if proj_dir.join("package.json").is_file()
-        && has_node_lock
-        && is_same_dev_dir(&node_modules, expected_dev)
-    {
-        found.push(node_modules);
-    }
-
-    // 3. Python `.venv/` — requires sibling pyproject.toml or requirements.txt + pyvenv.cfg inside.
-    let venv = proj_dir.join(".venv");
-    if (proj_dir.join("pyproject.toml").is_file() || proj_dir.join("requirements.txt").is_file())
-        && is_same_dev_dir(&venv, expected_dev)
-        && venv.join("pyvenv.cfg").is_file()
-    {
-        found.push(venv);
-    }
-
-    // 4. Web build caches `.next/`, `.turbo/` when sibling package.json exists.
-    if proj_dir.join("package.json").is_file() {
-        for sub in [".next", ".turbo"] {
-            let p = proj_dir.join(sub);
-            if is_same_dev_dir(&p, expected_dev) {
-                found.push(p);
-            }
-        }
-    }
-
-    found
+    .any(|f| dir.join(f).is_file())
 }
 
 fn find_declared_sim_outputs(

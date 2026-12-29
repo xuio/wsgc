@@ -10,7 +10,13 @@ let
   upsSentinels = cfg.settings.ups_sentinels or [ "/run/xuio-ups-protection/workloads-blocked.json" ];
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
-    runtimeInputs = [ cfg.package ];
+    runtimeInputs = [
+      cfg.package
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+      pkgs.util-linux
+    ];
     text = ''
       exec wsgc --config ${lib.escapeShellArg (toString cfg.policyFile)} \
         run \

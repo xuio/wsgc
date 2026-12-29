@@ -487,3 +487,63 @@ fn advise_export_sanitizes_and_validator_enforces_one_way_authority() {
 
     let _unused: PathBuf = proj;
 }
+
+#[test]
+fn nested_monorepo_caches_discovered_without_double_counting_or_touching_manual_files() {
+    let tmp = TempDir::new().unwrap();
+    let mono = tmp.path().join("projects/my-monorepo");
+
+    // Root pnpm lockfile so nested web workspace node_modules is verified reproducible.
+    std::fs::create_dir_all(&mono).unwrap();
+    std::fs::write(mono.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+    // Depth-2 nested Rust subcrate with target/CACHEDIR.TAG.
+    let subcrate = mono.join("crates/sim");
+    let sub_target = subcrate.join("target");
+    std::fs::create_dir_all(&sub_target).unwrap();
+    std::fs::write(subcrate.join("Cargo.toml"), "[package]\nname = \"sim\"\n").unwrap();
+    std::fs::write(
+        sub_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(sub_target.join("libsim.rlib"), vec![9u8; 4096]).unwrap();
+
+    // Depth-2 nested web package with node_modules AND a nested node_modules inside it (must NOT double count).
+    let web_pkg = mono.join("apps/web");
+    let web_nm = web_pkg.join("node_modules");
+    let nested_nm = web_nm.join("foo/node_modules");
+    std::fs::create_dir_all(&nested_nm).unwrap();
+    std::fs::write(web_pkg.join("package.json"), "{\"name\":\"web\"}\n").unwrap();
+    std::fs::write(web_nm.join("foo/package.json"), "{\"name\":\"foo\"}\n").unwrap();
+    std::fs::write(nested_nm.join("index.js"), "module.exports = {};\n").unwrap();
+
+    // Manual data directory inside the monorepo with a random `target/` lacking Cargo.toml -> MUST be ignored!
+    let manual_target = mono.join("docs/target");
+    std::fs::create_dir_all(&manual_target).unwrap();
+    std::fs::write(manual_target.join("spec.pdf"), vec![1u8; 2048]).unwrap();
+
+    let policy = base_policy(tmp.path(), Mode::Report);
+    let plan = build_plan(&policy).unwrap();
+    let paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
+
+    assert!(
+        paths.contains(&sub_target),
+        "missing nested Rust target: {:?}",
+        paths
+    );
+    assert!(
+        paths.contains(&web_nm),
+        "missing nested web node_modules: {:?}",
+        paths
+    );
+    assert!(
+        !paths.contains(&nested_nm),
+        "double-counted nested node_modules!"
+    );
+    assert!(
+        !paths.contains(&manual_target),
+        "matched unverified docs/target!"
+    );
+    assert_eq!(paths.len(), 2);
+}
