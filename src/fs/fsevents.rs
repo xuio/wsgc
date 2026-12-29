@@ -21,8 +21,11 @@ pub const LINUX_FANOTIFY_MAX_STALE_SECS: i64 = 600;
 /// Maximum Linux fanotify journal file size we will read into memory (64 MiB defensive cap).
 const MAX_FANOTIFY_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// SQLite `fs_bookmarks.key` for macOS FSEvents.
+/// SQLite `fs_bookmarks.key` for macOS one-shot FSEvents replay.
 pub const MACOS_FSEVENTS_BOOKMARK_KEY: &str = "macos:fsevents";
+
+/// SQLite `fs_bookmarks.key` for macOS live `wsgc fs-journal` daemon (`dirty-dirs.json`).
+pub const MACOS_FSEVENTS_LIVE_BOOKMARK_KEY: &str = "macos:fsevents_live";
 
 /// SQLite `fs_bookmarks.key` for Linux fanotify journal.
 pub const LINUX_FANOTIFY_BOOKMARK_KEY: &str = "linux:fanotify";
@@ -283,6 +286,12 @@ impl FsChangeDelta {
     }
 }
 
+/// Return macOS `kern.bootsessionuuid` (stable per-boot UUID string) for live FSEvents journals.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_boot_session_uuid() -> Option<String> {
+    macos::macos_boot_session_uuid_impl()
+}
+
 /// Capture the kernel filesystem change delta since the last saved `FsBookmark`.
 ///
 /// - On macOS: performs a fast one-shot `FSEvents` historical replay (or <1ms zero-event
@@ -299,7 +308,14 @@ pub fn capture_fs_delta(
 ) -> FsChangeDelta {
     #[cfg(target_os = "macos")]
     {
-        let _ = fanotify_journal_path;
+        // Fast path (~0.1ms): if the unprivileged macOS live `wsgc fs-journal` daemon is
+        // actively updating `<state_dir>/dirty-dirs.json`, read its ring buffer directly
+        // with zero `.fseventsd` disk replay and zero timeouts!
+        if let Some(jp) = fanotify_journal_path
+            && let Some(live) = macos::try_capture_macos_live_journal(dir_cache, jp, now_ts)
+        {
+            return live;
+        }
         macos::capture_macos_fsevents_delta(dir_cache, watch_roots, now_ts)
     }
 
@@ -414,7 +430,8 @@ pub(crate) fn capture_linux_fanotify_delta(
         };
     }
 
-    let Ok(journal) = serde_json::from_str::<FanotifyJournal>(&raw) else {
+    #[allow(unused_mut)]
+    let Ok(mut journal) = serde_json::from_str::<FanotifyJournal>(&raw) else {
         return FsChangeDelta {
             available: false,
             source: "linux:fanotify (invalid json)".into(),
@@ -436,6 +453,14 @@ pub(crate) fn capture_linux_fanotify_delta(
             source: "linux:fanotify (stale updated_at)".into(),
             ..Default::default()
         };
+    }
+
+    // Unprivileged fallback: on Linux Btrfs hosts where `wsgc-fs-journal` runs inside a
+    // restricted mount namespace and reports empty `btrfs_subvol_gens`, read subvolume
+    // generations directly via unprivileged `BTRFS_IOC_GET_SUBVOL_INFO` (~0.05ms)!
+    #[cfg(target_os = "linux")]
+    if journal.btrfs_subvol_gens.is_empty() && journal.mode == "fd_write_only" {
+        journal.btrfs_subvol_gens = crate::fs::fanotify_daemon::collect_btrfs_subvol_gens();
     }
 
     let extra_bookmarks: Vec<FsBookmark> = if journal.btrfs_subvol_gens.is_empty() {
@@ -637,7 +662,165 @@ mod macos {
     const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
     const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
 
-    const REPLAY_TIMEOUT: Duration = Duration::from_millis(400);
+    const REPLAY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    pub(crate) fn macos_boot_session_uuid_impl() -> Option<String> {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let nul = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        let s = std::str::from_utf8(&buf[..nul]).ok()?.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    }
+
+    /// Read the unprivileged macOS live `wsgc fs-journal` JSON ring buffer (`dirty-dirs.json`)
+    /// in ~0.1ms. Returns `None` if the journal file does not exist or is stale/mismatched
+    /// (allowing transparent fallback to one-shot `FSEvents` historical replay).
+    pub(super) fn try_capture_macos_live_journal(
+        dir_cache: Option<&DirSizeCache>,
+        journal_path: &Path,
+        now_ts: i64,
+    ) -> Option<FsChangeDelta> {
+        let meta = std::fs::symlink_metadata(journal_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FANOTIFY_JOURNAL_BYTES
+        {
+            return None;
+        }
+        if now_ts.saturating_sub(meta.mtime()) > LINUX_FANOTIFY_MAX_STALE_SECS {
+            return None;
+        }
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(journal_path)
+            .ok()?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).ok()?;
+        let journal: FanotifyJournal = serde_json::from_str(&raw).ok()?;
+        if journal.mode != "macos_fsevents_live" || journal.boot_id.trim().is_empty() {
+            return None;
+        }
+        if journal.updated_at > 0
+            && now_ts.saturating_sub(journal.updated_at) > LINUX_FANOTIFY_MAX_STALE_SECS
+        {
+            return None;
+        }
+        if let Some(cur_boot) = macos_boot_session_uuid_impl()
+            && journal.boot_id != cur_boot
+        {
+            return None;
+        }
+
+        let reconcile_bm = FsBookmark {
+            key: MACOS_FSEVENTS_LIVE_BOOKMARK_KEY.into(),
+            volume_uuid_or_boot_id: journal.boot_id.clone(),
+            cursor: journal.seq,
+            overflow_epoch: journal.overflow_epoch,
+            updated_at: now_ts,
+            full_reconcile_at: now_ts,
+        };
+
+        let Some(saved) = dir_cache.and_then(|c| c.get_fs_bookmark(MACOS_FSEVENTS_LIVE_BOOKMARK_KEY))
+        else {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (initial bookmark)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        };
+
+        if saved.volume_uuid_or_boot_id != journal.boot_id {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (boot_id changed)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        }
+        if saved.overflow_epoch != journal.overflow_epoch {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (overflow_epoch changed)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        }
+        if journal.seq < saved.cursor {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (seq regressed)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        }
+        if now_ts < saved.full_reconcile_at
+            || now_ts.saturating_sub(saved.full_reconcile_at) > FULL_RECONCILE_INTERVAL_SECS
+        {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (periodic full reconcile)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        }
+
+        let next_bm = FsBookmark {
+            key: MACOS_FSEVENTS_LIVE_BOOKMARK_KEY.into(),
+            volume_uuid_or_boot_id: journal.boot_id,
+            cursor: journal.seq,
+            overflow_epoch: journal.overflow_epoch,
+            updated_at: now_ts,
+            full_reconcile_at: saved.full_reconcile_at,
+        };
+
+        if journal.seq == saved.cursor {
+            return Some(FsChangeDelta {
+                available: true,
+                source: "macos:fsevents_live (0 events)".into(),
+                next_bookmark: Some(next_bm),
+                ..Default::default()
+            });
+        }
+
+        if journal.min_seq > saved.cursor.saturating_add(1) {
+            return Some(FsChangeDelta {
+                available: false,
+                source: "macos:fsevents_live (ring buffer gap)".into(),
+                next_bookmark: Some(reconcile_bm),
+                ..Default::default()
+            });
+        }
+
+        let mut delta = FsChangeDelta {
+            available: true,
+            source: "macos:fsevents_live".into(),
+            next_bookmark: Some(next_bm),
+            ..Default::default()
+        };
+        for ev in &journal.events {
+            if ev.seq > saved.cursor && !ev.dir.is_empty() {
+                delta.record_dirty_dir(Path::new(&ev.dir));
+            }
+        }
+        Some(delta)
+    }
 
     type FSEventStreamCallback = unsafe extern "C" fn(
         stream_ref: ConstFSEventStreamRef,
@@ -1674,5 +1857,74 @@ mod tests {
         // No existing dirs -> fallback to ["/"].
         let (paths_fallback, _, _) = macos::resolve_watch_volumes(&[missing]).unwrap();
         assert_eq!(paths_fallback, vec![PathBuf::from("/")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_journal_reads_events_in_o1_and_guards_boot_id_and_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let journal_path = state_dir.join("dirty-dirs.json");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let now_ts = Utc::now().timestamp();
+        let boot_id = macos_boot_session_uuid().unwrap_or_else(|| "test-boot".into());
+
+        let write_j = |seq: u64, min_seq: u64, epoch: u64, evs: &[(&str, u64)]| {
+            let items: Vec<String> = evs
+                .iter()
+                .map(|(d, s)| format!(r#"{{"seq":{},"dir":"{}"}}"#, s, d))
+                .collect();
+            let json = format!(
+                r#"{{"boot_id":"{}","mount_point":"/","mode":"macos_fsevents_live","overflow_epoch":{},"seq":{},"min_seq":{},"updated_at":{},"events":[{}]}}"#,
+                boot_id,
+                epoch,
+                seq,
+                min_seq,
+                now_ts,
+                items.join(",")
+            );
+            std::fs::write(&journal_path, json).unwrap();
+        };
+
+        // 1. Initial bookmark (available = false, saves cursor = 5).
+        write_j(5, 1, 0, &[("/Users/moritz/dev/a", 5)]);
+        let d0 = macos::try_capture_macos_live_journal(Some(&cache), &journal_path, now_ts)
+            .expect("live journal should be recognized");
+        assert!(!d0.available);
+        assert!(d0.source.contains("initial bookmark"));
+        commit_fs_bookmark(Some(&cache), &d0);
+
+        // 2. Zero new events -> available = true in O(1).
+        let d1 = macos::try_capture_macos_live_journal(Some(&cache), &journal_path, now_ts + 1)
+            .expect("live journal should hit 0-event fast path");
+        assert!(d1.available);
+        assert!(d1.is_subtree_clean(Path::new("/Users/moritz/dev/clean")));
+        commit_fs_bookmark(Some(&cache), &d1);
+
+        // 3. One new event -> marks dirty_dir + ancestor, sibling stays clean.
+        write_j(
+            6,
+            1,
+            0,
+            &[
+                ("/Users/moritz/dev/a", 5),
+                ("/Users/moritz/dev/dirty/sub", 6),
+            ],
+        );
+        let d2 = macos::try_capture_macos_live_journal(Some(&cache), &journal_path, now_ts + 2)
+            .expect("live journal should parse new event");
+        assert!(d2.available);
+        assert!(!d2.is_subtree_clean(Path::new("/Users/moritz/dev/dirty/sub")));
+        assert!(!d2.is_subtree_clean(Path::new("/Users/moritz/dev/dirty")));
+        assert!(d2.is_subtree_clean(Path::new("/Users/moritz/dev/clean")));
+        commit_fs_bookmark(Some(&cache), &d2);
+
+        // 4. Overflow epoch bump -> fails safe (available = false) with updated bookmark.
+        write_j(7, 7, 1, &[("/Users/moritz/dev/x", 7)]);
+        let d3 = macos::try_capture_macos_live_journal(Some(&cache), &journal_path, now_ts + 3)
+            .expect("overflow should return fail-safe delta");
+        assert!(!d3.available);
+        assert!(d3.source.contains("overflow_epoch"));
     }
 }

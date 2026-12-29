@@ -222,6 +222,7 @@ pub fn build_plan_with_profile(
     let dir_cache = crate::fs::DirSizeCache::open_optional(&policy.state_dir);
 
     let watch_roots = build_watch_roots(policy);
+    let live_journal = cfg!(target_os = "macos").then(|| policy.state_dir.join("dirty-dirs.json"));
 
     // Capture all detector snapshots, volume statuses, and kernel filesystem delta in parallel!
     let (t3_snap, proc_snap, lease_store, ext_queues, volumes_res, fs_delta) =
@@ -240,7 +241,7 @@ pub fn build_plan_with_profile(
                 crate::fs::fsevents::capture_fs_delta(
                     dir_cache.as_ref(),
                     &watch_roots,
-                    None,
+                    live_journal.as_deref(),
                     now.timestamp(),
                 )
             });

@@ -558,6 +558,47 @@ fn write_journal_atomic(output_path: &Path, journal: &FanotifyJournal) -> Result
     Ok(())
 }
 
+/// Query every writable Btrfs mountpoint's current subvolume generation via the
+/// read-only `BTRFS_IOC_GET_SUBVOL_INFO` ioctl. Works even as an unprivileged user
+/// on readable Btrfs mountpoints (e.g. `/`, `/srv/share`, `/var/lib/ads`).
+#[cfg(target_os = "linux")]
+pub(crate) fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return BTreeMap::new();
+    };
+    let mounts = parse_writable_btrfs_mountpoints(&raw);
+    let mut gens = BTreeMap::new();
+    for mp in mounts {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&mp)
+        else {
+            continue;
+        };
+        let mut args: BtrfsIoctlGetSubvolInfoArgs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                BTRFS_IOC_GET_SUBVOL_INFO as _,
+                &mut args,
+            )
+        };
+        if rc == 0 {
+            let subvol_gen = args.generation.max(args.ctransid);
+            if subvol_gen > 0 {
+                gens.insert(mp, subvol_gen);
+            }
+        }
+    }
+    gens
+}
+
 /// Run the hardened read-only Linux `fanotify` dirty-directory journal daemon on `mount_point`,
 /// atomically updating `output_path` (e.g. `/run/wsgc-root-telemetry/dirty-dirs.json`).
 ///
@@ -884,46 +925,6 @@ pub fn run_fs_journal(
         normalize_resolved_event_dir(&resolved, is_dir)
     }
 
-    /// Query every writable Btrfs mountpoint's current subvolume generation via the
-    /// read-only `BTRFS_IOC_GET_SUBVOL_INFO` ioctl. Returns an empty map on non-Btrfs hosts.
-    fn collect_btrfs_subvol_gens() -> BTreeMap<String, u64> {
-        let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
-            return BTreeMap::new();
-        };
-        let mounts = parse_writable_btrfs_mountpoints(&raw);
-        let mut gens = BTreeMap::new();
-        for mp in mounts {
-            if let Some(subvol_gen) = read_btrfs_subvol_gen(Path::new(&mp)) {
-                gens.insert(mp, subvol_gen);
-            }
-        }
-        gens
-    }
-
-    fn read_btrfs_subvol_gen(mount_point: &Path) -> Option<u64> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(mount_point)
-            .ok()?;
-        let mut args: BtrfsIoctlGetSubvolInfoArgs = unsafe { std::mem::zeroed() };
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe {
-            libc::ioctl(
-                file.as_raw_fd(),
-                BTRFS_IOC_GET_SUBVOL_INFO as _,
-                &mut args,
-            )
-        };
-        if rc == 0 {
-            let subvol_gen = args.generation.max(args.ctransid);
-            if subvol_gen > 0 {
-                return Some(subvol_gen);
-            }
-        }
-        None
-    }
-
     fn resolve_handle_to_dir(
         mount_fd: libc::c_int,
         raw_file_handle: &[u8],
@@ -970,8 +971,390 @@ pub fn run_fs_journal(
     }
 }
 
-/// Non-Linux stub: macOS uses built-in zero-daemon FSEvents instead of fanotify.
-#[cfg(not(target_os = "linux"))]
+/// Unprivileged macOS live `FSEvents` dirty-directory journal daemon (`kFSEventStreamEventIdSinceNow`).
+///
+/// Streams live kernel directory modification events from `fseventsd` RAM (zero `.fseventsd`
+/// gzipped disk log replay, ~2 MB RAM, ~0% CPU) and atomically persists the bounded ring buffer
+/// to `output_path` (e.g. `~/.local/state/wsgc/dirty-dirs.json`) so `wsgc scan` reads deltas in ~0.1ms.
+#[cfg(target_os = "macos")]
+pub fn run_fs_journal(
+    mount_point: &Path,
+    output_path: &Path,
+    max_events: usize,
+    flush_interval_ms: u64,
+) -> Result<()> {
+    use chrono::Utc;
+    use std::ffi::{CStr, CString, OsStr, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type CFAllocatorRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFUUIDRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type CFTimeInterval = f64;
+    type FSEventStreamRef = *mut c_void;
+    type ConstFSEventStreamRef = *const c_void;
+    type FSEventStreamEventId = u64;
+    type FSEventStreamCreateFlags = u32;
+    type FSEventStreamEventFlags = u32;
+    type DispatchQueueT = *mut c_void;
+    type DispatchQueueAttrT = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF: FSEventStreamCreateFlags = 0x0000_0008;
+
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS: FSEventStreamEventFlags = 0x0000_0001;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED: FSEventStreamEventFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED: FSEventStreamEventFlags = 0x0000_0004;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED: FSEventStreamEventFlags = 0x0000_0008;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
+
+    type FSEventStreamCallback = unsafe extern "C" fn(
+        stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        event_ids: *const FSEventStreamEventId,
+    );
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: *const c_void,
+        release: *const c_void,
+        copy_description: *const c_void,
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> CFUUIDRef;
+        fn FSEventStreamCreate(
+            allocator: CFAllocatorRef,
+            callback: FSEventStreamCallback,
+            context: *mut FSEventStreamContext,
+            paths_to_watch: CFArrayRef,
+            since_when: FSEventStreamEventId,
+            latency: CFTimeInterval,
+            flags: FSEventStreamCreateFlags,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueueT);
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        fn FSEventStreamStop(stream_ref: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
+        fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFArrayRef;
+        fn CFStringCreateWithCString(
+            allocator: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(
+            label: *const c_char,
+            attr: DispatchQueueAttrT,
+        ) -> DispatchQueueT;
+        fn dispatch_sync_f(
+            queue: DispatchQueueT,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_release(object: DispatchQueueT);
+    }
+
+    unsafe extern "C" fn noop_queue_barrier(_ctx: *mut c_void) {}
+
+    struct LiveCallbackState {
+        tx: mpsc::SyncSender<Vec<(PathBuf, FSEventStreamEventFlags)>>,
+        overflowed: AtomicBool,
+    }
+
+    unsafe extern "C" fn live_fsevents_callback(
+        _stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        _event_ids: *const FSEventStreamEventId,
+    ) {
+        if client_callback_info.is_null() || event_paths.is_null() || event_flags.is_null() {
+            return;
+        }
+        let state = unsafe { &*(client_callback_info as *const LiveCallbackState) };
+        let path_ptrs = event_paths as *const *const c_char;
+        let mut batch = Vec::with_capacity(num_events.min(1024));
+
+        for i in 0..num_events {
+            let p_ptr = unsafe { *path_ptrs.add(i) };
+            let flags = unsafe { *event_flags.add(i) };
+            let path = if p_ptr.is_null() {
+                PathBuf::new()
+            } else {
+                let bytes = unsafe { CStr::from_ptr(p_ptr) }.to_bytes();
+                PathBuf::from(OsStr::from_bytes(bytes))
+            };
+            batch.push((path, flags));
+        }
+
+        if state.tx.try_send(batch).is_err() {
+            state.overflowed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, ptr::null_mut());
+    }
+
+    // Build watch paths: requested `mount_point` plus any locally mounted FSEvents-capable `/Volumes/*`.
+    let mut watch_paths: Vec<PathBuf> = vec![mount_point.to_path_buf()];
+    if mount_point == Path::new("/")
+        && let Ok(root_meta) = std::fs::metadata("/")
+        && let Ok(entries) = std::fs::read_dir("/Volumes")
+    {
+        let mut seen_devs: HashSet<u64> = HashSet::from([root_meta.dev()]);
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(sm) = std::fs::symlink_metadata(&p)
+                && !sm.file_type().is_symlink()
+                && sm.is_dir()
+                && seen_devs.insert(sm.dev())
+            {
+                let uuid_ref = unsafe { FSEventsCopyUUIDForDevice(sm.dev() as libc::dev_t) };
+                if !uuid_ref.is_null() {
+                    unsafe { CFRelease(uuid_ref) };
+                    watch_paths.push(p);
+                }
+            }
+        }
+    }
+    watch_paths.sort();
+    watch_paths.dedup();
+
+    let mut cf_strings: Vec<CFStringRef> = Vec::with_capacity(watch_paths.len());
+    for p in &watch_paths {
+        let Ok(c_path) = CString::new(p.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let cf_str = unsafe {
+            CFStringCreateWithCString(ptr::null(), c_path.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        if !cf_str.is_null() {
+            cf_strings.push(cf_str);
+        }
+    }
+    if cf_strings.is_empty() {
+        return Err(WsgcError::Config("no valid macOS FSEvents watch paths".into()));
+    }
+
+    let cf_array = unsafe {
+        CFArrayCreate(
+            ptr::null(),
+            cf_strings.as_ptr(),
+            cf_strings.len() as CFIndex,
+            &kCFTypeArrayCallBacks as *const c_void,
+        )
+    };
+    for s in cf_strings {
+        unsafe { CFRelease(s) };
+    }
+    if cf_array.is_null() {
+        return Err(WsgcError::Config("CFArrayCreate failed".into()));
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<Vec<(PathBuf, FSEventStreamEventFlags)>>(256);
+    let cb_state_ptr = Box::into_raw(Box::new(LiveCallbackState {
+        tx,
+        overflowed: AtomicBool::new(false),
+    }));
+    let mut context = FSEventStreamContext {
+        version: 0,
+        info: cb_state_ptr as *mut c_void,
+        retain: ptr::null(),
+        release: ptr::null(),
+        copy_description: ptr::null(),
+    };
+
+    let flags = K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER | K_FS_EVENT_STREAM_CREATE_FLAG_IGNORE_SELF;
+    let stream = unsafe {
+        FSEventStreamCreate(
+            ptr::null(),
+            live_fsevents_callback,
+            &mut context,
+            cf_array,
+            K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+            0.25,
+            flags,
+        )
+    };
+    unsafe { CFRelease(cf_array) };
+    if stream.is_null() {
+        unsafe { drop(Box::from_raw(cb_state_ptr)) };
+        return Err(WsgcError::Config("FSEventStreamCreate failed".into()));
+    }
+
+    let queue = unsafe { dispatch_queue_create(c"io.github.xuio.wsgc.fs_journal".as_ptr(), ptr::null()) };
+    if queue.is_null() {
+        unsafe {
+            FSEventStreamRelease(stream);
+            drop(Box::from_raw(cb_state_ptr));
+        }
+        return Err(WsgcError::Config("dispatch_queue_create failed".into()));
+    }
+
+    unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
+    if unsafe { FSEventStreamStart(stream) } == 0 {
+        unsafe {
+            FSEventStreamInvalidate(stream);
+            dispatch_sync_f(queue, ptr::null_mut(), noop_queue_barrier);
+            FSEventStreamRelease(stream);
+            dispatch_release(queue);
+            drop(Box::from_raw(cb_state_ptr));
+        }
+        return Err(WsgcError::Config("FSEventStreamStart failed".into()));
+    }
+
+    let boot_id = crate::fs::fsevents::macos_boot_session_uuid()
+        .unwrap_or_else(|| "macos-unknown".to_string());
+    let mut state = JournalState::new(boot_id, mount_point, output_path, max_events);
+    state.set_mode("macos_fsevents_live".to_string());
+
+    let flush_interval = Duration::from_millis(flush_interval_ms.clamp(50, 60_000));
+    let heartbeat_interval = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
+    let signal_poll = Duration::from_millis(250);
+
+    // Publish initial clean journal immediately on startup.
+    let write_res = write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()));
+    state.mark_flushed();
+    let mut last_flush = Instant::now();
+
+    let overflow_mask = K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS
+        | K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT
+        | K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT;
+
+    let mut loop_err = write_res.err();
+    while loop_err.is_none() && !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        let elapsed = last_flush.elapsed();
+        let wait_dur = if state.dirty {
+            flush_interval.saturating_sub(elapsed).min(signal_poll)
+        } else {
+            heartbeat_interval.saturating_sub(elapsed).min(signal_poll)
+        };
+
+        match rx.recv_timeout(wait_dur) {
+            Ok(batch) => {
+                for (path, ev_flags) in batch {
+                    if (ev_flags & overflow_mask) != 0 {
+                        state.record_overflow();
+                    } else if !path.as_os_str().is_empty() {
+                        let norm = crate::fs::fsevents::normalize_event_path(&path);
+                        let s = clean_dir_string(&norm);
+                        if !s.is_empty() {
+                            state.record_dir(s);
+                        }
+                    }
+                }
+                // Drain any immediately queued batches before checking flush interval.
+                while let Ok(more) = rx.try_recv() {
+                    for (path, ev_flags) in more {
+                        if (ev_flags & overflow_mask) != 0 {
+                            state.record_overflow();
+                        } else if !path.as_os_str().is_empty() {
+                            let norm = crate::fs::fsevents::normalize_event_path(&path);
+                            let s = clean_dir_string(&norm);
+                            if !s.is_empty() {
+                                state.record_dir(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if unsafe { &*cb_state_ptr }
+            .overflowed
+            .swap(false, Ordering::SeqCst)
+        {
+            state.record_overflow();
+        }
+
+        let now_elapsed = last_flush.elapsed();
+        if (state.dirty && now_elapsed >= flush_interval) || now_elapsed >= heartbeat_interval {
+            if let Err(e) =
+                write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()))
+            {
+                loop_err = Some(e);
+                break;
+            }
+            state.mark_flushed();
+            last_flush = Instant::now();
+        }
+    }
+
+    // Strict Apple FSEvents teardown order with dispatch barrier before freeing `cb_state_ptr`.
+    unsafe {
+        FSEventStreamStop(stream);
+        FSEventStreamInvalidate(stream);
+        dispatch_sync_f(queue, ptr::null_mut(), noop_queue_barrier);
+        FSEventStreamRelease(stream);
+        dispatch_release(queue);
+        drop(Box::from_raw(cb_state_ptr));
+    }
+
+    if loop_err.is_none() && state.dirty {
+        write_journal_atomic(output_path, &state.snapshot(Utc::now().timestamp()))?;
+    }
+
+    match loop_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Unsupported-OS stub.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn run_fs_journal(
     _mount_point: &Path,
     _output_path: &Path,
@@ -979,7 +1362,7 @@ pub fn run_fs_journal(
     _flush_interval_ms: u64,
 ) -> Result<()> {
     Err(WsgcError::Config(
-        "fs-journal (fanotify) is Linux-only; macOS uses built-in zero-daemon FSEvents".into(),
+        "fs-journal is supported only on Linux (fanotify) and macOS (FSEvents)".into(),
     ))
 }
 

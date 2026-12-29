@@ -72,6 +72,28 @@ in
 {
   imports = [ (import ./common-options.nix { inherit config lib pkgs self; }) ];
 
+  options.services.wsgc.fsJournal = {
+    enable = lib.mkEnableOption "unprivileged macOS live FSEvents dirty-directory journal daemon for sub-millisecond wsgc scans";
+
+    mountPoint = lib.mkOption {
+      type = lib.types.str;
+      default = "/";
+      description = "Primary mount point watched by the live macOS FSEvents journal (also watches mounted local /Volumes/*).";
+    };
+
+    outputFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/Users/${cfg.user}/.local/state/wsgc/dirty-dirs.json";
+      description = "Atomic JSON ring-buffer file updated by `wsgc fs-journal`.";
+    };
+
+    maxEvents = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 16384;
+      description = "Maximum dirty-directory events retained in the live FSEvents ring buffer.";
+    };
+  };
+
   config = lib.mkIf cfg.enable {
     assertions = [
       {
@@ -136,6 +158,30 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc-watch-writers.out.log";
           StandardErrorPath = "/tmp/wsgc-watch-writers.err.log";
+        };
+      };
+    }
+    // lib.optionalAttrs cfg.fsJournal.enable {
+      wsgc-fs-journal = {
+        serviceConfig = {
+          Label = "io.github.xuio.wsgc-fs-journal";
+          ProgramArguments = [
+            "${lib.getExe cfg.package}"
+            "fs-journal"
+            "--mount"
+            cfg.fsJournal.mountPoint
+            "--output"
+            cfg.fsJournal.outputFile
+            "--max-events"
+            (toString cfg.fsJournal.maxEvents)
+          ];
+          ProcessType = "Background";
+          LowPriorityBackgroundIO = true;
+          Nice = 19;
+          KeepAlive = true;
+          RunAtLoad = true;
+          StandardOutPath = "/tmp/wsgc-fs-journal.out.log";
+          StandardErrorPath = "/tmp/wsgc-fs-journal.err.log";
         };
       };
     };
