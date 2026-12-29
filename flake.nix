@@ -31,6 +31,10 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            nativeCheckInputs = [ pkgs.git ];
+
             meta = with pkgs.lib; {
               description = "Deterministic, AI-aware workspace garbage collector for build caches, worktrees, and simulation outputs";
               homepage = "https://github.com/xuio/wsgc";
