@@ -86,6 +86,7 @@ fn base_policy(tmp: &Path, mode: Mode) -> Policy {
         roots,
         external_queues: BTreeMap::new(),
         collectors: Default::default(),
+        radar: Default::default(),
         unknown_large_mib: 512,
     }
 }
@@ -652,7 +653,10 @@ fn tmp_scratch_collector_honors_excludes_modes_and_prometheus_metrics() {
     assert_eq!(col.name, "tmp_scratch");
     assert!(col.ok);
     assert_eq!(col.items.len(), 1, "only eligible_dir should match, got {:?}", col.items);
-    assert_eq!(col.items[0].path.as_deref(), Some(eligible_dir.as_path()));
+    assert_eq!(
+        col.items[0].path.as_deref(),
+        Some(std::fs::canonicalize(&eligible_dir).unwrap().as_path())
+    );
     assert!(col.items[0].eligible);
 
     // Prometheus metrics expose collector gauges with zero raw paths.
@@ -686,4 +690,119 @@ enabled = true
 dirs = ["/etc"]
 "#;
     assert!(Policy::parse_str(raw).is_err());
+}
+
+#[test]
+fn cachedir_tag_and_repo_local_worktree_pools_are_discovered() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Custom-named Cargo target dir (`target-shared/main`) identified purely via standard CACHEDIR.TAG.
+    let proj1 = tmp.path().join("projects/custom-target");
+    let custom_cache = proj1.join("target-shared/main");
+    std::fs::create_dir_all(&custom_cache).unwrap();
+    std::fs::write(
+        custom_cache.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# Created by cargo\n",
+    )
+    .unwrap();
+    std::fs::write(custom_cache.join("obj.rlib"), vec![3u8; 4096]).unwrap();
+
+    // Fake/invalid CACHEDIR.TAG must NOT be matched!
+    let bad_tag_dir = proj1.join("not-a-cache");
+    std::fs::create_dir_all(&bad_tag_dir).unwrap();
+    std::fs::write(bad_tag_dir.join("CACHEDIR.TAG"), "not a valid signature").unwrap();
+
+    // 2. Repo-local `.codex-worktrees/<wt>/target` discovered as WorktreeDehydrate.
+    let proj2 = tmp.path().join("projects/big-repo");
+    let wt_target = proj2.join(".codex-worktrees/lane-1/target");
+    std::fs::create_dir_all(&wt_target).unwrap();
+    std::fs::write(
+        proj2.join(".codex-worktrees/lane-1/Cargo.toml"),
+        "[package]\nname = \"lane\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(wt_target.join("bin"), vec![4u8; 4096]).unwrap();
+
+    let policy = base_policy(tmp.path(), Mode::Report);
+    let plan = build_plan(&policy).unwrap();
+    let paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
+
+    assert!(paths.contains(&custom_cache), "missed CACHEDIR.TAG cache: {:?}", paths);
+    assert!(paths.contains(&wt_target), "missed .codex-worktrees target: {:?}", paths);
+    assert!(!paths.contains(&bad_tag_dir), "matched invalid CACHEDIR.TAG!");
+}
+
+#[test]
+fn dedup_collector_detects_exact_large_duplicates_and_reports_savings() {
+    let tmp = TempDir::new().unwrap();
+    let scan_dir = tmp.path().join("archives");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let copy1 = scan_dir.join("installer_a.bin");
+    let copy2 = scan_dir.join("installer_b.bin");
+    let diff = scan_dir.join("different.bin");
+    std::fs::write(&copy1, &payload).unwrap();
+    std::fs::write(&copy2, &payload).unwrap();
+    let mut diff_payload = payload.clone();
+    diff_payload[1024 * 1024] ^= 0xff;
+    std::fs::write(&diff, &diff_payload).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.collectors.dedup.enabled = true;
+    policy.collectors.dedup.dirs = vec![scan_dir.clone()];
+    policy.collectors.dedup.min_file_mib = 1;
+
+    let plan = build_plan(&policy).unwrap();
+    let dedup = plan
+        .collectors
+        .iter()
+        .find(|c| c.name == "dedup")
+        .expect("dedup collector report missing");
+    assert!(dedup.ok);
+    assert_eq!(dedup.items.len(), 1, "expected 1 duplicate group, got {:?}", dedup.items);
+    assert_eq!(dedup.items[0].reclaimable_bytes, 2 * 1024 * 1024);
+    assert_eq!(dedup.items[0].size_bytes, 4 * 1024 * 1024);
+
+    // Strictly report-only in Mode::Report -> both files untouched!
+    let rep = apply_plan(&policy, &plan).unwrap();
+    assert_eq!(rep.applied_count, 0);
+    assert!(copy1.is_file() && copy2.is_file());
+}
+
+#[test]
+fn radar_surfaces_unmanaged_bloat_and_excludes_personal_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let unmanaged = fake_home.join("cutter-ci");
+    let downloads = fake_home.join("Downloads");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(unmanaged.join("blob.bin"), vec![9u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(downloads.join("personal.zip"), vec![8u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Report);
+    policy.radar.enabled = true;
+    policy.radar.min_size_gib = 0; // 0 GiB threshold for small unit-test fixture
+    policy.radar.zones = vec![wsgc::config::RadarZoneConfig {
+        name: "home".into(),
+        path: fake_home,
+        max_depth: 1,
+        exclude: Vec::new(),
+    }];
+
+    let plan = build_plan(&policy).unwrap();
+    assert!(plan.radar.enabled);
+    assert_eq!(plan.radar.entries.len(), 1);
+    assert_eq!(plan.radar.entries[0].path, unmanaged);
+
+    let prom = render_prometheus(&policy, &plan);
+    assert!(prom.contains("wsgc_radar_unmanaged_bytes{zone=\"home\"}"));
+    assert!(prom.contains("wsgc_radar_unmanaged_count{zone=\"home\"} 1"));
+    assert!(!prom.contains("cutter-ci"));
 }

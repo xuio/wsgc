@@ -154,6 +154,28 @@ pub fn render_prometheus(policy: &Policy, plan: &Plan) -> String {
         }
     }
 
+    if plan.radar.enabled && !plan.radar.zones.is_empty() {
+        out.push_str(
+            "# HELP wsgc_radar_unmanaged_bytes Total bytes in unmanaged large directories by radar watch zone.\n",
+        );
+        out.push_str("# TYPE wsgc_radar_unmanaged_bytes gauge\n");
+        out.push_str(
+            "# HELP wsgc_radar_unmanaged_count Number of unmanaged large directories discovered by radar watch zone.\n",
+        );
+        out.push_str("# TYPE wsgc_radar_unmanaged_count gauge\n");
+        for z in &plan.radar.zones {
+            let lbl = escape_label(&z.name);
+            out.push_str(&format!(
+                "wsgc_radar_unmanaged_bytes{{zone=\"{}\"}} {}\n",
+                lbl, z.total_unmanaged_bytes
+            ));
+            out.push_str(&format!(
+                "wsgc_radar_unmanaged_count{{zone=\"{}\"}} {}\n",
+                lbl, z.item_count
+            ));
+        }
+    }
+
     out
 }
 

@@ -119,6 +119,26 @@ min_size_mib = 128
 enabled = false
 action = "report"
 dirs = ["/tmp", "/var/tmp"]
+include_user_tmpdir = true # Automatically includes macOS $TMPDIR (/var/folders/.../T/)
 idle_hours = 72
 min_size_mib = 64
 exclude = ["fastspice-port*"]
+
+[collectors.vm_storage]
+enabled = false # Strictly read-only: reports Lima VMs, Parallels/UTM, libvirt images, and btrfs VM snapshots
+min_size_mib = 512
+scan_lima = true
+scan_parallels = true
+scan_utm = true
+
+[collectors.dedup]
+enabled = false # Detects exact large duplicate files (>= 128 MiB), skipping already-cloned APFS/btrfs extents
+action = "report" # In mode="enforce" + action="prune", replaces duplicates with zero-data-loss CoW clones only
+dirs = []
+min_file_mib = 128
+max_depth = 5
+
+[radar]
+enabled = false # Top-down read-only radar for large unmanaged directories outside roots/collectors
+min_size_gib = 5
+zones = []

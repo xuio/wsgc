@@ -79,6 +79,10 @@ pub struct CollectorsConfig {
     pub package_caches: PackageCachesCollectorConfig,
     #[serde(default)]
     pub tmp_scratch: TmpScratchCollectorConfig,
+    #[serde(default)]
+    pub vm_storage: VmStorageCollectorConfig,
+    #[serde(default)]
+    pub dedup: DedupCollectorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +93,14 @@ pub struct NixStoreCollectorConfig {
     pub action: CollectorAction,
     #[serde(default = "default_true")]
     pub scan_dead_paths: bool,
+    #[serde(default = "default_true")]
+    pub scan_old_generations: bool,
+    #[serde(default = "default_true")]
+    pub scan_stale_gcroots: bool,
+    #[serde(default = "default_keep_generations")]
+    pub keep_generations: usize,
+    #[serde(default = "default_generation_min_age_days")]
+    pub generation_min_age_days: u64,
     #[serde(default = "default_true")]
     pub scan_user_nix_cache: bool,
     #[serde(default = "default_collector_cache_idle_hours")]
@@ -103,11 +115,23 @@ impl Default for NixStoreCollectorConfig {
             enabled: false,
             action: CollectorAction::Report,
             scan_dead_paths: true,
+            scan_old_generations: true,
+            scan_stale_gcroots: true,
+            keep_generations: default_keep_generations(),
+            generation_min_age_days: default_generation_min_age_days(),
             scan_user_nix_cache: true,
             cache_idle_hours: default_collector_cache_idle_hours(),
             timeout_seconds: default_nix_timeout_seconds(),
         }
     }
+}
+
+fn default_keep_generations() -> usize {
+    5
+}
+
+fn default_generation_min_age_days() -> u64 {
+    14
 }
 
 fn default_collector_cache_idle_hours() -> u64 {
@@ -261,6 +285,8 @@ pub struct TmpScratchCollectorConfig {
     pub action: CollectorAction,
     #[serde(default = "default_tmp_dirs")]
     pub dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub include_user_tmpdir: bool,
     #[serde(default = "default_tmp_idle_hours")]
     pub idle_hours: u64,
     #[serde(default = "default_tmp_min_mib")]
@@ -275,11 +301,136 @@ impl Default for TmpScratchCollectorConfig {
             enabled: false,
             action: CollectorAction::Report,
             dirs: default_tmp_dirs(),
+            include_user_tmpdir: false,
             idle_hours: default_tmp_idle_hours(),
             min_size_mib: default_tmp_min_mib(),
             exclude: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmStorageCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_vm_min_mib")]
+    pub min_size_mib: u64,
+    #[serde(default = "default_true")]
+    pub scan_lima: bool,
+    #[serde(default = "default_true")]
+    pub scan_parallels: bool,
+    #[serde(default = "default_true")]
+    pub scan_utm: bool,
+    #[serde(default)]
+    pub extra_vm_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub snapshot_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub readonly_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub allow_sudo_readonly: bool,
+}
+
+impl Default for VmStorageCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_size_mib: default_vm_min_mib(),
+            scan_lima: true,
+            scan_parallels: true,
+            scan_utm: true,
+            extra_vm_dirs: Vec::new(),
+            snapshot_dirs: Vec::new(),
+            readonly_dirs: Vec::new(),
+            allow_sudo_readonly: false,
+        }
+    }
+}
+
+fn default_vm_min_mib() -> u64 {
+    512
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupCollectorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+    #[serde(default = "default_dedup_min_mib")]
+    pub min_file_mib: u64,
+    #[serde(default = "default_dedup_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_dedup_max_files")]
+    pub max_files_hashed: usize,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl Default for DedupCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            dirs: Vec::new(),
+            min_file_mib: default_dedup_min_mib(),
+            max_depth: default_dedup_max_depth(),
+            max_files_hashed: default_dedup_max_files(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+fn default_dedup_min_mib() -> u64 {
+    128
+}
+
+fn default_dedup_max_depth() -> usize {
+    5
+}
+
+fn default_dedup_max_files() -> usize {
+    2000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_radar_min_gib")]
+    pub min_size_gib: u64,
+    #[serde(default)]
+    pub zones: Vec<RadarZoneConfig>,
+}
+
+impl Default for RadarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_size_gib: default_radar_min_gib(),
+            zones: Vec::new(),
+        }
+    }
+}
+
+fn default_radar_min_gib() -> u64 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarZoneConfig {
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default = "default_radar_depth")]
+    pub max_depth: usize,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+fn default_radar_depth() -> usize {
+    1
 }
 
 fn default_tmp_dirs() -> Vec<PathBuf> {
@@ -316,6 +467,8 @@ pub struct Policy {
     pub external_queues: BTreeMap<String, ExternalQueueConfig>,
     #[serde(default)]
     pub collectors: CollectorsConfig,
+    #[serde(default)]
+    pub radar: RadarConfig,
     #[serde(default = "default_unknown_large_mib")]
     pub unknown_large_mib: u64,
 }
@@ -551,6 +704,21 @@ impl Policy {
         }
         for d in &mut self.collectors.tmp_scratch.dirs {
             *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.vm_storage.extra_vm_dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.vm_storage.snapshot_dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.vm_storage.readonly_dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.dedup.dirs {
+            *d = expand_tilde(d);
+        }
+        for z in &mut self.radar.zones {
+            z.path = expand_tilde(&z.path);
         }
     }
 

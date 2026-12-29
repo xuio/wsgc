@@ -15,6 +15,23 @@ pub struct AdviseExportV1 {
     pub candidates: Vec<SanitizedCandidate>,
     #[serde(default)]
     pub collectors: Vec<SanitizedCollectorSummary>,
+    #[serde(default)]
+    pub radar: Vec<SanitizedRadarSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanitizedRadarSummary {
+    pub id: String,
+    pub zone: String,
+    pub sanitized_basename: String,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub idle_hours: f64,
+    pub is_git_repo: bool,
+    pub has_worktrees: bool,
+    pub has_cachedir_tag: bool,
+    pub t3_state: String,
+    pub top_extensions: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,11 +141,31 @@ pub fn export_sanitized(plan: &Plan) -> AdviseExportV1 {
         })
         .collect();
 
+    let radar = plan
+        .radar
+        .entries
+        .iter()
+        .map(|e| SanitizedRadarSummary {
+            id: e.id.clone(),
+            zone: e.zone.clone(),
+            sanitized_basename: e.sanitized_name.clone(),
+            size_bytes: e.size_bytes,
+            file_count: e.file_count,
+            idle_hours: (e.idle_hours * 10.0).round() / 10.0,
+            is_git_repo: e.is_git_repo,
+            has_worktrees: e.has_worktrees,
+            has_cachedir_tag: e.has_cachedir_tag,
+            t3_state: e.t3_state.clone(),
+            top_extensions: e.top_extensions.clone(),
+        })
+        .collect();
+
     AdviseExportV1 {
         schema: 1,
         plan_id: plan.plan_id.clone(),
         candidates,
         collectors,
+        radar,
     }
 }
 

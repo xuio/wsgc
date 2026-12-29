@@ -64,6 +64,8 @@ pub struct Plan {
     pub candidates: Vec<Candidate>,
     #[serde(default)]
     pub collectors: Vec<crate::collectors::CollectorReport>,
+    #[serde(default)]
+    pub radar: crate::radar::RadarReport,
 }
 
 pub fn build_plan(policy: &Policy) -> Result<Plan> {
@@ -202,6 +204,20 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
     // Run opt-in tool-native system collectors (100% read-only during planning).
     let collectors = crate::collectors::collect_all(policy, now, &t3_snap, &proc_snap);
 
+    // Collect paths already covered by collectors so `radar` never double-counts them.
+    let mut covered_paths: Vec<PathBuf> = Vec::new();
+    for col in &collectors {
+        if col.name == "dedup" {
+            continue;
+        }
+        for item in &col.items {
+            if let Some(ref p) = item.path {
+                covered_paths.push(p.clone());
+            }
+        }
+    }
+    let radar = crate::radar::scan_radar(policy, now, &t3_snap, &covered_paths);
+
     Ok(Plan {
         schema: 1,
         plan_id,
@@ -214,6 +230,7 @@ pub fn build_plan(policy: &Policy) -> Result<Plan> {
         roots: roots_summary,
         candidates,
         collectors,
+        radar,
     })
 }
 
@@ -344,6 +361,97 @@ fn scan_root(
                 ext_queues,
             ) {
                 out.push(cand);
+            }
+        }
+
+        // 1b. Universal repo-local AI worktree pool discovery (.codex-worktrees, .worktrees,
+        // .claude/worktrees, *-worktrees, *_worktrees) inside normal project roots!
+        if !is_linked_wt {
+            for pool_dir in find_repo_worktree_pools(&proj_dir, expected_dev) {
+                let rel_pool = pool_dir
+                    .strip_prefix(&proj_dir)
+                    .unwrap_or(&pool_dir)
+                    .to_string_lossy();
+                if eff.protect_globs.is_match(rel_pool.as_ref()) || is_hard_denied_path(&pool_dir) {
+                    continue;
+                }
+                let mut pool_matched_caches = false;
+                if let Ok(wt_entries) = std::fs::read_dir(&pool_dir) {
+                    for wte in wt_entries.flatten() {
+                        let wt_dir = wte.path();
+                        if !is_same_dev_dir(&wt_dir, expected_dev) || is_hard_denied_path(&wt_dir) {
+                            continue;
+                        }
+                        for wt_cache in find_verified_build_caches(&wt_dir, expected_dev) {
+                            pool_matched_caches = true;
+                            discovered_any = true;
+                            let cp = rcfg.classes.get(&ArtifactClass::WorktreeDehydrate);
+                            let enabled = cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
+                            let req_idle = cp
+                                .map(|c| c.idle_hours)
+                                .unwrap_or(24)
+                                .max(queue_min_idle);
+                            let action = if enabled {
+                                cp.map(|c| c.action).unwrap_or(ClassAction::Report)
+                            } else {
+                                ClassAction::Report
+                            };
+                            if let Ok(cand) = evaluate_candidate(
+                                next_id,
+                                root_name,
+                                &rcfg.volume,
+                                &wt_cache,
+                                &wt_dir,
+                                ArtifactClass::WorktreeDehydrate,
+                                expected_dev,
+                                now,
+                                req_idle,
+                                action,
+                                enabled,
+                                false,
+                                rcfg.require_lease,
+                                false,
+                                t3_snap,
+                                proc_snap,
+                                lease_store,
+                                ext_queues,
+                            ) {
+                                out.push(cand);
+                            }
+                        }
+                    }
+                }
+                // Always surface large repo-local worktree pools (>= unknown_large_mib) if their
+                // bulk is not already captured as verified inner caches (e.g. non-cache build artifacts).
+                if !pool_matched_caches
+                    && let Ok(stats) = measure_directory(&pool_dir, expected_dev)
+                    && stats.total_bytes >= unknown_threshold_bytes
+                    && let Ok(identity) = FileIdentity::capture(&pool_dir)
+                {
+                    discovered_any = true;
+                    let id = format!("cand_{:04}", *next_id);
+                    *next_id += 1;
+                    let idle_hours =
+                        ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                    out.push(Candidate {
+                        id,
+                        root: root_name.to_string(),
+                        volume: rcfg.volume.clone(),
+                        path: pool_dir.clone(),
+                        sanitized_name: sanitize_basename(&pool_dir),
+                        class: ArtifactClass::UnknownLarge,
+                        identity,
+                        stats,
+                        idle_hours,
+                        required_idle_hours: u64::MAX,
+                        intended_action: ClassAction::Report,
+                        eligible: false,
+                        verdicts: Vec::new(),
+                        block_reasons: vec![
+                            "repo-local agent worktree pool (report/review-only; prune with git worktree remove)".into(),
+                        ],
+                    });
+                }
             }
         }
 
@@ -572,6 +680,14 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
     let mut pending: Vec<(PathBuf, usize)> = vec![(proj_dir.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = pending.pop() {
+        // 0. Standard freedesktop.org `CACHEDIR.TAG` content-based discovery!
+        // Catches custom `CARGO_TARGET_DIR` (e.g. `target-shared/main`), custom sccache,
+        // pytest/ruff/mypy/uv caches regardless of directory name.
+        if depth > 0 && has_valid_cachedir_tag(&dir) {
+            found.push(dir);
+            continue;
+        }
+
         let mut matched_here: Vec<PathBuf> = Vec::new();
 
         // 1. Rust Cargo `target/` — requires sibling Cargo.toml AND cache evidence inside target/.
@@ -710,6 +826,8 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                 if matches!(
                     name.as_str(),
                     ".git"
+                        | ".codex-worktrees"
+                        | ".worktrees"
                         | "node_modules"
                         | "target"
                         | ".venv"
@@ -826,4 +944,48 @@ fn is_same_dev_dir(path: &Path, expected_dev: u64) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.is_dir() && !m.file_type().is_symlink() && m.dev() == expected_dev)
         .unwrap_or(false)
+}
+
+/// Verify freedesktop.org standard `CACHEDIR.TAG` magic header (first 43 bytes).
+fn has_valid_cachedir_tag(dir: &Path) -> bool {
+    const MAGIC: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let tag = dir.join("CACHEDIR.TAG");
+    let Ok(meta) = std::fs::symlink_metadata(&tag) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(&tag) else {
+        return false;
+    };
+    let mut buf = [0u8; 43];
+    use std::io::Read;
+    f.read_exact(&mut buf).map(|_| buf == MAGIC).unwrap_or(false)
+}
+
+fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
+    let mut pools = Vec::new();
+    for fixed in [".codex-worktrees", ".worktrees", ".claude/worktrees"] {
+        let p = proj_dir.join(fixed);
+        if is_same_dev_dir(&p, expected_dev) {
+            pools.push(p);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(proj_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name.ends_with("-worktrees") || name.ends_with("_worktrees"))
+                && name != ".codex-worktrees"
+            {
+                let p = entry.path();
+                if is_same_dev_dir(&p, expected_dev) {
+                    pools.push(p);
+                }
+            }
+        }
+    }
+    pools.sort();
+    pools.dedup();
+    pools
 }

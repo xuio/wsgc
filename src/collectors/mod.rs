@@ -1,7 +1,9 @@
 pub mod containers;
+pub mod dedup;
 pub mod nix_store;
 pub mod package_caches;
 pub mod tmp_scratch;
+pub mod vm_storage;
 pub mod xcode;
 
 use crate::config::{CollectorAction, Mode, Policy};
@@ -41,6 +43,11 @@ pub enum CollectorPruneOp {
     PnpmStorePrune,
     GoCleanCache,
     RemoveDirChecked { path: PathBuf, expected_dev: u64 },
+    CowDeduplicate {
+        canonical: PathBuf,
+        duplicates: Vec<PathBuf>,
+        expected_dev: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +123,21 @@ pub fn collect_all(
             &policy.collectors.tmp_scratch,
             now,
             t3_snap,
+            proc_snap,
+            &mut next_id,
+        ));
+    }
+    if policy.collectors.vm_storage.enabled {
+        reports.push(vm_storage::collect(
+            &policy.collectors.vm_storage,
+            now,
+            proc_snap,
+            &mut next_id,
+        ));
+    }
+    if policy.collectors.dedup.enabled {
+        reports.push(dedup::collect(
+            &policy.collectors.dedup,
             proc_snap,
             &mut next_id,
         ));
@@ -337,6 +359,12 @@ fn run_prune_op(op: &CollectorPruneOp) -> std::result::Result<PruneResult, Strin
         CollectorPruneOp::RemoveDirChecked { path, expected_dev } => {
             remove_dir_race_checked(path, *expected_dev)
         }
+        CollectorPruneOp::CowDeduplicate {
+            canonical,
+            duplicates,
+            expected_dev,
+        } => dedup::cow_deduplicate_group(canonical, duplicates, *expected_dev)
+            .map(PruneResult::Ok),
     }
 }
 

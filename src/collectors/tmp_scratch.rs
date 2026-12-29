@@ -1,4 +1,6 @@
-use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
+use crate::collectors::{
+    CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id, run_cmd_with_timeout,
+};
 use crate::config::TmpScratchCollectorConfig;
 use crate::detectors::ActivityState;
 use crate::detectors::process::ProcessSnapshot;
@@ -6,10 +8,14 @@ use crate::detectors::t3::T3Snapshot;
 use crate::fs::{is_hard_denied_path, measure_directory, sanitize_basename};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Built-in non-overridable temp entry excludes (system sockets, nix builds, ssh/gpg/tmux agents).
+/// Built-in non-overridable temp entry excludes (system sockets, nix builds,
+/// ssh/gpg/tmux agents, and APFS code_sign_clone directories whose logical size
+/// reflects shared clonefile blocks rather than physical disk usage).
 const BUILTIN_TMP_EXCLUDES: &[&str] = &[
     ".X11-unix",
     ".ICE-unix",
@@ -20,6 +26,8 @@ const BUILTIN_TMP_EXCLUDES: &[&str] = &[
     "gpg-*",
     "nix-build-*",
     "com.apple.*",
+    "*.code_sign_clone*",
+    "com.google.Chrome.code_sign_clone*",
     ".wsgc-*",
     "wsgc.*",
 ];
@@ -48,10 +56,18 @@ pub fn collect(
         }
     };
 
+    let mut dirs_to_scan: Vec<PathBuf> = cfg.dirs.clone();
+    if cfg.include_user_tmpdir
+        && let Some(user_tmp) = detect_macos_user_tmpdir()
+    {
+        dirs_to_scan.push(user_tmp);
+    }
+
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
     let mut scanned_dirs = 0usize;
 
-    for dir in &cfg.dirs {
+    for dir in &dirs_to_scan {
         let Ok(base_meta) = std::fs::symlink_metadata(dir) else {
             continue;
         };
@@ -62,8 +78,14 @@ pub fn collect(
                 Err(_) => continue,
             }
         } else {
-            dir.clone()
+            match std::fs::canonicalize(dir) {
+                Ok(c) => c,
+                Err(_) => dir.clone(),
+            }
         };
+        if !seen_canonical.insert(resolved_dir.clone()) {
+            continue;
+        }
         let Ok(dir_meta) = std::fs::symlink_metadata(&resolved_dir) else {
             continue;
         };
@@ -143,7 +165,7 @@ pub fn collect(
                 },
                 label: format!(
                     "{}/{}",
-                    dir.display(),
+                    short_tmp_prefix(dir),
                     sanitize_basename(Path::new(&name))
                 ),
                 path: Some(p.clone()),
@@ -183,6 +205,39 @@ pub fn collect(
         total_bytes,
         reclaimable_bytes,
         items,
+    }
+}
+
+fn detect_macos_user_tmpdir() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    if let Ok(env_tmp) = std::env::var("TMPDIR") {
+        let p = PathBuf::from(env_tmp.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(out) = run_cmd_with_timeout(
+        "/usr/bin/getconf",
+        &["DARWIN_USER_TEMP_DIR"],
+        Duration::from_secs(5),
+    ) && out.success
+    {
+        let p = PathBuf::from(out.stdout.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn short_tmp_prefix(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    if s.contains("/var/folders/") {
+        "$TMPDIR".to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
     }
 }
 

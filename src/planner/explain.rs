@@ -1,5 +1,6 @@
-use crate::collectors::CollectorItem;
+use crate::collectors::{CollectorItem, CollectorPruneOp};
 use crate::planner::{Candidate, Plan};
+use crate::radar::{RadarEntry, RadarReport};
 
 pub fn format_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -124,6 +125,86 @@ pub fn render_plan_summary(plan: &Plan) -> String {
         }
     }
 
+    if plan.radar.enabled && !plan.radar.zones.is_empty() {
+        out.push_str(&render_radar_summary(&plan.radar));
+    }
+
+    out
+}
+
+pub fn render_radar_summary(radar: &RadarReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\nBloat Radar (unmanaged dirs >={} GiB, read-only):\n",
+        radar.min_size_gib
+    ));
+    for z in &radar.zones {
+        if let Some(ref reason) = z.skipped_reason {
+            out.push_str(&format!(
+                "  zone '{}' ({}): SKIPPED ({})\n",
+                z.name,
+                z.path.display(),
+                reason
+            ));
+        } else {
+            out.push_str(&format!(
+                "  zone '{}' ({}): {} unmanaged across {} dir(s)\n",
+                z.name,
+                z.path.display(),
+                format_bytes(z.total_unmanaged_bytes),
+                z.item_count
+            ));
+        }
+    }
+    for e in &radar.entries {
+        let mut flags = Vec::new();
+        if e.is_git_repo {
+            flags.push("git");
+        }
+        if e.has_worktrees {
+            flags.push("worktrees");
+        }
+        if e.has_cachedir_tag {
+            flags.push("CACHEDIR.TAG");
+        }
+        out.push_str(&format!(
+            "    {}  {:>10}  {:12}  t3={:7}  idle={:>6.1}h  {} {}\n",
+            e.id,
+            format_bytes(e.size_bytes),
+            e.zone,
+            e.t3_state,
+            e.idle_hours,
+            e.path.display(),
+            if flags.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", flags.join(","))
+            }
+        ));
+    }
+    out
+}
+
+pub fn render_radar_entry_explanation(e: &RadarEntry) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Radar Entry: {}\n", e.id));
+    out.push_str(&format!("Zone:        {}\n", e.zone));
+    out.push_str(&format!("Path:        {}\n", e.path.display()));
+    out.push_str(&format!(
+        "Size:        {} ({} files)\n",
+        format_bytes(e.size_bytes),
+        e.file_count
+    ));
+    out.push_str(&format!("Idle:        {:.1}h\n", e.idle_hours));
+    out.push_str(&format!("Git Repo:    {}\n", e.is_git_repo));
+    out.push_str(&format!("Worktrees:   {}\n", e.has_worktrees));
+    out.push_str(&format!("CACHEDIR:    {}\n", e.has_cachedir_tag));
+    out.push_str(&format!("T3 Status:   {} ({})\n", e.t3_state, e.t3_detail));
+    out.push_str(&format!("Markers:     {:?}\n", e.markers));
+    out.push_str("Top Extensions:\n");
+    for (ext, bytes) in &e.top_extensions {
+        out.push_str(&format!("  * {:12} {}\n", ext, format_bytes(*bytes)));
+    }
     out
 }
 
@@ -147,6 +228,18 @@ pub fn render_collector_item_explanation(item: &CollectorItem) -> String {
     out.push_str(&format!("Action:         {:?}\n", item.action));
     out.push_str(&format!("Eligible:       {}\n", item.eligible));
     out.push_str(&format!("Prune Op:       {:?}\n", item.prune_op));
+    if let CollectorPruneOp::CowDeduplicate {
+        canonical,
+        duplicates,
+        ..
+    } = &item.prune_op
+    {
+        out.push_str("\nIdentical Copies:\n");
+        out.push_str(&format!("  [canonical] {}\n", canonical.display()));
+        for d in duplicates {
+            out.push_str(&format!("  [duplicate] {}\n", d.display()));
+        }
+    }
     if !item.block_reasons.is_empty() {
         out.push_str("\nBlock Reasons:\n");
         for b in &item.block_reasons {

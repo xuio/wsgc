@@ -36,7 +36,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Explain every safety verdict and block reason for a candidate ID
+    /// Run top-down unmanaged bloat radar across configured watch zones (read-only)
+    Radar {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain every safety verdict and block reason for a candidate, collector, or radar ID
     Explain {
         candidate_id: String,
         #[arg(long)]
@@ -162,6 +167,15 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
+                Commands::Radar { json } => {
+                    let plan = planner::build_plan(&policy)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&plan.radar)?);
+                    } else {
+                        print!("{}", explain::render_radar_summary(&plan.radar));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
                 Commands::Explain { candidate_id, json } => {
                     let plan = planner::build_plan(&policy)?;
                     if let Some(cand) = plan.candidates.iter().find(|c| c.id == candidate_id) {
@@ -182,6 +196,14 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                             println!("{}", serde_json::to_string_pretty(item)?);
                         } else {
                             print!("{}", explain::render_collector_item_explanation(item));
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if let Some(entry) = plan.radar.entries.iter().find(|e| e.id == candidate_id) {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(entry)?);
+                        } else {
+                            print!("{}", explain::render_radar_entry_explanation(entry));
                         }
                         return Ok(ExitCode::SUCCESS);
                     }
