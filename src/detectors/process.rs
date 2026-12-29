@@ -188,7 +188,12 @@ enum LsofResult {
 
 #[cfg(target_os = "macos")]
 fn check_macos_lsof(path: &Path) -> LsofResult {
-    let out = match Command::new("lsof")
+    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let out = match Command::new(lsof_bin)
         .args(["-n", "-P", "+D"])
         .arg(path)
         .output()

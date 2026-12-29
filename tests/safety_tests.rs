@@ -406,7 +406,11 @@ fn quarantine_restore_roundtrip_and_ups_sentinel_guard() {
     let plan = build_plan(&policy).unwrap();
     assert_eq!(plan.candidates.len(), 1);
     assert_eq!(plan.candidates[0].path, target);
-    assert!(plan.candidates[0].eligible);
+    assert!(
+        plan.candidates[0].eligible,
+        "expected eligible candidate, got block_reasons: {:?}",
+        plan.candidates[0].block_reasons
+    );
 
     // UPS sentinel present -> apply_plan MUST abort!
     std::fs::write(&policy.ups_sentinels[0], "{}").unwrap();
