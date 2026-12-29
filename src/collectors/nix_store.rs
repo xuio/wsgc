@@ -5,7 +5,8 @@ use crate::config::NixStoreCollectorConfig;
 use crate::detectors::process::ProcessSnapshot;
 use crate::fs::measure_directory;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use rusqlite::{Connection, OpenFlags};
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,6 +21,382 @@ const ACTIVE_NIX_PROCS: &[&str] = &[
 
 const MAX_STALE_GCROOTS_ATTRIBUTION: usize = 40;
 const STALE_GCROOT_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const NIX_DB_PATH: &str = "/nix/var/nix/db/db.sqlite";
+const MAX_GCROOT_WALK_DEPTH: usize = 8;
+const MAX_SYMLINK_HOPS: usize = 8;
+const MAX_TEMPROOT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+
+/// In-memory directed reference graph loaded directly (read-only) from Nix's `db.sqlite`.
+#[derive(Debug, Clone)]
+pub struct NixDbGraph {
+    path_to_idx: HashMap<String, usize>,
+    paths: Vec<String>,
+    nar_sizes: Vec<u64>,
+    refs: Vec<Vec<usize>>,
+}
+
+impl NixDbGraph {
+    /// Load `ValidPaths` and `Refs` strictly read-only from `db_path`.
+    ///
+    /// First tries standard read-only mode; if opening or querying fails (e.g. a WAL-mode DB
+    /// inside a root-owned directory where SQLite cannot create/mmap `-shm`), retries with
+    /// `file:<path>?mode=ro&immutable=1`. NEVER writes to `db.sqlite`.
+    pub fn load(db_path: &Path) -> std::result::Result<Self, String> {
+        if !db_path.is_file() {
+            return Err(format!("nix sqlite db not found: {}", db_path.display()));
+        }
+
+        let primary_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let primary_err = match Connection::open_with_flags(db_path, primary_flags).and_then(|c| {
+            let _ = c.busy_timeout(Duration::from_millis(250));
+            Self::load_from_conn(&c)
+        }) {
+            Ok(graph) => return Ok(graph),
+            Err(err) => err,
+        };
+
+        let uri = format!("file:{}?mode=ro&immutable=1", escape_sqlite_uri_path(db_path));
+        let immutable_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(&uri, immutable_flags)
+            .and_then(|c| Self::load_from_conn(&c))
+            .map_err(|err| {
+                format!(
+                    "failed to load nix sqlite db {} (ro: {}; immutable: {})",
+                    db_path.display(),
+                    primary_err,
+                    err
+                )
+            })
+    }
+
+    fn load_from_conn(conn: &Connection) -> rusqlite::Result<Self> {
+        let mut id_to_idx: HashMap<i64, usize> = HashMap::new();
+        let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut nar_sizes: Vec<u64> = Vec::new();
+
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, path, COALESCE(narSize, 0) FROM ValidPaths")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let path: String = row.get(1)?;
+                let nar_size: i64 = row.get(2)?;
+                let idx = paths.len();
+                id_to_idx.insert(id, idx);
+                path_to_idx.insert(path.clone(), idx);
+                paths.push(path);
+                nar_sizes.push(nar_size.max(0) as u64);
+            }
+        }
+
+        let mut refs: Vec<Vec<usize>> = vec![Vec::new(); paths.len()];
+        {
+            let mut stmt = conn.prepare("SELECT referrer, reference FROM Refs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let referrer: i64 = row.get(0)?;
+                let reference: i64 = row.get(1)?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(&referrer), id_to_idx.get(&reference))
+                    && u != v
+                {
+                    refs[u].push(v);
+                }
+            }
+        }
+
+        Ok(Self {
+            path_to_idx,
+            paths,
+            nar_sizes,
+            refs,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn resolve_idx(&self, path: &str) -> Option<usize> {
+        if let Some(&idx) = self.path_to_idx.get(path) {
+            return Some(idx);
+        }
+        let normalized = extract_store_root_path(Path::new(path))?;
+        self.path_to_idx.get(&normalized).copied()
+    }
+
+    /// Iterative DFS marking all store paths reachable from `root_paths` (inclusive).
+    pub fn closure_mask(&self, root_paths: &[String]) -> Vec<bool> {
+        let mut mask = vec![false; self.paths.len()];
+        let mut stack = Vec::with_capacity(root_paths.len().min(self.paths.len()));
+
+        for root in root_paths {
+            if let Some(idx) = self.resolve_idx(root)
+                && !mask[idx]
+            {
+                mask[idx] = true;
+                stack.push(idx);
+            }
+        }
+
+        while let Some(u) = stack.pop() {
+            for &v in &self.refs[u] {
+                if !mask[v] {
+                    mask[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+
+        mask
+    }
+
+    /// Compute `(exclusive_path_count, exclusive_nar_bytes)` for all paths reachable from
+    /// `target_paths` where `!keep_mask[idx]`.
+    pub fn exclusive_bytes_against(
+        &self,
+        target_paths: &[String],
+        keep_mask: &[bool],
+    ) -> (usize, u64) {
+        let mut visited = vec![false; self.paths.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        self.exclusive_bytes_against_with_scratch(
+            target_paths,
+            keep_mask,
+            false,
+            &mut visited,
+            &mut touched,
+            &mut stack,
+        )
+    }
+
+    fn exclusive_bytes_against_with_scratch(
+        &self,
+        target_paths: &[String],
+        keep_mask: &[bool],
+        keep_mask_is_closed: bool,
+        visited: &mut [bool],
+        touched: &mut Vec<usize>,
+        stack: &mut Vec<usize>,
+    ) -> (usize, u64) {
+        debug_assert_eq!(visited.len(), self.paths.len());
+        touched.clear();
+        stack.clear();
+
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let is_kept = |idx: usize| keep_mask.get(idx).copied().unwrap_or(false);
+
+        for target in target_paths {
+            if let Some(idx) = self.resolve_idx(target) {
+                if keep_mask_is_closed && is_kept(idx) {
+                    continue;
+                }
+                if !visited[idx] {
+                    visited[idx] = true;
+                    touched.push(idx);
+                    stack.push(idx);
+                }
+            }
+        }
+
+        while let Some(u) = stack.pop() {
+            if !is_kept(u) {
+                count += 1;
+                bytes = bytes.saturating_add(self.nar_sizes[u]);
+            }
+            for &v in &self.refs[u] {
+                if keep_mask_is_closed && is_kept(v) {
+                    continue;
+                }
+                if !visited[v] {
+                    visited[v] = true;
+                    touched.push(v);
+                    stack.push(v);
+                }
+            }
+        }
+
+        for idx in touched.drain(..) {
+            visited[idx] = false;
+        }
+
+        (count, bytes)
+    }
+
+    /// Compute `(dead_path_count, dead_nar_bytes)` for all valid paths unreachable from
+    /// `all_live_roots`.
+    pub fn dead_paths_stats(&self, all_live_roots: &[String]) -> (usize, u64) {
+        let live_mask = self.closure_mask(all_live_roots);
+        let mut dead_count = 0usize;
+        let mut dead_bytes = 0u64;
+        for (idx, &is_live) in live_mask.iter().enumerate() {
+            if !is_live {
+                dead_count += 1;
+                dead_bytes = dead_bytes.saturating_add(self.nar_sizes[idx]);
+            }
+        }
+        (dead_count, dead_bytes)
+    }
+}
+
+fn escape_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Pure filesystem discovery of live Nix GC roots across gcroots, profiles, system links,
+/// and readable temproots (zero subprocesses).
+pub fn collect_all_filesystem_gc_roots() -> Vec<String> {
+    let xdg_profiles = crate::config::expand_tilde(&PathBuf::from("~/.local/state/nix/profiles"));
+    let user_nix_profile = crate::config::expand_tilde(&PathBuf::from("~/.nix-profile"));
+    let walk_dirs = [
+        Path::new("/nix/var/nix/gcroots"),
+        Path::new("/nix/var/nix/profiles"),
+        xdg_profiles.as_path(),
+    ];
+    let link_paths = [
+        Path::new("/run/current-system"),
+        Path::new("/run/booted-system"),
+        user_nix_profile.as_path(),
+    ];
+    collect_gc_roots_from_paths(
+        &walk_dirs,
+        &link_paths,
+        Some(Path::new("/nix/var/nix/temproots")),
+    )
+}
+
+fn collect_gc_roots_from_paths(
+    walk_dirs: &[&Path],
+    link_paths: &[&Path],
+    temproots_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut roots = Vec::new();
+
+    for dir in walk_dirs {
+        collect_roots_in_dir(dir, 0, &mut roots);
+    }
+
+    for link in link_paths {
+        if let Ok(meta) = std::fs::symlink_metadata(link) {
+            if meta.file_type().is_symlink() {
+                if let Some(root) = resolve_symlink_to_store_root(link) {
+                    roots.push(root);
+                }
+            } else if let Ok(canon) = std::fs::canonicalize(link)
+                && let Some(root) = extract_store_root_path(&canon)
+            {
+                roots.push(root);
+            }
+        }
+    }
+
+    if let Some(temp_dir) = temproots_dir {
+        collect_temproots_in_dir(temp_dir, &mut roots);
+    }
+
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn collect_roots_in_dir(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_GCROOT_WALK_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            if let Some(root) = resolve_symlink_to_store_root(&path) {
+                out.push(root);
+            }
+        } else if ft.is_dir() {
+            collect_roots_in_dir(&path, depth + 1, out);
+        }
+    }
+}
+
+fn resolve_symlink_to_store_root(start: &Path) -> Option<String> {
+    let mut current = start.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let target = match std::fs::read_link(&current) {
+            Ok(t) => t,
+            Err(_) => {
+                return std::fs::canonicalize(&current)
+                    .ok()
+                    .and_then(|c| extract_store_root_path(&c));
+            }
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            match current.parent() {
+                Some(parent) => parent.join(target),
+                None => target,
+            }
+        };
+        if let Some(root) = extract_store_root_path(&next) {
+            return Some(root);
+        }
+        current = next;
+    }
+    std::fs::canonicalize(&current)
+        .ok()
+        .and_then(|c| extract_store_root_path(&c))
+}
+
+fn collect_temproots_in_dir(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_TEMPROOT_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for chunk in bytes.split(|&b| b == 0 || b == b'\n' || b == b'\r') {
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(chunk)
+                && let Some(root) = extract_store_root_path(Path::new(text.trim()))
+            {
+                out.push(root);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleAutoGcroot {
@@ -41,11 +418,39 @@ pub fn collect(
     let nix_busy = proc_snap.any_process_named(ACTIVE_NIX_PROCS) || has_active_nix_build_tmp();
     let timeout = Duration::from_secs(cfg.timeout_seconds);
 
-    // 1. Inspect dead Nix store paths via `nix-store --gc --print-dead` + batched `--query --size`.
+    let need_store_graph =
+        cfg.scan_dead_paths || cfg.scan_old_generations || cfg.scan_stale_gcroots;
+    let (db_graph, all_live_roots) = if need_store_graph {
+        match NixDbGraph::load(Path::new(NIX_DB_PATH)) {
+            Ok(graph) => {
+                let roots = collect_all_filesystem_gc_roots();
+                let has_valid_root =
+                    graph.is_empty() || roots.iter().any(|r| graph.resolve_idx(r).is_some());
+                if !roots.is_empty() && has_valid_root {
+                    (Some(graph), roots)
+                } else {
+                    (None, Vec::new())
+                }
+            }
+            Err(_) => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+
+    // 1. Inspect dead Nix store paths (fast SQLite graph path with `nix-store` CLI fallback).
     if cfg.scan_dead_paths {
-        match inspect_dead_nix_store(timeout) {
+        let dead_result = if let Some(graph) = db_graph.as_ref() {
+            Ok(graph.dead_paths_stats(&all_live_roots))
+        } else {
+            inspect_dead_nix_store(timeout)
+        };
+        match dead_result {
             Ok((dead_count, dead_bytes)) => {
                 details.push(format!("dead_paths={}", dead_count));
+                if db_graph.is_some() {
+                    details.push("src=sqlite".into());
+                }
                 let mut blocks = Vec::new();
                 if nix_busy {
                     blocks.push("active nix build/rebuild detected".into());
@@ -77,6 +482,8 @@ pub fn collect(
                 }
             }
         }
+    } else if db_graph.is_some() {
+        details.push("src=sqlite".into());
     }
 
     // 2. Generation-aware exclusive closure accounting: how many bytes are exclusively pinned
@@ -93,6 +500,7 @@ pub fn collect(
             cfg.keep_generations,
             cfg.generation_min_age_days,
             timeout,
+            db_graph.as_ref(),
         ) {
             Ok((old_gen_count, exclusive_paths, exclusive_bytes)) => {
                 if old_gen_count > 0 {
@@ -148,6 +556,7 @@ pub fn collect(
                 &auto.fresh_store_paths,
                 &auto.stale,
                 timeout,
+                db_graph.as_ref(),
                 next_id,
             ) {
                 Ok(mut stale_items) => {
@@ -326,6 +735,7 @@ fn inspect_old_generations_exclusive_bytes(
     keep_generations: usize,
     min_age_days: u64,
     timeout: Duration,
+    db_graph: Option<&NixDbGraph>,
 ) -> std::result::Result<(usize, usize, u64), String> {
     let min_age_secs = (min_age_days * 86400) as i64;
     let mut keep_targets: Vec<String> = Vec::new();
@@ -335,11 +745,13 @@ fn inspect_old_generations_exclusive_bytes(
     for (_family, links) in families {
         for (idx, link) in links.iter().enumerate() {
             let age_secs = now.timestamp().saturating_sub(link.mtime_secs);
+            let store_root = extract_store_root_path(&link.store_target)
+                .unwrap_or_else(|| link.store_target.to_string_lossy().into_owned());
             if idx < keep_generations || age_secs < min_age_secs {
-                keep_targets.push(link.store_target.to_string_lossy().into_owned());
+                keep_targets.push(store_root);
             } else {
                 old_gen_count += 1;
-                old_targets.push(link.store_target.to_string_lossy().into_owned());
+                old_targets.push(store_root);
             }
         }
     }
@@ -352,6 +764,22 @@ fn inspect_old_generations_exclusive_bytes(
     keep_targets.dedup();
     old_targets.sort();
     old_targets.dedup();
+
+    if let Some(graph) = db_graph {
+        let keep_mask = graph.closure_mask(&keep_targets);
+        let mut visited = vec![false; graph.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        let (exclusive_paths, exclusive_bytes) = graph.exclusive_bytes_against_with_scratch(
+            &old_targets,
+            &keep_mask,
+            true,
+            &mut visited,
+            &mut touched,
+            &mut stack,
+        );
+        return Ok((old_gen_count, exclusive_paths, exclusive_bytes));
+    }
 
     let nix_store_bin = resolve_nix_store_bin();
     let keep_closure = query_requisites(&nix_store_bin, &keep_targets, timeout)?;
@@ -488,6 +916,7 @@ fn attribute_stale_auto_gcroots(
     fresh_store_paths: &[String],
     stale_gcroots: &[StaleAutoGcroot],
     timeout: Duration,
+    db_graph: Option<&NixDbGraph>,
     next_id: &mut usize,
 ) -> std::result::Result<Vec<CollectorItem>, String> {
     let selected = select_stale_gcroot_targets(stale_gcroots, MAX_STALE_GCROOTS_ATTRIBUTION);
@@ -507,30 +936,54 @@ fn attribute_stale_auto_gcroots(
     keep_roots.sort();
     keep_roots.dedup();
 
-    let nix_store_bin = resolve_nix_store_bin();
-    let keep_closure = if keep_roots.is_empty() {
-        HashSet::new()
-    } else {
-        query_requisites(&nix_store_bin, &keep_roots, timeout)?
-    };
-
     let mut attributed: Vec<(StaleAutoGcroot, usize, u64)> = Vec::new();
-    for stale in selected {
-        let stale_closure = match query_requisites(
-            &nix_store_bin,
-            std::slice::from_ref(&stale.resolved_store_path),
-            timeout,
-        ) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let exclusive = compute_exclusive_closure_paths(&stale_closure, &keep_closure);
-        if exclusive.is_empty() {
-            continue;
+    if let Some(graph) = db_graph {
+        let keep_mask = graph.closure_mask(&keep_roots);
+        let mut visited = vec![false; graph.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        for stale in selected {
+            let (exclusive_paths_count, exclusive_bytes) = graph
+                .exclusive_bytes_against_with_scratch(
+                    std::slice::from_ref(&stale.resolved_store_path),
+                    &keep_mask,
+                    true,
+                    &mut visited,
+                    &mut touched,
+                    &mut stack,
+                );
+            if exclusive_paths_count == 0 {
+                continue;
+            }
+            if exclusive_bytes >= STALE_GCROOT_MIN_BYTES {
+                attributed.push((stale, exclusive_paths_count, exclusive_bytes));
+            }
         }
-        let exclusive_bytes = query_store_paths_size(&nix_store_bin, &exclusive, timeout);
-        if exclusive_bytes >= STALE_GCROOT_MIN_BYTES {
-            attributed.push((stale, exclusive.len(), exclusive_bytes));
+    } else {
+        let nix_store_bin = resolve_nix_store_bin();
+        let keep_closure = if keep_roots.is_empty() {
+            HashSet::new()
+        } else {
+            query_requisites(&nix_store_bin, &keep_roots, timeout)?
+        };
+
+        for stale in selected {
+            let stale_closure = match query_requisites(
+                &nix_store_bin,
+                std::slice::from_ref(&stale.resolved_store_path),
+                timeout,
+            ) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let exclusive = compute_exclusive_closure_paths(&stale_closure, &keep_closure);
+            if exclusive.is_empty() {
+                continue;
+            }
+            let exclusive_bytes = query_store_paths_size(&nix_store_bin, &exclusive, timeout);
+            if exclusive_bytes >= STALE_GCROOT_MIN_BYTES {
+                attributed.push((stale, exclusive.len(), exclusive_bytes));
+            }
         }
     }
 
@@ -738,5 +1191,256 @@ mod tests {
         );
         assert_eq!(extract_store_root_path(Path::new("/nix/store")), None);
         assert_eq!(extract_store_root_path(Path::new("/home/user/result")), None);
+    }
+
+    fn create_sample_nix_db(db_path: &Path, wal_mode: bool) {
+        let conn = Connection::open(db_path).unwrap();
+        if wal_mode {
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (
+                id integer primary key autoincrement not null,
+                path text unique not null,
+                hash text not null,
+                registrationTime integer not null,
+                deriver text,
+                narSize integer
+            );
+            CREATE TABLE Refs (
+                referrer integer not null,
+                reference integer not null,
+                primary key (referrer, reference)
+            );",
+        )
+        .unwrap();
+
+        let paths: &[(i64, &str, Option<i64>)] = &[
+            (1, "/nix/store/0001-glibc", Some(1_000)),
+            (2, "/nix/store/0002-sys-new", Some(500)),
+            (3, "/nix/store/0003-app-new", Some(4_000)),
+            (4, "/nix/store/0004-sys-old", Some(600)),
+            (5, "/nix/store/0005-app-old", Some(5_000)),
+            (6, "/nix/store/0006-shared-old-dep", Some(700)),
+            (7, "/nix/store/0007-sys-old2", Some(800)),
+            (8, "/nix/store/0008-stale-result", Some(900)),
+            (9, "/nix/store/0009-stale-dep", Some(10_000)),
+            (10, "/nix/store/0010-cyc-a", Some(200)),
+            (11, "/nix/store/0011-cyc-b", Some(300)),
+            (12, "/nix/store/0012-dead-root", Some(3_000)),
+            (13, "/nix/store/0013-dead-leaf", Some(2_000)),
+            (14, "/nix/store/0014-dead-null-size", None),
+        ];
+        for &(id, path, size) in paths {
+            conn.execute(
+                "INSERT INTO ValidPaths (id, path, hash, registrationTime, narSize) VALUES (?1, ?2, 'sha256:0', 1700000000, ?3)",
+                rusqlite::params![id, path, size],
+            )
+            .unwrap();
+        }
+
+        let edges: &[(i64, i64)] = &[
+            // Self-reference (common in Nix DB).
+            (1, 1),
+            // Current system generation closure.
+            (2, 1),
+            (2, 3),
+            (3, 1),
+            // Old generations sharing glibc (live) and shared-old-dep (exclusive to old gens).
+            (4, 1),
+            (4, 5),
+            (4, 6),
+            (5, 1),
+            (7, 1),
+            (7, 6),
+            // Stale auto-gcroot pointing into a 2-node cycle + shared glibc.
+            (8, 1),
+            (8, 9),
+            (9, 10),
+            (10, 11),
+            (11, 10),
+            // Unrooted dead paths referencing both dead and live paths.
+            (12, 13),
+            (12, 1),
+        ];
+        for &(u, v) in edges {
+            conn.execute(
+                "INSERT INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                rusqlite::params![u, v],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn nix_db_graph_loads_and_computes_dead_and_exclusive_closures() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("db.sqlite");
+        create_sample_nix_db(&db_path, false);
+
+        let graph = NixDbGraph::load(&db_path).expect("load sqlite graph");
+        assert_eq!(graph.len(), 14);
+        assert!(!graph.is_empty());
+
+        // Live roots include sys-new, sys-old, sys-old2, and stale-result (with subpath normalization).
+        let all_live_roots = vec![
+            "/nix/store/0002-sys-new/bin/switch".to_string(),
+            "/nix/store/0004-sys-old".to_string(),
+            "/nix/store/0007-sys-old2".to_string(),
+            "/nix/store/0008-stale-result".to_string(),
+        ];
+        // Unreachable paths: dead-root (3000), dead-leaf (2000), dead-null-size (0).
+        let (dead_count, dead_bytes) = graph.dead_paths_stats(&all_live_roots);
+        assert_eq!(dead_count, 3);
+        assert_eq!(dead_bytes, 5_000);
+
+        // Old generation exclusive bytes against current kept generation (`sys-new`):
+        // Exclusive: sys-old (600) + app-old (5000) + shared-old-dep (700) + sys-old2 (800) = 7100.
+        // Shared glibc (1000) must contribute 0, and shared-old-dep must be counted exactly once!
+        let keep_mask = graph.closure_mask(&["/nix/store/0002-sys-new".to_string()]);
+        let old_targets = vec![
+            "/nix/store/0004-sys-old".to_string(),
+            "/nix/store/0007-sys-old2".to_string(),
+        ];
+        assert_eq!(
+            graph.exclusive_bytes_against(&old_targets, &keep_mask),
+            (4, 7_100)
+        );
+
+        // Stale gcroot exclusive bytes against kept generation (`sys-new`):
+        // Exclusive: stale-result (900) + stale-dep (10000) + cyc-a (200) + cyc-b (300) = 11400.
+        let stale_targets = vec!["/nix/store/0008-stale-result".to_string()];
+        assert_eq!(
+            graph.exclusive_bytes_against(&stale_targets, &keep_mask),
+            (4, 11_400)
+        );
+
+        // Reusable scratch buffer path must match across multiple sequential queries and reset cleanly.
+        let mut visited = vec![false; graph.len()];
+        let mut touched = Vec::new();
+        let mut stack = Vec::new();
+        assert_eq!(
+            graph.exclusive_bytes_against_with_scratch(
+                &old_targets,
+                &keep_mask,
+                true,
+                &mut visited,
+                &mut touched,
+                &mut stack,
+            ),
+            (4, 7_100)
+        );
+        assert!(visited.iter().all(|&v| !v));
+        assert_eq!(
+            graph.exclusive_bytes_against_with_scratch(
+                &stale_targets,
+                &keep_mask,
+                true,
+                &mut visited,
+                &mut touched,
+                &mut stack,
+            ),
+            (4, 11_400)
+        );
+        assert!(visited.iter().all(|&v| !v));
+        // Fully covered target must yield (0, 0).
+        assert_eq!(
+            graph.exclusive_bytes_against_with_scratch(
+                &["/nix/store/0003-app-new".to_string()],
+                &keep_mask,
+                true,
+                &mut visited,
+                &mut touched,
+                &mut stack,
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn nix_db_graph_loads_wal_db_in_readonly_dir_via_immutable_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ro_dir = tmp.path().join("db");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let db_path = ro_dir.join("db.sqlite");
+        create_sample_nix_db(&db_path, true);
+
+        // Make both DB file and parent dir read-only so WAL `-shm` creation fails unless immutable=1 is used.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let loaded = NixDbGraph::load(&db_path);
+
+        // Restore write permissions before assertions/drop so TempDir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644));
+
+        let graph = loaded.expect("immutable fallback should load WAL db in read-only dir");
+        assert_eq!(graph.len(), 14);
+    }
+
+    #[test]
+    fn collect_gc_roots_from_paths_resolves_direct_indirect_relative_and_temproots() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let gcroots_auto = root.join("gcroots/auto");
+        let gcroots_user = root.join("gcroots/per-user/alice");
+        let profiles = root.join("profiles");
+        let temproots = root.join("temproots");
+        let ws = root.join("workspace");
+        for d in [&gcroots_auto, &gcroots_user, &profiles, &temproots, &ws] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Direct gcroot symlink.
+        symlink("/nix/store/aaaa-direct", gcroots_user.join("direct-root")).unwrap();
+
+        // Indirect auto gcroot -> workspace/result -> /nix/store/bbbb-indirect.
+        let ws_result = ws.join("result");
+        symlink("/nix/store/bbbb-indirect", &ws_result).unwrap();
+        symlink(&ws_result, gcroots_auto.join("hash1")).unwrap();
+
+        // Broken auto gcroot -> missing path (must be ignored).
+        symlink(ws.join("deleted-result"), gcroots_auto.join("broken")).unwrap();
+
+        // Relative symlink chain in profiles: profile -> profile-1-link -> /nix/store/cccc-profile.
+        symlink("/nix/store/cccc-profile", profiles.join("profile-1-link")).unwrap();
+        symlink("profile-1-link", profiles.join("profile")).unwrap();
+
+        // Symlink cycle (must not hang).
+        symlink(gcroots_auto.join("loop-b"), gcroots_auto.join("loop-a")).unwrap();
+        symlink(gcroots_auto.join("loop-a"), gcroots_auto.join("loop-b")).unwrap();
+
+        // System link path.
+        let current_sys = root.join("current-system");
+        symlink("/nix/store/dddd-system", &current_sys).unwrap();
+
+        // Temproots file with NUL and newline separated store paths (including subpath).
+        std::fs::write(
+            temproots.join("12345"),
+            b"/nix/store/eeee-temp1/bin/tool\0/nix/store/ffff-temp2\n/not/a/store/path\0",
+        )
+        .unwrap();
+
+        let walk_dirs = [root.join("gcroots"), profiles];
+        let walk_refs: Vec<&Path> = walk_dirs.iter().map(PathBuf::as_path).collect();
+        let link_refs = [current_sys.as_path()];
+
+        let roots = collect_gc_roots_from_paths(&walk_refs, &link_refs, Some(&temproots));
+        assert_eq!(
+            roots,
+            vec![
+                "/nix/store/aaaa-direct".to_string(),
+                "/nix/store/bbbb-indirect".to_string(),
+                "/nix/store/cccc-profile".to_string(),
+                "/nix/store/dddd-system".to_string(),
+                "/nix/store/eeee-temp1".to_string(),
+                "/nix/store/ffff-temp2".to_string(),
+            ]
+        );
     }
 }

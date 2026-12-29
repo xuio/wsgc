@@ -11,9 +11,9 @@ use crate::detectors::{ActivityState, DetectorHealth, DetectorVerdict, aggregate
 use crate::error::Result;
 use crate::fs::volume::{VolumeStatus, inspect_volume};
 use crate::fs::{
-    DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, DirStats,
-    FileIdentity, git_worktree_mtimes, is_hard_denied_path, measure_directory_cached,
-    sanitize_basename,
+    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS,
+    DirSizeCache, DirStats, FileIdentity, RADAR_DIR_CACHE_STABLE_SECS, RADAR_DIR_CACHE_TTL_SECS,
+    git_worktree_mtimes, is_hard_denied_path, measure_directory_cached, sanitize_basename,
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
@@ -103,6 +103,128 @@ pub fn build_plan_with_profile(
         volumes.insert(vname.clone(), inspect_volume(vname, vcfg)?);
     }
 
+    // Run ALL THREE major phases concurrently inside `std::thread::scope`:
+    //   - Caller thread (Thread A): scan all configured `policy.roots` + sort/renumber `cand_0001..`
+    //   - Thread B: `collectors::collect_all_with_profile`
+    //   - Thread C (Full profile only): `radar::scan_radar_with_cache` sharing `&dir_cache`
+    // After joining, strip any radar entries overlapping non-dedup collector paths and recompute
+    // zone totals/counts + deterministic `rad_0001..` IDs.
+    let (roots_result, collectors, mut radar) = std::thread::scope(|s| {
+        let h_collectors = s.spawn(|| {
+            crate::collectors::collect_all_with_profile(policy, now, &t3_snap, &proc_snap, profile)
+        });
+        let h_radar = (profile == crate::collectors::ScanProfile::Full).then(|| {
+            s.spawn(|| {
+                crate::radar::scan_radar_with_cache(
+                    policy,
+                    now,
+                    &t3_snap,
+                    &[],
+                    dir_cache.as_ref(),
+                )
+            })
+        });
+
+        let roots_result = scan_all_roots(
+            policy,
+            &volumes,
+            now,
+            &t3_snap,
+            &proc_snap,
+            &lease_store,
+            &ext_queues,
+            dir_cache.as_ref(),
+        );
+
+        let collectors: Vec<crate::collectors::CollectorReport> =
+            h_collectors.join().unwrap_or_default();
+        let radar = match h_radar {
+            Some(h) => match h.join() {
+                Ok(r) => r,
+                Err(_) => crate::radar::RadarReport {
+                    enabled: policy.radar.enabled,
+                    min_size_gib: policy.radar.min_size_gib,
+                    zones: Vec::new(),
+                    entries: Vec::new(),
+                },
+            },
+            None => crate::radar::RadarReport {
+                enabled: false,
+                min_size_gib: policy.radar.min_size_gib,
+                zones: Vec::new(),
+                entries: Vec::new(),
+            },
+        };
+
+        (roots_result, collectors, radar)
+    });
+
+    let (roots_summary, candidates) = roots_result?;
+
+    // Strip radar entries already covered by non-dedup/non-fs_health collectors so radar
+    // never double-counts (and fs_health's `/` mountpoint never masks radar zones).
+    if profile == crate::collectors::ScanProfile::Full {
+        let mut covered_paths: Vec<PathBuf> = Vec::new();
+        for col in &collectors {
+            if col.name == "dedup" || col.name == "fs_health" {
+                continue;
+            }
+            for item in &col.items {
+                if let Some(ref p) = item.path
+                    && p != Path::new("/")
+                {
+                    covered_paths.push(p.clone());
+                }
+            }
+        }
+        crate::radar::filter_radar_covered_paths(&mut radar, &covered_paths);
+    }
+
+    if let Some(ref dc) = dir_cache {
+        dc.prune_stale(now.timestamp());
+    }
+
+    let mut plan = Plan {
+        schema: 1,
+        plan_id,
+        created_at: now,
+        mode: policy.mode,
+        ups_blocked,
+        timing_lease_veto,
+        detectors,
+        volumes,
+        roots: roots_summary,
+        candidates,
+        collectors,
+        radar,
+        provenance: crate::provenance::ProvenanceSummary::default(),
+    };
+
+    if policy.provenance.enabled {
+        plan.provenance = crate::provenance::record_and_analyze(
+            policy,
+            &plan,
+            now,
+            &t3_snap,
+            &proc_snap,
+            &lease_store,
+        )?;
+    }
+
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_all_roots(
+    policy: &Policy,
+    volumes: &BTreeMap<String, VolumeStatus>,
+    now: DateTime<Utc>,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    lease_store: &LeaseStore,
+    ext_queues: &ExternalQueuesSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+) -> Result<(Vec<RootSummary>, Vec<Candidate>)> {
     let mut roots_summary = Vec::new();
     let mut candidates = Vec::new();
 
@@ -167,11 +289,11 @@ pub fn build_plan_with_profile(
             rcfg,
             expected_dev,
             now,
-            &t3_snap,
-            &proc_snap,
-            &lease_store,
-            &ext_queues,
-            dir_cache.as_ref(),
+            t3_snap,
+            proc_snap,
+            lease_store,
+            ext_queues,
+            dir_cache,
         )?;
 
         let total_candidate_bytes: u64 = root_cands.iter().map(|c| c.stats.total_bytes).sum();
@@ -218,65 +340,7 @@ pub fn build_plan_with_profile(
         cand.id = format!("cand_{:04}", idx + 1);
     }
 
-    // Run opt-in tool-native system collectors in parallel (100% read-only during planning).
-    let collectors =
-        crate::collectors::collect_all_with_profile(policy, now, &t3_snap, &proc_snap, profile);
-
-    // Collect paths already covered by collectors so `radar` never double-counts them.
-    let mut covered_paths: Vec<PathBuf> = Vec::new();
-    for col in &collectors {
-        if col.name == "dedup" {
-            continue;
-        }
-        for item in &col.items {
-            if let Some(ref p) = item.path {
-                covered_paths.push(p.clone());
-            }
-        }
-    }
-    let radar = match profile {
-        crate::collectors::ScanProfile::Full => {
-            crate::radar::scan_radar_cached(policy, now, &t3_snap, &covered_paths, true)
-        }
-        crate::collectors::ScanProfile::Fast => crate::radar::RadarReport {
-            enabled: false,
-            min_size_gib: policy.radar.min_size_gib,
-            zones: Vec::new(),
-            entries: Vec::new(),
-        },
-    };
-    if let Some(ref dc) = dir_cache {
-        dc.prune_stale(now.timestamp());
-    }
-
-    let mut plan = Plan {
-        schema: 1,
-        plan_id,
-        created_at: now,
-        mode: policy.mode,
-        ups_blocked,
-        timing_lease_veto,
-        detectors,
-        volumes,
-        roots: roots_summary,
-        candidates,
-        collectors,
-        radar,
-        provenance: crate::provenance::ProvenanceSummary::default(),
-    };
-
-    if policy.provenance.enabled {
-        plan.provenance = crate::provenance::record_and_analyze(
-            policy,
-            &plan,
-            now,
-            &t3_snap,
-            &proc_snap,
-            &lease_store,
-        )?;
-    }
-
-    Ok(plan)
+    Ok((roots_summary, candidates))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,7 +566,7 @@ fn scan_root(
                         wt_dir,
                         expected_dev,
                         now.timestamp(),
-                        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+                        CACHE_DIR_STABLE_SECS,
                         DEFAULT_DIR_CACHE_TTL_SECS,
                     ) {
                         let residual = wt_stats.total_bytes.saturating_sub(wt_cache_bytes);
@@ -589,8 +653,8 @@ fn scan_root(
                         &pool_dir,
                         expected_dev,
                         now.timestamp(),
-                        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                        DEFAULT_DIR_CACHE_TTL_SECS,
+                        RADAR_DIR_CACHE_STABLE_SECS,
+                        RADAR_DIR_CACHE_TTL_SECS,
                     )
                     && stats.total_bytes >= unknown_threshold_bytes
                     && let Ok(identity) = FileIdentity::capture(&pool_dir)
@@ -717,8 +781,8 @@ fn scan_root(
                 proj_dir,
                 expected_dev,
                 now.timestamp(),
-                DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                DEFAULT_DIR_CACHE_TTL_SECS,
+                RADAR_DIR_CACHE_STABLE_SECS,
+                RADAR_DIR_CACHE_TTL_SECS,
             )
                 && stats.total_bytes >= unknown_threshold_bytes
                 && let Ok(identity) = FileIdentity::capture(proj_dir)
@@ -787,8 +851,8 @@ fn scan_root(
                     child,
                     expected_dev,
                     now.timestamp(),
-                    DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-                    DEFAULT_DIR_CACHE_TTL_SECS,
+                    RADAR_DIR_CACHE_STABLE_SECS,
+                    RADAR_DIR_CACHE_TTL_SECS,
                 )
                 .ok()?;
                 if stats.total_bytes < unknown_threshold_bytes {
@@ -874,7 +938,7 @@ fn evaluate_candidate(
             target_path,
             expected_dev,
             now.timestamp(),
-            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            CACHE_DIR_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
         )?,
     };
@@ -986,6 +1050,143 @@ fn evaluate_candidate(
     })
 }
 
+#[derive(Default)]
+struct CacheDirScan {
+    has_cachedir_tag_file: bool,
+    has_cargo_toml: bool,
+    has_package_json: bool,
+    has_node_lock: bool,
+    has_py_manifest: bool,
+    has_package_swift: bool,
+    has_build_zig: bool,
+    has_cmake_lists: bool,
+    has_gradle: bool,
+    has_envrc: bool,
+    /// Immediate same-device, non-symlink subdirectories as `(name, dir_entry_count)`.
+    subdirs: Vec<(String, Option<u32>)>,
+}
+
+impl CacheDirScan {
+    fn record_manifest(&mut self, name: &str) {
+        match name {
+            "Cargo.toml" => self.has_cargo_toml = true,
+            "package.json" => self.has_package_json = true,
+            "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb" => self.has_node_lock = true,
+            "pyproject.toml" | "requirements.txt" | "setup.py" => self.has_py_manifest = true,
+            "Package.swift" => self.has_package_swift = true,
+            "build.zig" => self.has_build_zig = true,
+            "CMakeLists.txt" => self.has_cmake_lists = true,
+            "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts" => self.has_gradle = true,
+            ".envrc" => self.has_envrc = true,
+            _ => {}
+        }
+    }
+
+    fn is_known_manifest_name(name: &str) -> bool {
+        matches!(
+            name,
+            "Cargo.toml"
+                | "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lock"
+                | "bun.lockb"
+                | "pyproject.toml"
+                | "requirements.txt"
+                | "setup.py"
+                | "Package.swift"
+                | "build.zig"
+                | "CMakeLists.txt"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | ".envrc"
+        )
+    }
+
+    fn subdir_entry_count(&self, name: &str) -> Option<Option<u32>> {
+        self.subdirs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, cnt)| *cnt)
+    }
+}
+
+fn scan_dir_for_caches(dir: &Path, expected_dev: u64) -> Option<CacheDirScan> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = crate::fs::fast_list_dir_entries(dir) {
+            let mut info = CacheDirScan::default();
+            for entry in entries {
+                match entry.file_type {
+                    crate::fs::FastFileType::File => {
+                        if entry.name == "CACHEDIR.TAG" {
+                            info.has_cachedir_tag_file = true;
+                        } else {
+                            info.record_manifest(&entry.name);
+                        }
+                    }
+                    crate::fs::FastFileType::Symlink => {
+                        // Preserve symlinked manifest detection (e.g. Nix-managed `.envrc`),
+                        // while never treating symlinked `CACHEDIR.TAG` or symlinked dirs as valid.
+                        if CacheDirScan::is_known_manifest_name(&entry.name)
+                            && dir.join(&entry.name).is_file()
+                        {
+                            info.record_manifest(&entry.name);
+                        }
+                    }
+                    crate::fs::FastFileType::Dir => {
+                        if entry.is_mountpoint {
+                            continue;
+                        }
+                        let same_dev = match entry.dev {
+                            Some(dev) => dev == expected_dev,
+                            None => is_same_dev_dir(&dir.join(&entry.name), expected_dev),
+                        };
+                        if same_dev {
+                            info.subdirs.push((entry.name, entry.dir_entry_count));
+                        }
+                    }
+                    crate::fs::FastFileType::Other => {}
+                }
+            }
+            return Some(info);
+        }
+    }
+
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut info = CacheDirScan::default();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ft.is_file() {
+            if name == "CACHEDIR.TAG" {
+                info.has_cachedir_tag_file = true;
+            } else {
+                info.record_manifest(&name);
+            }
+        } else if ft.is_symlink() {
+            if CacheDirScan::is_known_manifest_name(&name) && entry.path().is_file() {
+                info.record_manifest(&name);
+            }
+        } else if ft.is_dir() && is_same_dev_dir(&entry.path(), expected_dev) {
+            info.subdirs.push((name, None));
+        }
+    }
+    Some(info)
+}
+
 /// Discover ONLY marker-verified regenerable build caches inside a project directory
 /// (up to depth 3 to support monorepos and nested sub-crates/packages).
 /// Never follows symlinks, never crosses devices, never descends inside an already-matched
@@ -993,14 +1194,22 @@ fn evaluate_candidate(
 /// arbitrary folders lacking sibling project manifests + cache markers.
 fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let has_root_node_lock = has_node_lockfile(proj_dir);
+    let mut has_root_node_lock = false;
     let mut pending: Vec<(PathBuf, usize)> = vec![(proj_dir.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = pending.pop() {
+        let Some(info) = scan_dir_for_caches(&dir, expected_dev) else {
+            continue;
+        };
+
+        if depth == 0 {
+            has_root_node_lock = info.has_node_lock;
+        }
+
         // 0. Standard freedesktop.org `CACHEDIR.TAG` content-based discovery!
         // Catches custom `CARGO_TARGET_DIR` (e.g. `target-shared/main`), custom sccache,
         // pytest/ruff/mypy/uv caches regardless of directory name.
-        if depth > 0 && has_valid_cachedir_tag(&dir) {
+        if depth > 0 && info.has_cachedir_tag_file && has_valid_cachedir_tag(&dir) {
             found.push(dir);
             continue;
         }
@@ -1008,47 +1217,49 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
         let mut matched_here: Vec<PathBuf> = Vec::new();
 
         // 1. Rust Cargo `target/` — requires sibling Cargo.toml AND cache evidence inside target/.
-        let target = dir.join("target");
-        if dir.join("Cargo.toml").is_file()
-            && is_same_dev_dir(&target, expected_dev)
-            && (target.join("CACHEDIR.TAG").is_file()
+        if info.has_cargo_toml
+            && let Some(cnt) = info.subdir_entry_count("target")
+            && cnt != Some(0)
+        {
+            let target = dir.join("target");
+            if target.join("CACHEDIR.TAG").is_file()
                 || target.join(".rustc_info.json").is_file()
                 || target.join("debug").is_dir()
-                || target.join("release").is_dir())
-        {
-            matched_here.push(target);
+                || target.join("release").is_dir()
+            {
+                matched_here.push(target);
+            }
         }
 
         // 2. Node `node_modules/` — requires sibling package.json AND a lockfile in this dir or monorepo root.
-        let node_modules = dir.join("node_modules");
-        if dir.join("package.json").is_file()
-            && (has_root_node_lock || has_node_lockfile(&dir))
-            && is_same_dev_dir(&node_modules, expected_dev)
+        if info.has_package_json
+            && (has_root_node_lock || info.has_node_lock)
+            && info.subdir_entry_count("node_modules").is_some()
         {
-            matched_here.push(node_modules);
+            matched_here.push(dir.join("node_modules"));
         }
 
         // 3. Python `.venv/` & `venv/` — requires sibling pyproject.toml, requirements.txt, or setup.py + pyvenv.cfg inside.
-        let is_py_proj = dir.join("pyproject.toml").is_file()
-            || dir.join("requirements.txt").is_file()
-            || dir.join("setup.py").is_file();
-        if is_py_proj {
+        if info.has_py_manifest {
             for vname in [".venv", "venv"] {
-                let venv = dir.join(vname);
-                if is_same_dev_dir(&venv, expected_dev) && venv.join("pyvenv.cfg").is_file() {
-                    matched_here.push(venv);
+                if let Some(cnt) = info.subdir_entry_count(vname)
+                    && cnt != Some(0)
+                {
+                    let venv = dir.join(vname);
+                    if venv.join("pyvenv.cfg").is_file() {
+                        matched_here.push(venv);
+                    }
                 }
             }
             for py_cache in ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"] {
-                let p = dir.join(py_cache);
-                if is_same_dev_dir(&p, expected_dev) {
-                    matched_here.push(p);
+                if info.subdir_entry_count(py_cache).is_some() {
+                    matched_here.push(dir.join(py_cache));
                 }
             }
         }
 
         // 4. Web build caches when sibling package.json exists.
-        if dir.join("package.json").is_file() {
+        if info.has_package_json {
             for sub in [
                 ".next",
                 ".turbo",
@@ -1057,46 +1268,43 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                 ".parcel-cache",
                 ".vite",
             ] {
-                let p = dir.join(sub);
-                if is_same_dev_dir(&p, expected_dev) {
-                    matched_here.push(p);
+                if info.subdir_entry_count(sub).is_some() {
+                    matched_here.push(dir.join(sub));
                 }
             }
         }
 
         // 5. SwiftPM `.build/` — requires sibling Package.swift + SwiftPM build markers inside.
-        if dir.join("Package.swift").is_file() {
+        if info.has_package_swift
+            && let Some(cnt) = info.subdir_entry_count(".build")
+            && cnt != Some(0)
+        {
             let swift_build = dir.join(".build");
-            if is_same_dev_dir(&swift_build, expected_dev)
-                && (swift_build.join("workspace-state.json").is_file()
-                    || swift_build.join("debug").is_dir()
-                    || swift_build.join("release").is_dir()
-                    || swift_build.join("checkouts").is_dir()
-                    || swift_build.join("repositories").is_dir())
+            if swift_build.join("workspace-state.json").is_file()
+                || swift_build.join("debug").is_dir()
+                || swift_build.join("release").is_dir()
+                || swift_build.join("checkouts").is_dir()
+                || swift_build.join("repositories").is_dir()
             {
                 matched_here.push(swift_build);
             }
         }
 
         // 6. Zig `.zig-cache/` and `zig-out/` — requires sibling build.zig.
-        if dir.join("build.zig").is_file() {
+        if info.has_build_zig {
             for sub in [".zig-cache", "zig-out"] {
-                let p = dir.join(sub);
-                if is_same_dev_dir(&p, expected_dev) {
-                    matched_here.push(p);
+                if info.subdir_entry_count(sub).is_some() {
+                    matched_here.push(dir.join(sub));
                 }
             }
         }
 
         // 7. CMake `cmake-build-*` — requires sibling CMakeLists.txt + CMakeCache.txt inside.
-        if dir.join("CMakeLists.txt").is_file()
-            && let Ok(entries) = std::fs::read_dir(&dir)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("cmake-build-") {
-                    let p = entry.path();
-                    if is_same_dev_dir(&p, expected_dev) && p.join("CMakeCache.txt").is_file() {
+        if info.has_cmake_lists {
+            for (name, cnt) in &info.subdirs {
+                if name.starts_with("cmake-build-") && *cnt != Some(0) {
+                    let p = dir.join(name);
+                    if p.join("CMakeCache.txt").is_file() {
                         matched_here.push(p);
                     }
                 }
@@ -1104,42 +1312,30 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
         }
 
         // 8. Gradle `.gradle/` and `build/` — requires sibling build.gradle / settings.gradle.
-        if dir.join("build.gradle").is_file()
-            || dir.join("build.gradle.kts").is_file()
-            || dir.join("settings.gradle").is_file()
-            || dir.join("settings.gradle.kts").is_file()
-        {
+        if info.has_gradle {
             for sub in [".gradle", "build"] {
-                let p = dir.join(sub);
-                if is_same_dev_dir(&p, expected_dev) {
-                    matched_here.push(p);
+                if info.subdir_entry_count(sub).is_some() {
+                    matched_here.push(dir.join(sub));
                 }
             }
         }
 
         // 9. Direnv `.direnv/` — requires sibling `.envrc`.
-        if dir.join(".envrc").is_file() {
-            let p = dir.join(".direnv");
-            if is_same_dev_dir(&p, expected_dev) {
-                matched_here.push(p);
-            }
+        if info.has_envrc && info.subdir_entry_count(".direnv").is_some() {
+            matched_here.push(dir.join(".direnv"));
         }
 
         for m in &matched_here {
             found.push(m.clone());
         }
 
-        // Recurse into non-cache, non-denied child directories up to depth 2 (so caches at depth 3 are found).
+        // Recurse into non-empty, non-cache, non-denied child directories up to depth 2
+        // (so caches at depth 3 are found) without per-file lstat or empty-dir opens.
         if depth < 2 {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let child = entry.path();
-                if matched_here.iter().any(|m| m == &child) {
+            for (name, cnt) in info.subdirs {
+                if cnt == Some(0) {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
                 if matches!(
                     name.as_str(),
                     ".git"
@@ -1165,13 +1361,14 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
                         | ".gradle"
                         | ".direnv"
                         | ".wsgc-quarantine"
-                ) || is_hard_denied_path(&child)
-                {
+                ) {
                     continue;
                 }
-                if is_same_dev_dir(&child, expected_dev) {
-                    pending.push((child, depth + 1));
+                let child = dir.join(&name);
+                if matched_here.iter().any(|m| m == &child) || is_hard_denied_path(&child) {
+                    continue;
                 }
+                pending.push((child, depth + 1));
             }
         }
     }
@@ -1179,18 +1376,6 @@ fn find_verified_build_caches(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf
     found.sort();
     found.dedup();
     found
-}
-
-fn has_node_lockfile(dir: &Path) -> bool {
-    [
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-    ]
-    .iter()
-    .any(|f| dir.join(f).is_file())
 }
 
 fn find_declared_sim_outputs(
@@ -1307,4 +1492,87 @@ fn find_repo_worktree_pools(proj_dir: &Path, expected_dev: u64) -> Vec<PathBuf> 
     pools.sort();
     pools.dedup();
     pools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn find_verified_build_caches_discovers_all_types_and_skips_empty_unverified_and_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("mono");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // Root lockfile for nested monorepo package
+        std::fs::write(proj.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        // 1. Rust target (depth 1) with .rustc_info.json
+        let target = proj.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+        std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+
+        // 2. Nested monorepo node_modules (depth 3: mono/apps/web/node_modules) using root lockfile
+        let web = proj.join("apps/web");
+        let web_nm = web.join("node_modules");
+        std::fs::create_dir_all(&web_nm).unwrap();
+        std::fs::write(web.join("package.json"), "{}").unwrap();
+        std::fs::write(web_nm.join("pkg.js"), "module.exports = 1;").unwrap();
+
+        // 3. Custom CACHEDIR.TAG dir (depth 2)
+        let custom_cache = proj.join("shared/custom-target");
+        std::fs::create_dir_all(&custom_cache).unwrap();
+        std::fs::write(
+            custom_cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        // 4. Python .venv + .pytest_cache (depth 2)
+        let py = proj.join("pyservice");
+        let py_venv = py.join(".venv");
+        let py_pytest = py.join(".pytest_cache");
+        std::fs::create_dir_all(&py_venv).unwrap();
+        std::fs::create_dir_all(&py_pytest).unwrap();
+        std::fs::write(py.join("pyproject.toml"), "[project]\nname = 'p'\n").unwrap();
+        std::fs::write(py_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+
+        // 5. CMake cmake-build-release (depth 2)
+        let cpp = proj.join("cpp");
+        let cmake_b = cpp.join("cmake-build-release");
+        std::fs::create_dir_all(&cmake_b).unwrap();
+        std::fs::write(cpp.join("CMakeLists.txt"), "project(x)\n").unwrap();
+        std::fs::write(cmake_b.join("CMakeCache.txt"), "CMAKE_BUILD_TYPE:STRING=Release\n")
+            .unwrap();
+
+        // 6. Direnv .direnv with symlinked .envrc
+        let real_envrc = tmp.path().join("nix-store-envrc");
+        std::fs::write(&real_envrc, "use flake\n").unwrap();
+        let nix_pkg = proj.join("nixpkg");
+        let direnv = nix_pkg.join(".direnv");
+        std::fs::create_dir_all(&direnv).unwrap();
+        symlink(&real_envrc, nix_pkg.join(".envrc")).unwrap();
+
+        // Noise that MUST NOT match: empty dir, unverified build/, symlinked cache dir
+        std::fs::create_dir_all(proj.join("empty_dir")).unwrap();
+        std::fs::create_dir_all(proj.join("unverified/build")).unwrap();
+        let outside = tmp.path().join("outside_cache");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        symlink(&outside, proj.join("linked_cache")).unwrap();
+
+        let dev = std::fs::symlink_metadata(&proj).unwrap().dev();
+        let found = find_verified_build_caches(&proj, dev);
+
+        let mut expected = vec![target, web_nm, custom_cache, py_venv, py_pytest, cmake_b, direnv];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
 }

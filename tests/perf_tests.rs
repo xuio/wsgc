@@ -13,9 +13,11 @@ use wsgc::config::{
 use wsgc::detectors::process::{ProcessSnapshot, is_uv_mutator_active, is_uv_mutator_cmdline};
 use wsgc::detectors::{ActivityState, DetectorVerdict};
 use wsgc::detectors::t3::T3Snapshot;
+#[cfg(target_os = "macos")]
+use wsgc::fs::measure_directory_jwalk;
 use wsgc::fs::{
     DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
-    measure_directory, measure_directory_cached, measure_directory_jwalk,
+    measure_directory, measure_directory_cached,
 };
 use wsgc::planner::build_plan;
 use wsgc::radar::scan_radar_cached;
@@ -1590,4 +1592,392 @@ fn package_caches_parallel_collection_caching_and_smart_uv_mutator_parser() {
         assert_eq!(a.kind, b.kind);
         assert_eq!(a.size_bytes, b.size_bytes);
     }
+}
+
+#[test]
+fn tmp_scratch_parallel_and_cached_matches_uncached_and_invalidates_on_change() {
+    let tmp = TempDir::new().unwrap();
+    let scratch = tmp.path().join("scratch");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // 110 tiny non-empty temp dirs:
+    // - 90 small leaf dirs (1..=3 regular files -> hits macOS fast 1-level leaf helper)
+    // - 20 nested temp dirs (subdirs inside -> falls back to measure_directory_serial)
+    for i in 0..90usize {
+        let d = scratch.join(format!(".tmp_leaf_{:03}", i));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("a.txt"), vec![b'x'; 512 + (i % 7) * 128]).unwrap();
+        if i % 3 == 0 {
+            std::fs::write(d.join("b.txt"), vec![b'y'; 256]).unwrap();
+        }
+    }
+    for i in 0..20usize {
+        let d = scratch.join(format!(".tmp_nested_{:02}", i));
+        let sub = d.join("inner");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("meta.bin"), vec![1u8; 4096]).unwrap();
+    }
+
+    // 20 empty dirs (handled in O(1) without touching cache or sub-walking)
+    for i in 0..20usize {
+        std::fs::create_dir(scratch.join(format!(".tmp_empty_{:02}", i))).unwrap();
+    }
+
+    // 2 cold large temp dirs (>= 1 MiB, backdated 48h -> cacheable on Run 2)
+    let big_dir_a = scratch.join("big_build_a");
+    std::fs::create_dir(&big_dir_a).unwrap();
+    std::fs::write(big_dir_a.join("blob_a.bin"), vec![2u8; 2_200 * 1024]).unwrap();
+
+    let big_dir_b = scratch.join("big_build_b");
+    std::fs::create_dir_all(big_dir_b.join("sub")).unwrap();
+    std::fs::write(big_dir_b.join("sub/blob_b.bin"), vec![3u8; 1_500 * 1024]).unwrap();
+
+    // 1 warm-ish large temp dir (2h old < 24h -> must be re-verified live on Run 2!)
+    let recent_big = scratch.join("recent_big_c");
+    std::fs::create_dir(&recent_big).unwrap();
+    std::fs::write(recent_big.join("blob_c.bin"), vec![4u8; 1_200 * 1024]).unwrap();
+
+    // 1 large regular file
+    let big_file = scratch.join("dump.raw");
+    std::fs::write(&big_file, vec![5u8; 2_800 * 1024]).unwrap();
+
+    let now = Utc::now();
+    let cold_ts = (now - Duration::hours(48)).timestamp();
+    set_tree_mtime(&scratch, cold_ts);
+    set_tree_mtime(&recent_big, (now - Duration::hours(2)).timestamp());
+
+    let cfg = TmpScratchCollectorConfig {
+        enabled: true,
+        action: CollectorAction::Report,
+        dirs: vec![scratch.clone()],
+        include_user_tmpdir: false,
+        idle_hours: 1,
+        min_size_mib: 1,
+        exclude: Vec::new(),
+    };
+    let t3 = T3Snapshot::disabled();
+    let proc_snap = idle_proc_snap();
+
+    // Baseline uncached run
+    let mut id_uncached = 1usize;
+    let rep_uncached = tmp_scratch::collect(&cfg, now, &t3, &proc_snap, &mut id_uncached);
+    assert!(rep_uncached.ok);
+    assert_eq!(rep_uncached.items.len(), 4);
+
+    // Run 1 with state_dir: populates <state_dir>/tmp_cache.sqlite and matches uncached identically!
+    let mut id1 = 1usize;
+    let rep1 = tmp_scratch::collect_with_state_dir(
+        &cfg,
+        Some(&state_dir),
+        now,
+        &t3,
+        &proc_snap,
+        &mut id1,
+    );
+    assert!(rep1.ok);
+    assert_eq!(rep1.items.len(), rep_uncached.items.len());
+    assert_eq!(rep1.total_bytes, rep_uncached.total_bytes);
+    assert_eq!(rep1.reclaimable_bytes, rep_uncached.reclaimable_bytes);
+    for (a, b) in rep1.items.iter().zip(rep_uncached.items.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.size_bytes, b.size_bytes);
+        assert_eq!(a.eligible, b.eligible);
+    }
+    assert!(
+        rep1.detail.contains("dir_cache_hits=0"),
+        "expected 0 cache hits on Run 1, got: {}",
+        rep1.detail
+    );
+
+    // Verify tmp_cache.sqlite schema & row count:
+    // On macOS, the 20 empty dirs are skipped in O(1) via ATTR_DIR_ENTRYCOUNT == 0 (113 rows);
+    // on Linux, all 133 dirs enter tmp_dir_sizes (110 non-empty tiny + 20 empty + 3 large).
+    let expected_cached_dirs: i64 = if cfg!(target_os = "macos") { 113 } else { 133 };
+    let expected_hits_run2: usize = if cfg!(target_os = "macos") { 112 } else { 132 };
+    let expected_hits_run3: usize = if cfg!(target_os = "macos") { 110 } else { 130 };
+
+    let db_path = state_dir.join("tmp_cache.sqlite");
+    assert!(db_path.is_file(), "expected tmp_cache.sqlite to be created");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tmp_dir_sizes WHERE dev IS NOT NULL AND top_mtime IS NOT NULL AND top_ctime IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, expected_cached_dirs,
+            "expected all {} cached temp dirs persisted in tmp_dir_sizes",
+            expected_cached_dirs
+        );
+    }
+
+    // Run 2: all tiny dirs + 2 cold (>=24h) large dirs HIT cache;
+    // only `recent_big` (idle 2h < 24h) is re-verified live (1 measured)!
+    let mut id2 = 1usize;
+    let rep2 = tmp_scratch::collect_with_state_dir(
+        &cfg,
+        Some(&state_dir),
+        now + Duration::seconds(30),
+        &t3,
+        &proc_snap,
+        &mut id2,
+    );
+    assert!(rep2.ok);
+    assert_eq!(rep2.items.len(), 4);
+    assert_eq!(rep2.total_bytes, rep1.total_bytes);
+    assert!(
+        rep2.detail
+            .contains(&format!("dir_cache_hits={}", expected_hits_run2))
+            && rep2.detail.contains("dir_measured=1"),
+        "expected {} cache hits and 1 live re-verification on Run 2, got: {}",
+        expected_hits_run2,
+        rep2.detail
+    );
+    for (a, b) in rep1.items.iter().zip(rep2.items.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.size_bytes, b.size_bytes);
+    }
+
+    // Inject a sentinel cached size into `big_dir_a`'s row to prove Run 2b actually reads from SQLite
+    // without touching disk when unchanged.
+    let canonical_big_a = std::fs::canonicalize(&big_dir_a).unwrap();
+    let sentinel_bytes: i64 = 9_876_543;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE tmp_dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                rusqlite::params![sentinel_bytes, canonical_big_a.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+    let mut id2b = 1usize;
+    let rep2b = tmp_scratch::collect_with_state_dir(
+        &cfg,
+        Some(&state_dir),
+        now + Duration::seconds(45),
+        &t3,
+        &proc_snap,
+        &mut id2b,
+    );
+    let item_a = rep2b
+        .items
+        .iter()
+        .find(|i| i.path.as_deref() == Some(canonical_big_a.as_path()))
+        .unwrap();
+    assert_eq!(
+        item_a.size_bytes, sentinel_bytes as u64,
+        "unchanged cold dir must serve cached size from tmp_cache.sqlite"
+    );
+
+    // Mutate BOTH `big_dir_a` and a previously tiny leaf dir -> immediate cache invalidation!
+    let mutated_tiny = scratch.join(".tmp_leaf_005");
+    std::fs::write(big_dir_a.join("added_tiny.txt"), b"changed").unwrap();
+    std::fs::write(mutated_tiny.join("now_huge.bin"), vec![9u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut id3 = 1usize;
+    let rep3 = tmp_scratch::collect_with_state_dir(
+        &cfg,
+        Some(&state_dir),
+        now + Duration::seconds(60),
+        &t3,
+        &proc_snap,
+        &mut id3,
+    );
+    assert!(rep3.ok);
+    assert_eq!(
+        rep3.items.len(),
+        5,
+        "mutated tiny dir growing >=1 MiB must invalidate cache and appear in report: {:?}",
+        rep3.items
+    );
+    let item_a_live = rep3
+        .items
+        .iter()
+        .find(|i| i.path.as_deref() == Some(canonical_big_a.as_path()))
+        .unwrap();
+    assert_ne!(
+        item_a_live.size_bytes, sentinel_bytes as u64,
+        "mutating big_dir_a must invalidate sentinel cached row"
+    );
+    assert!(
+        rep3.detail
+            .contains(&format!("dir_cache_hits={}", expected_hits_run3))
+            && rep3.detail.contains("dir_measured=3"),
+        "expected {} hits and 3 measured (2 mutated + 1 recent_big), got: {}",
+        expected_hits_run3,
+        rep3.detail
+    );
+}
+
+#[test]
+fn dedup_dir_index_caches_unchanged_subtrees_and_invalidates_on_mtime_change() {
+    let tmp = TempDir::new().unwrap();
+    let scan_dir = tmp.path().join("dedup_roots");
+    let state_dir = tmp.path().join("state");
+
+    let cold_a = scan_dir.join("cold_a");
+    let cold_a_nested = cold_a.join("nested");
+    let cold_b = scan_dir.join("cold_b");
+    let cold_b_nested = cold_b.join("nested");
+    let cold_small = scan_dir.join("cold_small_only");
+    let warm_c = scan_dir.join("warm_c");
+    for d in [&cold_a_nested, &cold_b_nested, &cold_small, &warm_c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Payloads >= 1 MiB
+    let dup_top: Vec<u8> = (0..(1_200 * 1024)).map(|i| ((i * 3 + 1) % 251) as u8).collect();
+    let dup_deep: Vec<u8> = (0..(1_400 * 1024)).map(|i| ((i * 7 + 5) % 241) as u8).collect();
+    let unique_a: Vec<u8> = (0..(1_300 * 1024)).map(|i| ((i * 11 + 2) % 239) as u8).collect();
+    let warm_dup: Vec<u8> = (0..(1_100 * 1024)).map(|i| ((i * 13 + 9) % 233) as u8).collect();
+
+    std::fs::write(cold_a.join("dup_1.bin"), &dup_top).unwrap();
+    std::fs::write(cold_a.join("unique_a.bin"), &unique_a).unwrap();
+    std::fs::write(cold_a_nested.join("deep_1.bin"), &dup_deep).unwrap();
+
+    std::fs::write(cold_b.join("dup_2.bin"), &dup_top).unwrap();
+    std::fs::write(cold_b_nested.join("deep_2.bin"), &dup_deep).unwrap();
+
+    for i in 0..20usize {
+        std::fs::write(cold_small.join(format!("tiny_{:02}.txt", i)), b"small").unwrap();
+    }
+
+    std::fs::write(warm_c.join("warm_1.bin"), &warm_dup).unwrap();
+    std::fs::write(warm_c.join("warm_2.bin"), &warm_dup).unwrap();
+
+    // Backdate cold subtrees to 4 hours ago (> 3h old, >= 2h stability threshold); keep warm_c fresh!
+    let now_ts = Utc::now().timestamp();
+    let cold_ts = now_ts - 4 * 3_600;
+    set_tree_mtime(&cold_a, cold_ts);
+    set_tree_mtime(&cold_b, cold_ts);
+    set_tree_mtime(&cold_small, cold_ts);
+
+    let cfg = DedupCollectorConfig {
+        enabled: true,
+        action: CollectorAction::Report,
+        dirs: vec![scan_dir.clone()],
+        min_file_mib: 1,
+        max_depth: 5,
+        max_files_hashed: 200,
+        exclude: Vec::new(),
+    };
+    let proc_snap = idle_proc_snap();
+
+    // Run 1: populates `dedup_dir_index` + `file_hashes_blake3`
+    let mut id1 = 1usize;
+    let rep1 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut id1);
+    assert!(rep1.ok);
+    assert_eq!(
+        rep1.items.len(),
+        3,
+        "expected 3 duplicate groups on Run 1, got: {:?}",
+        rep1.items
+    );
+    assert!(
+        rep1.detail.contains("dir_index_hits=0"),
+        "expected 0 dir_index_hits on cold Run 1, got: {}",
+        rep1.detail
+    );
+
+    // Verify `dedup_dir_index` table exists with expected columns and populated rows
+    let db_path = state_dir.join("hash_cache.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dedup_dir_index
+                 WHERE dev IS NOT NULL AND top_mtime IS NOT NULL AND top_ctime IS NOT NULL
+                   AND min_bytes = ?1 AND files_json IS NOT NULL",
+                rusqlite::params![1024_i64 * 1024_i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            rows >= 4,
+            "expected depth 1..=3 subdirs cached in dedup_dir_index, got {} rows",
+            rows
+        );
+    }
+
+    // Run 2: all 3 cold depth-1 subtrees (`cold_a`, `cold_b`, `cold_small_only`) hit `dedup_dir_index`!
+    // `warm_c` stays live because it is < 2h old.
+    let mut id2 = 1usize;
+    let rep2 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut id2);
+    assert!(rep2.ok);
+    assert_eq!(rep2.items.len(), 3);
+    assert!(
+        rep2.detail.contains("dir_index_hits=3"),
+        "expected dir_index_hits=3 on warm Run 2, got: {}",
+        rep2.detail
+    );
+    assert!(
+        rep2.detail.contains("full_hashed=0"),
+        "expected 0 full re-hashes on warm Run 2, got: {}",
+        rep2.detail
+    );
+    for (a, b) in rep1.items.iter().zip(rep2.items.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.size_bytes, b.size_bytes);
+        assert_eq!(a.reclaimable_bytes, b.reclaimable_bytes);
+    }
+
+    // Touch `cold_b` by writing a new duplicate matching `cold_a/unique_a.bin` -> MUST invalidate `cold_b`!
+    // Meanwhile `cold_a` (depth 1), `cold_small_only` (depth 1), and `cold_b/nested` (depth 2!)
+    // remain untouched and STILL serve cache hits (`dir_index_hits=3`)!
+    std::fs::write(cold_b.join("match_unique_a.bin"), &unique_a).unwrap();
+    let mut id3 = 1usize;
+    let rep3 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut id3);
+    assert!(rep3.ok);
+    assert_eq!(
+        rep3.items.len(),
+        4,
+        "mutating cold_b must invalidate dedup_dir_index and detect the new 4th duplicate group: {:?}",
+        rep3.items
+    );
+    assert!(
+        rep3.detail.contains("dir_index_hits=3"),
+        "expected cold_a + cold_small_only (depth 1) + cold_b/nested (depth 2) to hit (3), got: {}",
+        rep3.detail
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let files_json: String = conn
+            .query_row(
+                "SELECT files_json FROM dedup_dir_index WHERE dir_path = ?1",
+                [cold_b.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            files_json.contains("match_unique_a.bin"),
+            "invalidated cold_b row must be refreshed with match_unique_a.bin, got: {}",
+            files_json
+        );
+    }
+
+    // Also verify invalidation when a mutated subdir is still >2h old (mtime changed from -4h to -3h):
+    std::fs::write(cold_small.join("third_copy_top.bin"), &dup_top).unwrap();
+    set_path_mtime(&cold_small.join("third_copy_top.bin"), now_ts - 3 * 3_600);
+    set_path_mtime(&cold_small, now_ts - 3 * 3_600);
+
+    let mut id4 = 1usize;
+    let rep4 = dedup::collect(&cfg, &state_dir, &proc_snap, &mut id4);
+    assert!(rep4.ok);
+    assert_eq!(rep4.items.len(), 4);
+    let top_group = rep4
+        .items
+        .iter()
+        .find(|i| i.reclaimable_bytes == 2 * (dup_top.len() as u64))
+        .expect("mutating cold_small (even with mtime still >2h old) must invalidate and find 3rd copy");
+    assert_eq!(top_group.size_bytes, 3 * (dup_top.len() as u64));
 }

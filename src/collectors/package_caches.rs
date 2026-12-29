@@ -3,8 +3,8 @@ use crate::config::PackageCachesCollectorConfig;
 use crate::detectors::process::{ProcessSnapshot, is_uv_cache_locked, is_uv_mutator_active};
 use crate::detectors::{ActivityState, canonical_or_raw, paths_overlap};
 use crate::fs::{
-    DEFAULT_DIR_CACHE_COLD_IDLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache,
-    measure_directory_cached,
+    CACHE_DIR_STABLE_SECS, DEFAULT_DIR_CACHE_TTL_SECS, DirSizeCache, RADAR_DIR_CACHE_STABLE_SECS,
+    RADAR_DIR_CACHE_TTL_SECS, measure_directory_cached,
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
@@ -698,7 +698,7 @@ fn inspect_cache_dir(
         &path,
         meta.dev(),
         now.timestamp(),
-        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+        CACHE_DIR_STABLE_SECS,
         DEFAULT_DIR_CACHE_TTL_SECS,
     ) else {
         return false;
@@ -812,7 +812,7 @@ fn inspect_shipit_updaters(
             p,
             meta.dev(),
             now.timestamp(),
-            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            CACHE_DIR_STABLE_SECS,
             DEFAULT_DIR_CACHE_TTL_SECS,
         )
         .ok()?;
@@ -892,8 +892,8 @@ fn inspect_report_only_cache_dir(
         &path,
         meta.dev(),
         now.timestamp(),
-        DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-        DEFAULT_DIR_CACHE_TTL_SECS,
+        RADAR_DIR_CACHE_STABLE_SECS,
+        RADAR_DIR_CACHE_TTL_SECS,
     ) else {
         return false;
     };
@@ -970,8 +970,8 @@ fn inspect_untracked_xdg_caches(
             p,
             meta.dev(),
             now.timestamp(),
-            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
-            DEFAULT_DIR_CACHE_TTL_SECS,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
         )
         .ok()?;
         if stats.total_bytes < min_bytes {

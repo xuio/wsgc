@@ -244,7 +244,8 @@ pub fn verdict_for_cache_dehydration(dir: &Path) -> DetectorVerdict {
 ///
 /// Returns `true` ONLY for demonstrably regenerable compiler/test cache directories or files
 /// (backed by sibling build-project markers for ambiguous names such as `bin/`, `obj/`,
-/// `target/`, `node_modules/`, `.next/`, `.gradle/`, `.build/`).
+/// `target/`, `node_modules/`, `.next/`, `.gradle/`, `.build/`, or internal `pyvenv.cfg` /
+/// `CACHEDIR.TAG` markers for `.venv/` / `venv/`).
 /// NEVER allows `.env*`, credentials, databases, data/output files, or unknown ignored paths.
 pub fn is_safe_regenerable_ignored(wt_path: &Path, rel_path: &str) -> bool {
     classify_safe_regenerable_ignored(wt_path, rel_path).is_some()
@@ -388,6 +389,16 @@ fn classify_safe_regenerable_ignored(wt_path: &Path, rel_path: &str) -> Option<S
                 || has_sibling_file(&cur_parent, "build.gradle.kts"))
         {
             return Some(".build/".into());
+        }
+
+        // 7. Verified Python virtualenvs (`.venv/` or `venv/`) ONLY when internal `pyvenv.cfg`
+        //    or `CACHEDIR.TAG` is present on disk.
+        if matches!(*comp, ".venv" | "venv")
+            && is_dir
+            && (has_sibling_file(&comp_path, "pyvenv.cfg")
+                || has_sibling_file(&comp_path, "CACHEDIR.TAG"))
+        {
+            return Some(".venv/".into());
         }
 
         cur_parent = comp_path;
@@ -537,6 +548,85 @@ mod tests {
         assert!(!is_safe_regenerable_ignored(wt, "ios/.build/"));
         std::fs::write(wt.join("ios/Package.swift"), "").unwrap();
         assert!(is_safe_regenerable_ignored(wt, "ios/.build/"));
+
+        // Python virtualenvs (.venv/ and venv/) ONLY with pyvenv.cfg or CACHEDIR.TAG!
+        std::fs::create_dir_all(wt.join("tools/altium-automation/.venv/lib")).unwrap();
+        std::fs::write(wt.join("tools/altium-automation/.venv/.lock"), "").unwrap();
+        assert!(!is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/lib/"
+        ));
+        assert!(!is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/.lock"
+        ));
+        std::fs::write(
+            wt.join("tools/altium-automation/.venv/pyvenv.cfg"),
+            "home = /usr/bin\n",
+        )
+        .unwrap();
+        assert!(is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/"
+        ));
+        assert!(is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/pyvenv.cfg"
+        ));
+        assert!(is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/.lock"
+        ));
+        assert!(is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/lib/"
+        ));
+        // Sensitive files inside a verified .venv MUST still be rejected!
+        assert!(!is_safe_regenerable_ignored(
+            wt,
+            "tools/altium-automation/.venv/.env"
+        ));
+
+        // CACHEDIR.TAG alone also verifies .venv/ and venv/.
+        std::fs::create_dir_all(wt.join("uv_proj/.venv/lib")).unwrap();
+        std::fs::write(
+            wt.join("uv_proj/.venv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("uv_proj/.venv/.lock"), "").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "uv_proj/.venv/.lock"));
+        assert!(is_safe_regenerable_ignored(wt, "uv_proj/.venv/lib/"));
+
+        std::fs::create_dir_all(wt.join("py_app/venv/lib")).unwrap();
+        std::fs::write(wt.join("py_app/venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert!(is_safe_regenerable_ignored(wt, "py_app/venv/"));
+        assert!(is_safe_regenerable_ignored(wt, "py_app/venv/lib/"));
+
+        // Unverified .venv/ or venv/ without pyvenv.cfg AND without CACHEDIR.TAG MUST return false!
+        std::fs::create_dir_all(wt.join("fake/.venv")).unwrap();
+        std::fs::write(wt.join("fake/.venv/secret.txt"), "top secret").unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "fake/.venv/secret.txt"));
+        assert!(!is_safe_regenerable_ignored(wt, "fake/.venv/"));
+
+        std::fs::create_dir_all(wt.join("fake/venv")).unwrap();
+        std::fs::write(wt.join("fake/venv/secret.txt"), "top secret").unwrap();
+        assert!(!is_safe_regenerable_ignored(wt, "fake/venv/secret.txt"));
+
+        // Symlinked .venv MUST return false even if target has pyvenv.cfg!
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(wt.join("sym_proj")).unwrap();
+            std::os::unix::fs::symlink(
+                wt.join("tools/altium-automation/.venv"),
+                wt.join("sym_proj/.venv"),
+            )
+            .unwrap();
+            assert!(!is_safe_regenerable_ignored(
+                wt,
+                "sym_proj/.venv/pyvenv.cfg"
+            ));
+        }
 
         // NEVER allow secrets, databases, documents, raw outputs, or unknown dirs!
         for forbidden in [

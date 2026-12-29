@@ -18,6 +18,18 @@ pub const DEFAULT_DIR_CACHE_COLD_IDLE_SECS: i64 = 7 * 86_400;
 /// Default TTL (12 hours) for cached cold directory measurements.
 pub const DEFAULT_DIR_CACHE_TTL_SECS: i64 = 12 * 3_600;
 
+/// Stability threshold (1 hour) for 100% read-only radar and report-only directory accounting.
+/// Directories idle for at least 1 hour with matching `(dev, top_mtime, top_ctime)` can be
+/// served from SQLite without re-walking disk; active directories (< 1h) are always measured live.
+pub const RADAR_DIR_CACHE_STABLE_SECS: i64 = 3_600;
+
+/// TTL (6 hours) for read-only radar and report-only cached directory measurements.
+pub const RADAR_DIR_CACHE_TTL_SECS: i64 = 6 * 3_600;
+
+/// Stability threshold (24 hours) for mutable build and package caches whose deletion paths
+/// always perform live pre-removal FD/TOCTOU re-checks or delegate to native self-pruners.
+pub const CACHE_DIR_STABLE_SECS: i64 = 24 * 3_600;
+
 /// Immediate top-level marker filenames recorded in `DirStats.markers` (canonical order).
 const DIR_MARKERS: &[&str] = &[
     "CACHEDIR.TAG",
@@ -31,14 +43,21 @@ const DIR_MARKERS: &[&str] = &[
     ".fs-commit",
 ];
 
-/// Minimum child subdirectory footprint before persisting it into `dir_cache.sqlite`
-/// during hierarchical depth-1/depth-2 caching (avoids bloating SQLite with tiny folders).
+/// Minimum depth-1 child subdirectory footprint before persisting it into `dir_cache.sqlite`.
 const CHILD_CACHE_MIN_FILES: u64 = 32;
 const CHILD_CACHE_MIN_BYTES: u64 = 1024 * 1024;
 
-/// File-count threshold above which a hot depth-1 subdirectory performs one additional
-/// level (depth-2) of cached child lookup before falling back to a full recursive walk.
-const HIERARCHICAL_DEPTH2_FILE_THRESHOLD: u64 = 50_000;
+/// Minimum depth-2/depth-3 child subdirectory footprint before persisting into `dir_cache.sqlite`
+/// (avoids bloating SQLite with tiny deep leaf folders).
+const DEEP_CHILD_CACHE_MIN_FILES: u64 = 64;
+const DEEP_CHILD_CACHE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum recursive hierarchical cache depth (caches depth 0, 1, 2, and 3 subdirectories).
+const DEFAULT_MAX_CACHE_DEPTH: usize = 3;
+
+/// Minimum previously-observed file count for a missed depth >= 1 subdirectory to recurse
+/// another level for finer-grained child caching before falling back to a direct bulk walk.
+const HIERARCHICAL_RECURSE_MIN_FILES: u64 = 500;
 
 /// Hard-coded non-overridable path components that wsgc will NEVER delete or quarantine.
 const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets", "sops"];
@@ -292,9 +311,9 @@ impl DirSizeCache {
         let db_path = state_dir.join("dir_cache.sqlite");
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 3000;
              CREATE TABLE IF NOT EXISTS dir_sizes (
                  path TEXT PRIMARY KEY,
                  dev INTEGER NOT NULL,
@@ -682,19 +701,18 @@ pub fn git_worktree_mtimes(worktree_dir: &Path) -> Option<(i64, i64, i64, i64)> 
 }
 
 /// Measure a directory using `DirSizeCache` when it is genuinely cold and unchanged,
-/// with hierarchical depth-1/depth-2 caching on depth-0 misses.
+/// with multi-level hierarchical depth-1..3 caching on depth-0 misses.
 ///
 /// Serves the cached depth-0 `DirStats` without touching disk ONLY when ALL of the following hold:
 /// 1. `symlink_metadata(path)` matches cached `(dev, top_mtime, top_ctime)`
 /// 2. `0 <= now_ts - cached_at < ttl_secs` (cache entry is within TTL)
-/// 3. `now_ts - newest_mtime >= cold_idle_secs` (genuinely cold directory; active/warm
+/// 3. `now_ts - newest_mtime >= cold_idle_secs` (genuinely stable directory; active/hot
 ///    directories are ALWAYS measured live!)
 ///
-/// On a depth-0 miss (when `cache` is `Some`), enumerates immediate children and reuses
-/// cold, unchanged depth-1 subdirectories from SQLite in O(1) (and one additional level
-/// [depth-2] for huge hot subdirectories with `> 50_000` cached files), measuring missed
-/// subdirectories in parallel via Rayon and upserting all substantial children plus the
-/// aggregated parent in a single batched `BEGIN IMMEDIATE ... COMMIT` transaction.
+/// On a depth-0 miss (when `cache` is `Some`), recursively walks up to `max_cache_depth = 3`
+/// levels, reusing cold, unchanged depth-1..3 subdirectories from SQLite in O(1), measuring
+/// missed subdirectories in parallel via Rayon, and committing all substantial subdirectories
+/// plus depth 0 in a single batched `BEGIN IMMEDIATE ... COMMIT` transaction.
 pub fn measure_directory_cached(
     cache: Option<&DirSizeCache>,
     path: &Path,
@@ -758,42 +776,51 @@ pub fn measure_directory_cached(
         return Ok(stats);
     }
 
-    let (stats, mut upserts) = measure_dir_hierarchical(
+    let mut batch_writes: Vec<CacheUpsertRow> = Vec::new();
+    let stats = measure_dir_cached_recursive(
         c,
         path,
         expected_dev,
-        &root_meta,
+        top_mtime,
         now_ts,
         cold_idle_secs,
         ttl_secs,
         0,
+        DEFAULT_MAX_CACHE_DEPTH,
+        &mut batch_writes,
     )?;
 
-    upserts.push(CacheUpsertRow {
+    batch_writes.push(CacheUpsertRow {
         path: path.to_path_buf(),
         dev: expected_dev,
         top_mtime,
         top_ctime,
         stats: stats.clone(),
     });
-    c.upsert_batch(&upserts, now_ts);
+    c.upsert_batch(&batch_writes, now_ts);
 
     Ok(stats)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn measure_dir_hierarchical(
-    cache: &DirSizeCache,
-    dir: &Path,
+fn measure_dir_cached_recursive(
+    dc: &DirSizeCache,
+    path: &Path,
     expected_dev: u64,
-    dir_meta: &std::fs::Metadata,
+    dir_mtime: i64,
     now_ts: i64,
     cold_idle_secs: i64,
     ttl_secs: i64,
-    level: usize,
-) -> Result<(DirStats, Vec<CacheUpsertRow>)> {
+    depth: usize,
+    max_cache_depth: usize,
+    batch_writes: &mut Vec<CacheUpsertRow>,
+) -> Result<DirStats> {
+    if depth >= max_cache_depth {
+        return measure_directory(path, expected_dev);
+    }
+
     let mut stats = DirStats {
-        newest_mtime_secs: dir_meta.mtime(),
+        newest_mtime_secs: dir_mtime,
         ..Default::default()
     };
     let mut child_dirs: Vec<(PathBuf, i64, i64)> = Vec::new();
@@ -801,13 +828,10 @@ fn measure_dir_hierarchical(
 
     #[cfg(target_os = "macos")]
     {
-        match fast_list_dir_entries(dir) {
+        match fast_list_dir_entries(path) {
             Ok(entries) => {
                 for entry in entries {
-                    if entry.file_type == FastFileType::Symlink {
-                        continue;
-                    }
-                    if entry.is_mountpoint {
+                    if entry.file_type == FastFileType::Symlink || entry.is_mountpoint {
                         continue;
                     }
                     if let Some(dev) = entry.dev {
@@ -815,7 +839,7 @@ fn measure_dir_hierarchical(
                             continue;
                         }
                     } else {
-                        let cp = dir.join(&entry.name);
+                        let cp = path.join(&entry.name);
                         match std::fs::symlink_metadata(&cp) {
                             Ok(m) if !m.file_type().is_symlink() && m.dev() == expected_dev => {}
                             _ => continue,
@@ -831,7 +855,7 @@ fn measure_dir_hierarchical(
 
                     match entry.file_type {
                         FastFileType::File => {
-                            if let Some(bytes) = fast_entry_file_bytes(dir, &entry, expected_dev) {
+                            if let Some(bytes) = fast_entry_file_bytes(path, &entry, expected_dev) {
                                 stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                                 stats.file_count = stats.file_count.saturating_add(1);
                                 let ext = normalized_extension(Path::new(&entry.name));
@@ -842,7 +866,7 @@ fn measure_dir_hierarchical(
                         FastFileType::Dir => {
                             // Empty APFS directories need zero open/stat/cache lookups!
                             if entry.dir_entry_count != Some(0) {
-                                let cp = dir.join(&entry.name);
+                                let cp = path.join(&entry.name);
                                 if let Ok(cm) = std::fs::symlink_metadata(&cp)
                                     && cm.is_dir()
                                     && !cm.file_type().is_symlink()
@@ -858,16 +882,15 @@ fn measure_dir_hierarchical(
             }
             Err(_) => {
                 // Fallback if getattrlistbulk is unsupported on this mount.
-                let fallback = measure_directory(dir, expected_dev)?;
-                return Ok((fallback, Vec::new()));
+                return measure_directory(path, expected_dev);
             }
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return Ok((stats, Vec::new()));
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return Ok(stats);
         };
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else {
@@ -911,14 +934,13 @@ fn measure_dir_hierarchical(
         }
     }
 
-    let mut upserts: Vec<CacheUpsertRow> = Vec::new();
     if child_dirs.is_empty() {
-        return Ok((stats, upserts));
+        return Ok(stats);
     }
 
-    // Batch-lookup all immediate child directories in SQLite under a single lock.
+    // Batch-lookup ALL immediate non-empty child directories in SQLite under ONE lock.
     let child_paths: Vec<PathBuf> = child_dirs.iter().map(|(p, _, _)| p.clone()).collect();
-    let cached_rows = cache.lookup_batch(&child_paths);
+    let cached_rows = dc.lookup_batch(&child_paths);
 
     let mut missed_children: Vec<(PathBuf, i64, i64, u64)> = Vec::new();
     for ((child_path, child_mtime, child_ctime), cached_row) in
@@ -934,7 +956,7 @@ fn measure_dir_hierarchical(
                 cold_idle_secs,
                 ttl_secs,
             ) {
-                cache.child_hits.fetch_add(1, Ordering::Relaxed);
+                dc.child_hits.fetch_add(1, Ordering::Relaxed);
                 stats.merge_child(&valid_stats);
                 continue;
             }
@@ -951,23 +973,23 @@ fn measure_dir_hierarchical(
         u64,
     )|
      -> Option<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> {
-        if level == 0 && prev_files > HIERARCHICAL_DEPTH2_FILE_THRESHOLD {
-            let cm = std::fs::symlink_metadata(&child_path).ok()?;
-            if cm.file_type().is_symlink() || cm.dev() != expected_dev {
-                return None;
-            }
-            let (cs, extra) = measure_dir_hierarchical(
-                cache,
+        if depth + 1 < max_cache_depth && (prev_files >= HIERARCHICAL_RECURSE_MIN_FILES || depth == 0)
+        {
+            let mut local_writes = Vec::new();
+            let cs = measure_dir_cached_recursive(
+                dc,
                 &child_path,
                 expected_dev,
-                &cm,
+                child_mtime,
                 now_ts,
                 cold_idle_secs,
                 ttl_secs,
-                1,
+                depth + 1,
+                max_cache_depth,
+                &mut local_writes,
             )
             .ok()?;
-            Some((child_path, child_mtime, child_ctime, cs, extra))
+            Some((child_path, child_mtime, child_ctime, cs, local_writes))
         } else {
             let cs = measure_directory(&child_path, expected_dev).ok()?;
             Some((child_path, child_mtime, child_ctime, cs, Vec::new()))
@@ -987,12 +1009,16 @@ fn measure_dir_hierarchical(
                 .collect()
         };
 
-    for (child_path, child_mtime, child_ctime, child_stats, extra_upserts) in measured {
+    let (min_files, min_bytes) = if depth == 0 {
+        (CHILD_CACHE_MIN_FILES, CHILD_CACHE_MIN_BYTES)
+    } else {
+        (DEEP_CHILD_CACHE_MIN_FILES, DEEP_CHILD_CACHE_MIN_BYTES)
+    };
+
+    for (child_path, child_mtime, child_ctime, child_stats, extra_writes) in measured {
         stats.merge_child(&child_stats);
-        if child_stats.file_count >= CHILD_CACHE_MIN_FILES
-            || child_stats.total_bytes >= CHILD_CACHE_MIN_BYTES
-        {
-            upserts.push(CacheUpsertRow {
+        if child_stats.file_count >= min_files || child_stats.total_bytes >= min_bytes {
+            batch_writes.push(CacheUpsertRow {
                 path: child_path,
                 dev: expected_dev,
                 top_mtime: child_mtime,
@@ -1000,10 +1026,10 @@ fn measure_dir_hierarchical(
                 stats: child_stats,
             });
         }
-        upserts.extend(extra_upserts);
+        batch_writes.extend(extra_writes);
     }
 
-    Ok((stats, upserts))
+    Ok(stats)
 }
 
 /// File type reported by fast flat directory enumeration (`fast_list_dir_entries`).
@@ -1886,5 +1912,265 @@ pub fn sanitize_basename(path: &Path) -> String {
         "<sanitized>".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use tempfile::TempDir;
+
+    fn set_path_mtime(path: &Path, mtime_secs: i64) {
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let tv = [
+            libc::timeval {
+                tv_sec: mtime_secs as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: mtime_secs as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        let rc = unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) };
+        assert_eq!(
+            rc,
+            0,
+            "utimes failed on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn set_tree_mtime(root: &Path, mtime_secs: i64) {
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                dirs.push(cur.clone());
+                if let Ok(rd) = std::fs::read_dir(&cur) {
+                    for entry in rd.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            } else {
+                set_path_mtime(&cur, mtime_secs);
+            }
+        }
+        for dir in dirs.into_iter().rev() {
+            set_path_mtime(&dir, mtime_secs);
+        }
+    }
+
+    #[test]
+    fn multilevel_depth2_and_depth3_child_cache_hits_and_exact_invalidation() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let root = tmp.path().join("cutter_ci");
+        let l1 = root.join("runs");
+        let l2_cold = l1.join("archived_batch");
+        let l2_hot = l1.join("active_batch");
+        let l3_cold = l2_hot.join("old_shard");
+        let l3_hot = l2_hot.join("live_shard");
+        let l3_empty = l2_hot.join("empty_shard");
+        std::fs::create_dir_all(&l2_cold).unwrap();
+        std::fs::create_dir_all(&l3_cold).unwrap();
+        std::fs::create_dir_all(&l3_hot).unwrap();
+        std::fs::create_dir_all(&l3_empty).unwrap();
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"ci\"\n").unwrap();
+
+        // Depth-2 cold child: 80 files (>= DEEP_CHILD_CACHE_MIN_FILES)
+        for i in 0..80usize {
+            std::fs::write(l2_cold.join(format!("a_{:03}.o", i)), vec![1u8; 2048]).unwrap();
+        }
+        // Depth-3 cold child inside l2_hot: 520 files (>= HIERARCHICAL_RECURSE_MIN_FILES)
+        for i in 0..520usize {
+            std::fs::write(l3_cold.join(format!("s_{:04}.bin", i)), vec![2u8; 1024]).unwrap();
+        }
+        // Depth-3 hot sibling leaf: 5 active files
+        for i in 0..5usize {
+            std::fs::write(l3_hot.join(format!("live_{}.log", i)), vec![3u8; 512]).unwrap();
+        }
+
+        let now_ts = Utc::now().timestamp();
+        let stable_ts = now_ts - 3 * 3_600; // 3 hours idle (>= 1h radar, < 24h cache)
+        let hot_ts = now_ts - 120; // 2 minutes idle (always hot!)
+
+        set_tree_mtime(&root, stable_ts);
+        set_tree_mtime(&l3_hot, hot_ts);
+        set_path_mtime(&l2_hot, hot_ts);
+        set_path_mtime(&l1, hot_ts);
+        set_path_mtime(&root, hot_ts);
+
+        let dev = std::fs::symlink_metadata(&root).unwrap().dev();
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+
+        // Run 1: primes depth 0, depth 1 (`runs`), and depth 2 (`archived_batch`, `active_batch`).
+        let s1 = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        let live1 = measure_directory(&root, dev).unwrap();
+        assert_eq!(s1.total_bytes, live1.total_bytes);
+        assert_eq!(s1.file_count, live1.file_count);
+        assert_eq!(s1.extension_bytes, live1.extension_bytes);
+        assert_eq!(s1.markers, vec!["Cargo.toml"]);
+        assert_eq!(cache.stats(), (0, 1));
+        assert_eq!(cache.child_hits(), 0);
+
+        // Run 2: depth 0 & depth 1 miss (hot), depth-2 `archived_batch` HITS in O(1),
+        // and `active_batch` (prev_files = 525 >= 500) drills down to depth 2 to prime depth-3 `old_shard`!
+        let s2 = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 30,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        assert_eq!(s2.total_bytes, live1.total_bytes);
+        assert_eq!(s2.file_count, live1.file_count);
+        assert_eq!(
+            cache.child_hits(),
+            1,
+            "expected depth-2 archived_batch cache hit on Run 2"
+        );
+
+        // Inject SQLite sentinels into BOTH depth-2 `archived_batch` and depth-3 `old_shard`
+        // to prove Run 3 serves BOTH from SQLite without touching disk!
+        let d2_sentinel: i64 = 50_000_000;
+        let d3_sentinel: i64 = 70_000_000;
+        {
+            let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![d2_sentinel, l2_cold.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1,
+                "depth-2 archived_batch must be persisted"
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![d3_sentinel, l3_cold.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1,
+                "depth-3 old_shard must be persisted"
+            );
+        }
+
+        // Run 3: BOTH depth-2 (`archived_batch`) AND depth-3 (`old_shard`) HIT SQLite (+2 child_hits)!
+        let s3 = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 60,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        assert_eq!(
+            cache.child_hits(),
+            3,
+            "expected both depth-2 and depth-3 child cache hits on Run 3"
+        );
+        assert!(
+            s3.total_bytes >= (d2_sentinel + d3_sentinel) as u64,
+            "expected both depth-2 and depth-3 sentinels to be served from SQLite, got {}",
+            s3.total_bytes
+        );
+
+        // With stricter 24h stability (`CACHE_DIR_STABLE_SECS`), 3h-idle subdirs MUST MISS
+        // and measure live (dropping both sentinels)!
+        let s_strict = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 90,
+            CACHE_DIR_STABLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        assert_eq!(
+            cache.child_hits(),
+            3,
+            "3h-idle subdirs must NOT hit under 24h stability threshold"
+        );
+        assert_eq!(s_strict.total_bytes, live1.total_bytes);
+        assert_eq!(s_strict.file_count, live1.file_count);
+
+        // Re-inject depth-2 sentinel, then modify depth-2 `archived_batch` on disk ->
+        // MUST invalidate depth-2 immediately while depth-3 `old_shard` STILL hits!
+        {
+            let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dir_sizes SET size_bytes = ?1 WHERE path = ?2",
+                    params![d2_sentinel, l2_cold.to_string_lossy().as_ref()],
+                )
+                .unwrap(),
+                1
+            );
+        }
+        std::fs::write(l2_cold.join("added_file.o"), vec![9u8; 4096]).unwrap();
+        set_path_mtime(&l2_cold.join("added_file.o"), now_ts - 60);
+        set_path_mtime(&l2_cold, now_ts - 60);
+
+        let s4 = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 120,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        let live4 = measure_directory(&root, dev).unwrap();
+        assert_eq!(
+            cache.child_hits(),
+            4,
+            "modified depth-2 child must miss while untouched depth-3 old_shard still hits (+1)"
+        );
+        assert_eq!(s4.total_bytes, live4.total_bytes);
+        assert_eq!(s4.file_count, live4.file_count);
+        assert_eq!(s4.extension_bytes, live4.extension_bytes);
+
+        // Advance past RADAR_DIR_CACHE_TTL_SECS -> cached depth-3 entry MUST expire!
+        let hits_before_ttl = cache.child_hits();
+        let s_ttl = measure_directory_cached(
+            Some(&cache),
+            &root,
+            dev,
+            now_ts + 120 + RADAR_DIR_CACHE_TTL_SECS + 1,
+            RADAR_DIR_CACHE_STABLE_SECS,
+            RADAR_DIR_CACHE_TTL_SECS,
+        )
+        .unwrap();
+        assert_eq!(
+            cache.child_hits(),
+            hits_before_ttl,
+            "expired TTL must force live re-measurement of all children"
+        );
+        assert_eq!(s_ttl.total_bytes, live4.total_bytes);
+        assert_eq!(s_ttl.file_count, live4.file_count);
     }
 }

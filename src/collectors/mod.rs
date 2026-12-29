@@ -156,8 +156,9 @@ pub fn collect_all_with_profile(
         let h_tmp = policy.collectors.tmp_scratch.enabled.then(|| {
             s.spawn(|| {
                 let mut local_id = 1usize;
-                tmp_scratch::collect(
+                tmp_scratch::collect_with_state_dir(
                     &policy.collectors.tmp_scratch,
+                    Some(&policy.state_dir),
                     now,
                     t3_snap,
                     proc_snap,
