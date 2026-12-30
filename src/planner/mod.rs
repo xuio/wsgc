@@ -611,6 +611,22 @@ pub fn build_plan_with_profile_and_timings(
             fs_delta.event_count
         ),
     });
+    #[cfg(target_os = "macos")]
+    {
+        let has_fda = crate::fs::macos_has_full_disk_access();
+        let guard_active = crate::fs::macos_tcc_guard_active();
+        detectors.push(DetectorHealth {
+            name: "macos_tcc".into(),
+            ok: !guard_active,
+            detail: if has_fda {
+                "full_disk_access=true (all TCC-protected paths & external volumes scannable)".into()
+            } else if guard_active {
+                "full_disk_access=false, daemon_guard=active (skipping TCC-protected dirs & /Volumes/*; grant Full Disk Access to /Applications/WSGC.app)".into()
+            } else {
+                "full_disk_access=false (interactive mode)".into()
+            },
+        });
+    }
 
     // Reassemble `roots_summary` in exact canonical `policy.roots` order.
     let mut summary_map = summary_map;
@@ -737,6 +753,27 @@ fn scan_roots_subset_timed(
 
     for &(rname, rcfg) in roots {
         let t_root = Instant::now();
+        if crate::fs::macos_tcc_skip_path(&rcfg.path) {
+            roots_summary.insert(
+                rname.clone(),
+                RootSummary {
+                    name: rname.clone(),
+                    volume: rcfg.volume.clone(),
+                    path: rcfg.path.clone(),
+                    skipped_reason: Some(
+                        "skipped macOS TCC-protected root (grant Full Disk Access to /Applications/WSGC.app)"
+                            .into(),
+                    ),
+                    total_candidate_bytes: 0,
+                    reclaimable_bytes: 0,
+                    unknown_large_bytes: 0,
+                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                    over_budget: false,
+                },
+            );
+            root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
+            continue;
+        }
         let vol = &volumes[&rcfg.volume];
         if !vol.mounted || !vol.uuid_matched {
             roots_summary.insert(
@@ -3982,16 +4019,16 @@ mod tests {
         assert_eq!(root_names, vec!["projects", "spice"]);
 
         let det_names: Vec<&str> = plan.detectors.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(
-            det_names,
-            vec![
-                "t3_code",
-                "os_process",
-                "cooperative_leases",
-                "external_queue:local_fsq",
-                "fs_journal"
-            ]
-        );
+        let mut expected_dets = vec![
+            "t3_code",
+            "os_process",
+            "cooperative_leases",
+            "external_queue:local_fsq",
+            "fs_journal",
+        ];
+        #[cfg(target_os = "macos")]
+        expected_dets.push("macos_tcc");
+        assert_eq!(det_names, expected_dets);
 
         assert_eq!(plan.candidates.len(), 3);
         assert_eq!(plan.candidates[0].id, "cand_0001");

@@ -265,6 +265,19 @@ pub fn scan_radar_with_delta(
     let mut zones_to_cache: Vec<(usize, String, u64, i64, i64)> = Vec::new();
 
     for zone in &cfg.zones {
+        if crate::fs::macos_tcc_skip_path(&zone.path) {
+            zone_summaries.push(RadarZoneSummary {
+                name: zone.name.clone(),
+                path: zone.path.clone(),
+                total_unmanaged_bytes: 0,
+                item_count: 0,
+                skipped_reason: Some(
+                    "skipped macOS TCC-protected zone (grant Full Disk Access to /Applications/WSGC.app)"
+                        .into(),
+                ),
+            });
+            continue;
+        }
         let Ok(base_meta) = std::fs::symlink_metadata(&zone.path) else {
             zone_summaries.push(RadarZoneSummary {
                 name: zone.name.clone(),

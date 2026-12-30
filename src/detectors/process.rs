@@ -766,6 +766,9 @@ fn is_file_flocked(path: &Path) -> bool {
 
 /// Check if `uv` currently holds a `flock(2)` on `<cache_dir>/.lock`.
 pub fn is_uv_cache_locked(cache_dir: &Path) -> bool {
+    if crate::fs::macos_tcc_skip_path(cache_dir) {
+        return false;
+    }
     let lock_path = cache_dir.join(".lock");
     if !lock_path.is_file() {
         return false;

@@ -793,6 +793,9 @@ fn index_single_root(
     child_hits_ctr: &AtomicUsize,
     children_walked_ctr: &AtomicUsize,
 ) -> Option<IndexedRoot> {
+    if crate::fs::macos_tcc_skip_path(root) {
+        return None;
+    }
     let root_key = format!("fidx_root:{}", root.to_string_lossy());
     let root_delta_clean_no_meta =
         delta.is_some_and(|d| d.is_subtree_clean(root) && !d.requires_meta_check_for(root));

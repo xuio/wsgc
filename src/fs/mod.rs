@@ -229,6 +229,143 @@ pub fn is_hard_denied_path(path: &Path) -> bool {
     false
 }
 
+/// Probe whether the current process (or its responsible `.app` bundle) holds
+/// macOS Full Disk Access without EVER triggering a `UserNotificationCenter` prompt.
+///
+/// Opening `/Library/Application Support/com.apple.TCC/TCC.db` read-only is a
+/// standard non-prompting macOS FDA check: it returns an open fd in ~0.05 ms iff
+/// Full Disk Access is granted and instant `EPERM` otherwise.
+#[cfg(target_os = "macos")]
+pub fn macos_has_full_disk_access() -> bool {
+    use std::sync::OnceLock;
+    static HAS_FDA: OnceLock<bool> = OnceLock::new();
+    *HAS_FDA.get_or_init(|| {
+        const TCC_DB: &[u8] = b"/Library/Application Support/com.apple.TCC/TCC.db\0";
+        let fd = unsafe {
+            libc::open(
+                TCC_DB.as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_has_full_disk_access() -> bool {
+    true
+}
+
+/// Returns true when `wsgc` is running non-interactively on macOS WITHOUT Full Disk
+/// Access and must skip TCC-protected paths to avoid blocking `sandboxd` behind
+/// unanswered headless `UserNotificationCenter` permission dialogs.
+#[cfg(target_os = "macos")]
+pub fn macos_tcc_guard_active() -> bool {
+    if std::env::var_os("WSGC_ALLOW_TCC_PROMPTS")
+        .is_some_and(|v| v == "1" || v == "true")
+    {
+        return false;
+    }
+    let is_daemon = std::env::var_os("WSGC_DAEMON")
+        .is_some_and(|v| v == "1" || v == "true");
+    let non_interactive = if cfg!(test) {
+        is_daemon
+    } else {
+        is_daemon || unsafe { libc::isatty(libc::STDIN_FILENO) == 0 }
+    };
+    non_interactive && !macos_has_full_disk_access()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_tcc_guard_active() -> bool {
+    false
+}
+
+/// Pure helper classifying macOS paths gated by TCC prompts (`Removable Volumes`,
+/// `Downloads`, `Desktop`, `Documents`, `Pictures`, `Movies`, `Music`, `.Trash`,
+/// and private `~/Library` stores).
+pub fn is_macos_tcc_protected_path_in_home(path: &Path, home: Option<&Path>) -> bool {
+    // External / removable volumes mounted under `/Volumes/<name>` (excluding boot root link).
+    if let Ok(rel_vol) = path.strip_prefix("/Volumes")
+        && let Some(first) = rel_vol.components().next()
+    {
+        let vol_name = first.as_os_str().to_string_lossy();
+        if !vol_name.is_empty() && vol_name != "Macintosh HD" {
+            return true;
+        }
+    }
+
+    if let Some(home_path) = home
+        && let Ok(rel) = path.strip_prefix(home_path)
+    {
+        let mut comps = rel.components();
+        if let Some(first) = comps.next() {
+            let first_s = first.as_os_str().to_string_lossy();
+            if matches!(
+                first_s.as_ref(),
+                "Downloads"
+                    | "Desktop"
+                    | "Documents"
+                    | "Pictures"
+                    | "Movies"
+                    | "Music"
+                    | ".Trash"
+            ) {
+                return true;
+            }
+            if first_s == "Library"
+                && let Some(second) = comps.next()
+            {
+                let second_s = second.as_os_str().to_string_lossy();
+                if matches!(
+                    second_s.as_ref(),
+                    "Mail"
+                        | "Messages"
+                        | "Safari"
+                        | "Cookies"
+                        | "Calendars"
+                        | "Reminders"
+                        | "Contacts"
+                        | "HomeKit"
+                        | "Metadata"
+                        | "Group Containers"
+                ) {
+                    return true;
+                }
+                if second_s == "Application Support"
+                    && let Some(third) = comps.next()
+                {
+                    let third_s = third.as_os_str().to_string_lossy();
+                    if matches!(
+                        third_s.as_ref(),
+                        "AddressBook" | "CallHistoryDB" | "com.apple.TCC" | "MobileSync"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `path` is TCC-protected on macOS relative to the current `$HOME`.
+pub fn is_macos_tcc_protected_path(path: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_macos_tcc_protected_path_in_home(path, home.as_deref())
+}
+
+/// Returns true when `wsgc` should proactively skip opening `path` to prevent a
+/// headless macOS TCC prompt from hanging `sandboxd`.
+pub fn macos_tcc_skip_path(path: &Path) -> bool {
+    macos_tcc_guard_active() && is_macos_tcc_protected_path(path)
+}
+
 /// Walk a candidate directory in parallel with `jwalk`, never following symlinks
 /// and never crossing filesystem boundaries (`st_dev != root_dev`).
 ///
@@ -236,6 +373,9 @@ pub fn is_hard_denied_path(path: &Path) -> bool {
 /// a Rayon worker thread (e.g. from `radar`'s parallel zone scan) to prevent thread-pool
 /// starvation / `busy_timeout` truncation.
 pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    if macos_tcc_skip_path(path) {
+        return Ok(DirStats::default());
+    }
     let parallelism = if jwalk::rayon::current_thread_index().is_some() {
         jwalk::Parallelism::Serial
     } else {
@@ -1212,6 +1352,9 @@ pub fn measure_directory_cached_with_delta(
     ttl_secs: i64,
     delta: Option<&fsevents::FsChangeDelta>,
 ) -> Result<DirStats> {
+    if macos_tcc_skip_path(path) {
+        return Ok(DirStats::default());
+    }
     let active_delta = delta.filter(|d| d.available && !d.is_untracked_subtree(path));
 
     // Zero-syscall O(1) fast path: kernel proves neither `path`'s subtree nor its immediate
@@ -1638,6 +1781,12 @@ pub struct FastDirEntry {
 /// and `getattrlistbulk` always returns link metadata for symlinks).
 #[cfg(target_os = "macos")]
 pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
+    if macos_tcc_skip_path(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "skipped macOS TCC-protected directory (Full Disk Access not granted)",
+        ));
+    }
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1956,6 +2105,9 @@ fn parse_getattrlistbulk_entry(
 /// Never follows symlinks, never crosses filesystem boundaries, and avoids `jwalk`
 /// allocations and extra marker `stat()` calls.
 pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    if macos_tcc_skip_path(path) {
+        return Ok(DirStats::default());
+    }
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
         path: path.to_path_buf(),
         source,
@@ -2308,6 +2460,9 @@ fn walk_macos_single_dir(
 /// Reference `jwalk`-based directory measurement (used on non-macOS platforms, as a fallback
 /// if macOS `getattrlistbulk(2)` is unsupported on a mount, and for equivalence testing).
 pub fn measure_directory_jwalk(path: &Path, expected_dev: u64) -> Result<DirStats> {
+    if macos_tcc_skip_path(path) {
+        return Ok(DirStats::default());
+    }
     let parallelism = if jwalk::rayon::current_thread_index().is_some() {
         jwalk::Parallelism::Serial
     } else {
@@ -3181,5 +3336,51 @@ mod tests {
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
         assert_eq!(temp_store, 2, "expected PRAGMA temp_store = MEMORY (2)");
+    }
+
+    #[test]
+    fn macos_tcc_protected_path_classification_matches_external_volumes_and_user_folders() {
+        let home = Path::new("/Users/moritz");
+        assert!(is_macos_tcc_protected_path_in_home(
+            Path::new("/Volumes/Dev"),
+            Some(home)
+        ));
+        assert!(is_macos_tcc_protected_path_in_home(
+            Path::new("/Volumes/Dev/projects/spice-work.noindex"),
+            Some(home)
+        ));
+        assert!(!is_macos_tcc_protected_path_in_home(
+            Path::new("/Volumes/Macintosh HD"),
+            Some(home)
+        ));
+        for p in [
+            "/Users/moritz/Downloads",
+            "/Users/moritz/Downloads/archive.zip",
+            "/Users/moritz/Desktop",
+            "/Users/moritz/Documents/notes",
+            "/Users/moritz/Pictures",
+            "/Users/moritz/.Trash",
+            "/Users/moritz/Library/Mail/V10",
+            "/Users/moritz/Library/Application Support/AddressBook",
+        ] {
+            assert!(
+                is_macos_tcc_protected_path_in_home(Path::new(p), Some(home)),
+                "expected {} to be TCC-protected",
+                p
+            );
+        }
+        for p in [
+            "/Users/moritz",
+            "/Users/moritz/.cache/nix",
+            "/Users/moritz/Library/Caches/Homebrew",
+            "/tmp/pytest-of-moritz",
+            "/var/tmp",
+        ] {
+            assert!(
+                !is_macos_tcc_protected_path_in_home(Path::new(p), Some(home)),
+                "expected {} NOT to be TCC-protected",
+                p
+            );
+        }
     }
 }

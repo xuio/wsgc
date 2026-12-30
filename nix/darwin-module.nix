@@ -8,28 +8,43 @@
 let
   cfg = config.services.wsgc;
   hasFastSchedule = cfg.fastIntervalSeconds != null;
-  runArgs = lib.concatStringsSep " " (
-    [
-      "--config"
-      (lib.escapeShellArg (toString cfg.policyFile))
-      "run"
-    ]
-    ++ lib.optionals hasFastSchedule [
-      "--profile"
-      "full"
-    ]
-    ++ lib.optionals (cfg.prometheusOutputFile != null) [
-      "--prometheus-out"
-      (lib.escapeShellArg cfg.prometheusOutputFile)
-    ]
-  );
-  fastRunArgs = lib.concatStringsSep " " [
+  runArgList = [
     "--config"
-    (lib.escapeShellArg (toString cfg.policyFile))
+    (toString cfg.policyFile)
+    "run"
+  ]
+  ++ lib.optionals hasFastSchedule [
+    "--profile"
+    "full"
+  ]
+  ++ lib.optionals (cfg.prometheusOutputFile != null) [
+    "--prometheus-out"
+    cfg.prometheusOutputFile
+  ];
+  fastRunArgList = [
+    "--config"
+    (toString cfg.policyFile)
     "run"
     "--profile"
     "fast"
   ];
+  watchWritersArgList = [
+    "--config"
+    (toString cfg.policyFile)
+    "watch-writers"
+  ];
+  runArgs = lib.concatStringsSep " " (map lib.escapeShellArg runArgList);
+  fastRunArgs = lib.concatStringsSep " " (map lib.escapeShellArg fastRunArgList);
+  daemonEnv = {
+    WSGC_DAEMON = "1";
+    PATH = "/run/current-system/sw/bin:/opt/homebrew/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+  }
+  // lib.optionalAttrs (cfg.launcherProgram != null) {
+    WSGC_BIN = lib.getExe cfg.package;
+  };
+  bundleAttrs = lib.optionalAttrs (cfg.associatedBundleIdentifier != null) {
+    AssociatedBundleIdentifiers = cfg.associatedBundleIdentifier;
+  };
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
     runtimeInputs = [
@@ -72,7 +87,25 @@ in
 {
   imports = [ (import ./common-options.nix { inherit config lib pkgs self; }) ];
 
-  options.services.wsgc.fsJournal = {
+  options.services.wsgc = {
+    launcherProgram = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional stable Developer-ID-signed launcher executable (e.g.
+        `/Applications/WSGC.app/Contents/MacOS/wsgc-launcher`) that spawns
+        `WSGC_BIN` as a child so macOS TCC Full Disk Access persists across
+        Nix store rebuilds.
+      '';
+    };
+
+    associatedBundleIdentifier = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional bundle identifier (e.g. `io.github.xuio.wsgc`) for launchd AssociatedBundleIdentifiers.";
+    };
+
+    fsJournal = {
     enable = lib.mkEnableOption "unprivileged macOS live FSEvents dirty-directory journal daemon for sub-millisecond wsgc scans";
 
     mountPoint = lib.mkOption {
@@ -98,6 +131,7 @@ in
       default = 2000;
       description = "FSEvents coalescing latency and JSON flush interval in milliseconds (higher values reduce fseventsd wakeups).";
     };
+  };
   };
 
   config = lib.mkIf cfg.enable {
@@ -126,7 +160,12 @@ in
       wsgc = {
         serviceConfig = {
           Label = "io.github.xuio.wsgc";
-          ProgramArguments = [ "${runScript}/bin/wsgc-scheduled-run" ];
+          ProgramArguments =
+            if cfg.launcherProgram != null then
+              [ cfg.launcherProgram ] ++ runArgList
+            else
+              [ "${runScript}/bin/wsgc-scheduled-run" ];
+          EnvironmentVariables = daemonEnv;
           ProcessType = "Background";
           LowPriorityBackgroundIO = true;
           Nice = 15;
@@ -134,14 +173,20 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc.out.log";
           StandardErrorPath = "/tmp/wsgc.err.log";
-        };
+        }
+        // bundleAttrs;
       };
     }
     // lib.optionalAttrs hasFastSchedule {
       wsgc-fast = {
         serviceConfig = {
           Label = "io.github.xuio.wsgc-fast";
-          ProgramArguments = [ "${fastRunScript}/bin/wsgc-scheduled-run-fast" ];
+          ProgramArguments =
+            if cfg.launcherProgram != null then
+              [ cfg.launcherProgram ] ++ fastRunArgList
+            else
+              [ "${fastRunScript}/bin/wsgc-scheduled-run-fast" ];
+          EnvironmentVariables = daemonEnv;
           ProcessType = "Background";
           LowPriorityBackgroundIO = true;
           Nice = 15;
@@ -149,14 +194,20 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc-fast.out.log";
           StandardErrorPath = "/tmp/wsgc-fast.err.log";
-        };
+        }
+        // bundleAttrs;
       };
     }
     // lib.optionalAttrs cfg.watchWriters.enable {
       wsgc-watch-writers = {
         serviceConfig = {
           Label = "io.github.xuio.wsgc-watch-writers";
-          ProgramArguments = [ "${watchWritersScript}/bin/wsgc-watch-writers" ];
+          ProgramArguments =
+            if cfg.launcherProgram != null then
+              [ cfg.launcherProgram ] ++ watchWritersArgList
+            else
+              [ "${watchWritersScript}/bin/wsgc-watch-writers" ];
+          EnvironmentVariables = daemonEnv;
           ProcessType = "Background";
           LowPriorityBackgroundIO = true;
           Nice = 15;
@@ -164,7 +215,8 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc-watch-writers.out.log";
           StandardErrorPath = "/tmp/wsgc-watch-writers.err.log";
-        };
+        }
+        // bundleAttrs;
       };
     }
     // lib.optionalAttrs cfg.fsJournal.enable {
