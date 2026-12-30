@@ -39,6 +39,28 @@ pub struct VolumeStatus {
 }
 
 pub fn inspect_volume(name: &str, cfg: &VolumeConfig) -> Result<VolumeStatus> {
+    if crate::fs::macos_tcc_guard_active()
+        && crate::fs::is_macos_tcc_protected_path(&cfg.mount_point)
+    {
+        return Ok(VolumeStatus {
+            name: name.to_string(),
+            mount_point: cfg.mount_point.clone(),
+            mounted: false,
+            uuid_matched: false,
+            detected_uuid: None,
+            dev: None,
+            total_bytes: 0,
+            available_bytes: 0,
+            free_percent: 0.0,
+            pressure_tier: PressureTier::Normal,
+            snapshot_count: None,
+            reason: Some(
+                "macOS TCC guard: Full Disk Access not granted for external volume (grant Full Disk Access to /Applications/WSGC.app)"
+                    .to_string(),
+            ),
+        });
+    }
+
     if !cfg.mount_point.exists() {
         return Ok(VolumeStatus {
             name: name.to_string(),
@@ -222,6 +244,9 @@ fn parse_diskutil_plist_volume_uuid(plist: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn diskutil_volume_uuid(mount_point: &Path) -> Option<String> {
+    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
+        return None;
+    }
     let out = Command::new("diskutil")
         .args(["info", "-plist"])
         .arg(mount_point)
@@ -236,6 +261,9 @@ fn diskutil_volume_uuid(mount_point: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
+    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
+        return None;
+    }
     if let Some(uuid) = macos_volume_uuid(mount_point) {
         return Some(uuid);
     }
@@ -263,6 +291,9 @@ fn detect_volume_uuid(_mount_point: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn count_local_snapshots(mount_point: &Path) -> Option<usize> {
+    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
+        return None;
+    }
     let out = Command::new("tmutil")
         .arg("listlocalsnapshots")
         .arg(mount_point)

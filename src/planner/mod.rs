@@ -911,6 +911,9 @@ fn scan_root(
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
 ) -> Result<Vec<Candidate>> {
+    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path) {
+        return Ok(Vec::new());
+    }
     let entries = match std::fs::read_dir(&rcfg.path) {
         Ok(e) => e,
         Err(_) => return Ok(Vec::new()),

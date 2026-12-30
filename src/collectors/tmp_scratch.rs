@@ -1448,6 +1448,14 @@ fn collect_inner(
             });
         };
 
+        // Never touch TCC-protected paths (e.g., `/Volumes/Dev/tmp`) from an unprivileged
+        // headless macOS daemon without Full Disk Access.
+        if crate::fs::macos_tcc_guard_active()
+            && crate::fs::is_macos_tcc_protected_path(&resolved_dir)
+        {
+            continue;
+        }
+
         let mut non_empty_dirs: Vec<NonEmptyDirCand> = Vec::new();
 
         // Step 1-3: On macOS, prefer `getattrlistbulk(2)` to enumerate thousands of `$TMPDIR`
