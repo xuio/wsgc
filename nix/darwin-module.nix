@@ -42,9 +42,6 @@ let
   // lib.optionalAttrs (cfg.launcherProgram != null) {
     WSGC_BIN = lib.getExe cfg.package;
   };
-  bundleAttrs = lib.optionalAttrs (cfg.associatedBundleIdentifier != null) {
-    AssociatedBundleIdentifiers = cfg.associatedBundleIdentifier;
-  };
   runScript = pkgs.writeShellApplication {
     name = "wsgc-scheduled-run";
     runtimeInputs = [
@@ -97,12 +94,6 @@ in
         `WSGC_BIN` as a child so macOS TCC Full Disk Access persists across
         Nix store rebuilds.
       '';
-    };
-
-    associatedBundleIdentifier = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional bundle identifier (e.g. `io.github.xuio.wsgc`) for launchd AssociatedBundleIdentifiers.";
     };
 
     fsJournal = {
@@ -173,8 +164,7 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc.out.log";
           StandardErrorPath = "/tmp/wsgc.err.log";
-        }
-        // bundleAttrs;
+        };
       };
     }
     // lib.optionalAttrs hasFastSchedule {
@@ -194,8 +184,7 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc-fast.out.log";
           StandardErrorPath = "/tmp/wsgc-fast.err.log";
-        }
-        // bundleAttrs;
+        };
       };
     }
     // lib.optionalAttrs cfg.watchWriters.enable {
@@ -215,8 +204,7 @@ in
           RunAtLoad = false;
           StandardOutPath = "/tmp/wsgc-watch-writers.out.log";
           StandardErrorPath = "/tmp/wsgc-watch-writers.err.log";
-        }
-        // bundleAttrs;
+        };
       };
     }
     // lib.optionalAttrs cfg.fsJournal.enable {
