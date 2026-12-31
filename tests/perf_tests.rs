@@ -1185,6 +1185,7 @@ fn parallel_scan_root_deterministic_ids_and_no_double_walk_on_cold_worktrees() {
             pin_markers: Vec::new(),
             require_collected: false,
             require_lease_done: false,
+            preserve_release_binaries: false,
         },
     );
     classes.insert(
@@ -1198,6 +1199,7 @@ fn parallel_scan_root_deterministic_ids_and_no_double_walk_on_cold_worktrees() {
             pin_markers: Vec::new(),
             require_collected: false,
             require_lease_done: false,
+            preserve_release_binaries: false,
         },
     );
     policy.roots.insert(

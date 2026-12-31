@@ -2,6 +2,9 @@ use crate::config::{ArtifactClass, Policy};
 use crate::detectors::ActivityState;
 use crate::detectors::canonical_or_raw;
 use crate::detectors::external_queue::ExternalQueuesSnapshot;
+use crate::detectors::keep_marker::{
+    KEEP_MARKER_FILENAME, find_active_keep_pin, format_keep_pin_reason,
+};
 use crate::detectors::lease::LeaseStore;
 use crate::detectors::process::{ProcessSnapshot, has_open_files_now};
 use crate::detectors::t3::T3Snapshot;
@@ -13,7 +16,7 @@ use crate::fs::{
 };
 use crate::planner::Plan;
 use crate::planner::explain::format_bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -104,6 +107,7 @@ pub struct ColdCompressionReport {
 
 struct RawCandidate {
     path: PathBuf,
+    root_path: Option<PathBuf>,
     zone_or_root: String,
     size_bytes: u64,
     file_count: u64,
@@ -116,6 +120,7 @@ struct RawCandidate {
 
 struct HotParentCandidate {
     path: PathBuf,
+    root_path: Option<PathBuf>,
     zone_or_root: String,
     is_git_hint: bool,
     t3_state_hint: Option<String>,
@@ -175,6 +180,7 @@ type ExtraVetoFn<'a> = dyn Fn(&Path) -> Option<String> + 'a;
 struct CompressEvalContext<'a> {
     min_idle_hours: f64,
     min_child_bytes: u64,
+    now: DateTime<Utc>,
     now_ts: i64,
     ups_blocked: bool,
     timing_veto: Option<String>,
@@ -189,6 +195,7 @@ impl<'a> CompressEvalContext<'a> {
     fn parent_allows_descent(
         &self,
         path: &Path,
+        root_path: Option<&Path>,
         is_git_hint: bool,
         t3_state_hint: Option<&str>,
     ) -> Option<u64> {
@@ -199,6 +206,9 @@ impl<'a> CompressEvalContext<'a> {
             return None;
         }
         if is_git_hint || path.join(".git").exists() {
+            return None;
+        }
+        if find_active_keep_pin(path, root_path, self.now).is_some() {
             return None;
         }
         let meta = std::fs::symlink_metadata(path).ok()?;
@@ -292,14 +302,23 @@ impl<'a> CompressEvalContext<'a> {
                 break;
             }
         }
+        let mut self_keep_pin_veto = false;
+        if let Some(pin) = find_active_keep_pin(&raw.path, raw.root_path.as_deref(), self.now) {
+            self_keep_pin_veto = true;
+            push_unique(&mut block_reasons, &format_keep_pin_reason(&pin));
+        }
+
         if is_valid_dir
             && !hard_denied
             && let Some(ref m) = meta_opt
         {
             let full_walk = raw.size_bytes < 512 * 1024 * 1024 && raw.file_count <= 10_000;
-            for reason in inspect_protected_content(&raw.path, m.dev(), full_walk) {
+            for reason in inspect_protected_content(&raw.path, m.dev(), full_walk, self.now) {
                 if !block_reasons.contains(&reason) {
-                    if reason.contains("database") || reason.contains(".git") {
+                    if reason.contains("database")
+                        || reason.contains(".git")
+                        || reason.contains(KEEP_MARKER_FILENAME)
+                    {
                         has_descendant_or_mixed_block = true;
                     }
                     block_reasons.push(reason);
@@ -419,6 +438,7 @@ impl<'a> CompressEvalContext<'a> {
             && is_valid_dir
             && !hard_denied
             && !self_is_git
+            && !self_keep_pin_veto
             && !self_btrfs_veto
             && !live_or_host_veto
             && already_compressed_ratio < MAX_ALREADY_COMPRESSED_RATIO
@@ -446,6 +466,7 @@ impl<'a> CompressEvalContext<'a> {
     fn descend_cold_children(
         &self,
         parent_path: &Path,
+        root_path: Option<&Path>,
         zone_or_root: &str,
         is_git_hint: bool,
         t3_state_hint: Option<&str>,
@@ -457,7 +478,8 @@ impl<'a> CompressEvalContext<'a> {
         if depth >= MAX_DESCENT_DEPTH {
             return;
         }
-        let Some(parent_dev) = self.parent_allows_descent(parent_path, is_git_hint, t3_state_hint)
+        let Some(parent_dev) =
+            self.parent_allows_descent(parent_path, root_path, is_git_hint, t3_state_hint)
         else {
             return;
         };
@@ -491,6 +513,9 @@ impl<'a> CompressEvalContext<'a> {
                 continue;
             }
             if child_path.join(".git").exists() {
+                continue;
+            }
+            if find_active_keep_pin(&child_path, root_path, self.now).is_some() {
                 continue;
             }
             if !check_btrfs_compression_safety(&child_path).is_empty()
@@ -529,6 +554,7 @@ impl<'a> CompressEvalContext<'a> {
                 if depth + 1 < MAX_DESCENT_DEPTH {
                     self.descend_cold_children(
                         &child_path,
+                        root_path,
                         zone_or_root,
                         child_git_hint,
                         None,
@@ -547,6 +573,7 @@ impl<'a> CompressEvalContext<'a> {
             }
             let (cand, descendable) = self.evaluate_candidate(RawCandidate {
                 path: child_path.clone(),
+                root_path: root_path.map(Path::to_path_buf),
                 zone_or_root: zone_or_root.to_string(),
                 size_bytes: stats.total_bytes,
                 file_count: stats.file_count,
@@ -564,6 +591,7 @@ impl<'a> CompressEvalContext<'a> {
             } else if descendable && depth + 1 < MAX_DESCENT_DEPTH {
                 self.descend_cold_children(
                     &child_path,
+                    root_path,
                     zone_or_root,
                     child_git_hint,
                     None,
@@ -621,17 +649,14 @@ fn plan_cold_compression_inner(
         let is_git_hint = entry.is_git_repo
             || entry.has_worktrees
             || entry.markers.iter().any(|m| m == ".git");
-        let exclude_patterns = policy
-            .radar
-            .zones
-            .iter()
-            .find(|z| z.name == entry.zone)
-            .map(|z| z.exclude.clone())
-            .unwrap_or_default();
+        let zone_cfg = policy.radar.zones.iter().find(|z| z.name == entry.zone);
+        let root_path = zone_cfg.map(|z| z.path.clone());
+        let exclude_patterns = zone_cfg.map(|z| z.exclude.clone()).unwrap_or_default();
         if entry.idle_hours < min_idle_hours {
             if seen_hot_parents.insert(canon) {
                 hot_parents.push(HotParentCandidate {
                     path: entry.path.clone(),
+                    root_path,
                     zone_or_root: format!("radar:{}", entry.zone),
                     is_git_hint,
                     t3_state_hint: Some(entry.t3_state.clone()),
@@ -649,6 +674,7 @@ fn plan_cold_compression_inner(
         }
         raw_list.push(RawCandidate {
             path: entry.path.clone(),
+            root_path,
             zone_or_root: format!("radar:{}", entry.zone),
             size_bytes: entry.size_bytes,
             file_count: entry.file_count,
@@ -669,15 +695,14 @@ fn plan_cold_compression_inner(
         }
         let canon = canonical_or_raw(&cand.path);
         let is_git_hint = cand.stats.markers.iter().any(|m| m == ".git");
-        let exclude_patterns = policy
-            .roots
-            .get(&cand.root)
-            .map(|r| r.protect.clone())
-            .unwrap_or_default();
+        let root_cfg = policy.roots.get(&cand.root);
+        let root_path = root_cfg.map(|r| r.path.clone());
+        let exclude_patterns = root_cfg.map(|r| r.protect.clone()).unwrap_or_default();
         if cand.idle_hours < min_idle_hours {
             if seen_hot_parents.insert(canon) {
                 hot_parents.push(HotParentCandidate {
                     path: cand.path.clone(),
+                    root_path,
                     zone_or_root: format!("root:{}", cand.root),
                     is_git_hint,
                     t3_state_hint: None,
@@ -695,6 +720,7 @@ fn plan_cold_compression_inner(
         }
         raw_list.push(RawCandidate {
             path: cand.path.clone(),
+            root_path,
             zone_or_root: format!("root:{}", cand.root),
             size_bytes: cand.stats.total_bytes,
             file_count: cand.stats.file_count,
@@ -709,6 +735,7 @@ fn plan_cold_compression_inner(
     let ctx = CompressEvalContext {
         min_idle_hours,
         min_child_bytes,
+        now: plan.created_at,
         now_ts,
         ups_blocked,
         timing_veto,
@@ -727,6 +754,7 @@ fn plan_cold_compression_inner(
         let excludes = build_exclude_globset(&parent.exclude_patterns);
         ctx.descend_cold_children(
             &parent.path,
+            parent.root_path.as_deref(),
             &parent.zone_or_root,
             parent.is_git_hint,
             parent.t3_state_hint.as_deref(),
@@ -742,6 +770,7 @@ fn plan_cold_compression_inner(
     // up to MAX_DESCENT_DEPTH = 3 to surface clean compressible subdirs instead!
     for raw in raw_list {
         let parent_path = raw.path.clone();
+        let parent_root_path = raw.root_path.clone();
         let zone_or_root = raw.zone_or_root.clone();
         let is_git_hint = raw.is_git_hint;
         let t3_state_hint = raw.t3_state_hint.clone();
@@ -753,6 +782,7 @@ fn plan_cold_compression_inner(
             let before_len = candidates.len();
             ctx.descend_cold_children(
                 &parent_path,
+                parent_root_path.as_deref(),
                 &zone_or_root,
                 is_git_hint,
                 t3_state_hint.as_deref(),
@@ -865,6 +895,14 @@ pub fn apply_cold_compression(
             continue;
         }
 
+        let now = Utc::now();
+        if let Some(pin) = find_active_keep_pin(&cand.path, None, now) {
+            cand.eligible = false;
+            cand.block_reasons
+                .push(format!("recheck: {}", format_keep_pin_reason(&pin)));
+            continue;
+        }
+
         let before_id = match FileIdentity::capture(&cand.path) {
             Ok(id) => id,
             Err(e) => {
@@ -875,7 +913,7 @@ pub fn apply_cold_compression(
             }
         };
 
-        let protected = inspect_protected_content(&cand.path, before_id.dev, true);
+        let protected = inspect_protected_content(&cand.path, before_id.dev, true, now);
         if !protected.is_empty() {
             cand.eligible = false;
             cand.block_reasons.extend(protected);
@@ -1259,7 +1297,12 @@ fn tree_inventory(root: &Path, expected_dev: u64) -> std::result::Result<TreeInv
 /// When `recursive` is false, inspects immediate children only (used alongside full
 /// `extension_bytes` for very large dirs during read-only planning; `apply_cold_compression`
 /// always passes `recursive = true`).
-fn inspect_protected_content(root: &Path, expected_dev: u64, recursive: bool) -> Vec<String> {
+fn inspect_protected_content(
+    root: &Path,
+    expected_dev: u64,
+    recursive: bool,
+    now: DateTime<Utc>,
+) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let max_depth = if recursive { usize::MAX } else { 1 };
@@ -1273,6 +1316,12 @@ fn inspect_protected_content(root: &Path, expected_dev: u64, recursive: bool) ->
             let fname = entry.file_name().to_string_lossy().into_owned();
             let lower = fname.to_ascii_lowercase();
 
+            if fname == KEEP_MARKER_FILENAME
+                && cur != root
+                && let Some(pin) = find_active_keep_pin(&cur, Some(&cur), now)
+            {
+                push_unique(&mut reasons, &format_keep_pin_reason(&pin));
+            }
             if lower == ".git" {
                 push_unique(
                     &mut reasons,
@@ -2582,6 +2631,85 @@ mod tests {
                 .any(|r| r.contains("already-compressed media/archives (>80% incompressible extensions)")),
             "expected >80% prefilter veto on .npz, got {:?}",
             npz_cand.block_reasons
+        );
+    }
+
+    #[test]
+    fn wsgc_keep_marker_vetoes_cold_compression_candidate_and_descent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).timestamp();
+
+        let pinned_dir = base.join("pinned-waveforms");
+        let pinned_child = pinned_dir.join("child-traces");
+        std::fs::create_dir_all(&pinned_child).unwrap();
+        let payload = "waveform signal clk=1 val=0xdeadbeef\n".repeat(4000);
+        std::fs::write(pinned_child.join("trace.vcd"), &payload).unwrap();
+        std::fs::write(
+            pinned_dir.join(KEEP_MARKER_FILENAME),
+            "reason = \"do not recompress\"\n",
+        )
+        .unwrap();
+        for p in [
+            pinned_child.join("trace.vcd"),
+            pinned_child.clone(),
+            pinned_dir.join(KEEP_MARKER_FILENAME),
+            pinned_dir.clone(),
+        ] {
+            set_mtime_secs(&p, old_ts);
+        }
+
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-keep-veto".into(),
+            created_at: now,
+            mode: Mode::Report,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar: RadarReport {
+                enabled: true,
+                min_size_gib: 0,
+                zones: Vec::new(),
+                clusters: Vec::new(),
+                entries: vec![RadarEntry {
+                    id: "rad_pinned".into(),
+                    zone: "share".into(),
+                    path: pinned_dir.clone(),
+                    sanitized_name: sanitize_basename(&pinned_dir),
+                    size_bytes: payload.len() as u64,
+                    file_count: 2,
+                    idle_hours: 45.0 * 24.0,
+                    is_git_repo: false,
+                    has_worktrees: false,
+                    has_cachedir_tag: false,
+                    t3_state: "idle".into(),
+                    t3_detail: "idle".into(),
+                    markers: Vec::new(),
+                    top_extensions: vec![(".vcd".into(), payload.len() as u64)],
+                    is_dated_backup: false,
+                    regenerable_hint_bytes: 0,
+                }],
+            },
+            provenance: Default::default(),
+        };
+
+        let policy = make_test_policy(base);
+        let rep = plan_cold_compression(&policy, &plan, 30, 0);
+        assert_eq!(rep.candidates.len(), 1);
+        assert!(!rep.candidates[0].eligible);
+        assert!(
+            rep.candidates[0]
+                .block_reasons
+                .iter()
+                .any(|r| r.contains(".wsgc-keep") && r.contains("do not recompress")),
+            "expected .wsgc-keep block reason, got: {:?}",
+            rep.candidates[0].block_reasons
         );
     }
 }

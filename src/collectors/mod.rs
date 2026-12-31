@@ -899,22 +899,24 @@ pub fn run_cmd_with_timeout(
         .spawn()
         .map_err(|e| format!("spawn {} failed: {}", bin, e))?;
 
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
-    let out_thread = std::thread::spawn(move || {
+    let _out_thread = std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(ref mut p) = out_pipe {
             let _ = p.read_to_string(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_thread = std::thread::spawn(move || {
+    let _err_thread = std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(ref mut p) = err_pipe {
             let _ = p.read_to_string(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -940,8 +942,10 @@ pub fn run_cmd_with_timeout(
         }
     };
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    // Bounded pipe drain so leaked grandchild FDs can never hang collectors after child exit.
+    let drain_timeout = Duration::from_millis(500);
+    let stdout = out_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
 
     Ok(CmdOutput {
         success: status.success(),

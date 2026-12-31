@@ -2,9 +2,10 @@ use crate::collectors::file_index::SharedFileIndex;
 use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::DedupCollectorConfig;
 use crate::detectors::ActivityState;
+use crate::detectors::keep_marker::{find_active_keep_pin, format_keep_pin_reason};
 use crate::detectors::process::ProcessSnapshot;
 use crate::fs::{is_hard_denied_path, sanitize_basename};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -476,9 +477,11 @@ impl HashCache {
 }
 
 struct DedupWalkCtx<'a> {
+    root_dir: &'a Path,
     expected_dev: u64,
     min_bytes: u64,
     max_depth: usize,
+    now: DateTime<Utc>,
     now_ts: i64,
     excludes: &'a GlobSet,
     dir_index: &'a HashMap<String, DedupDirIndexRow>,
@@ -486,6 +489,14 @@ struct DedupWalkCtx<'a> {
     dir_index_hits: &'a AtomicUsize,
     delta_hits: &'a AtomicUsize,
     is_subtree_clean: Option<&'a (dyn Fn(&Path) -> bool + Sync)>,
+}
+
+fn find_dedup_root_for<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        .map(PathBuf::as_path)
 }
 
 /// Returns `true` on Linux when `path` has `FS_NOCOW_FL` (`chattr +C`, `0x0080_0000`)
@@ -853,6 +864,9 @@ fn process_dedup_subdir(
     child_depth: usize,
     ctx: &DedupWalkCtx<'_>,
 ) -> Vec<FileCand> {
+    if find_active_keep_pin(&sub.path, Some(ctx.root_dir), ctx.now).is_some() {
+        return Vec::new();
+    }
     let remaining_depth = ctx.max_depth.saturating_sub(child_depth);
 
     if (1..=3).contains(&child_depth) {
@@ -951,6 +965,9 @@ fn walk_dir_dedup_iterative(
     let mut stack: Vec<(PathBuf, usize)> = vec![(start_dir.to_path_buf(), start_depth)];
     while let Some((cur, depth)) = stack.pop() {
         if depth >= ctx.max_depth {
+            continue;
+        }
+        if find_active_keep_pin(&cur, Some(ctx.root_dir), ctx.now).is_some() {
             continue;
         }
         let child_depth = depth + 1;
@@ -1131,7 +1148,8 @@ pub fn collect_with_index(
 ) -> CollectorReport {
     let min_bytes = cfg.min_file_mib.max(1) * 1024 * 1024;
     let mut hash_cache = HashCache::open(state_dir);
-    let now_ts = Utc::now().timestamp();
+    let now = Utc::now();
+    let now_ts = now.timestamp();
 
     let (existing_roots, roots_sig, cfg_hash) = if extra_files.is_empty() && hash_cache.is_some() {
         let (roots, sig) = compute_existing_roots_sig(&cfg.dirs);
@@ -1157,22 +1175,66 @@ pub fn collect_with_index(
             serde_json::from_str::<Vec<CachedDedupGroup>>(&cached_report.groups_json)
     {
         let mut items = Vec::with_capacity(cached_groups.len());
+        let cow_hint = if cfg!(target_os = "macos") {
+            "APFS clonefile (cp -c) or remove redundant copy"
+        } else {
+            "btrfs/xfs reflink (cp --reflink=always) or remove redundant copy"
+        };
         for g in cached_groups {
             if is_hard_denied_path(&g.canonical)
                 || g.duplicates.iter().any(|d| is_hard_denied_path(d))
             {
                 continue;
             }
+            let total_copies = 1 + g.duplicates.len();
+            let file_size = g.size_bytes / (total_copies as u64).max(1);
+            let mut unpinned: Vec<PathBuf> = Vec::with_capacity(total_copies);
+            if find_active_keep_pin(
+                &g.canonical,
+                find_dedup_root_for(&g.canonical, &cfg.dirs),
+                now,
+            )
+            .is_none()
+            {
+                unpinned.push(g.canonical);
+            }
+            for dup in g.duplicates {
+                if find_active_keep_pin(&dup, find_dedup_root_for(&dup, &cfg.dirs), now).is_none() {
+                    unpinned.push(dup);
+                }
+            }
+            if unpinned.len() < 2 {
+                continue;
+            }
+            let canonical = unpinned.remove(0);
+            let duplicates = unpinned;
+            let copies = (1 + duplicates.len()) as u64;
+            let (size_bytes, reclaimable_bytes, label) = if copies as usize == total_copies {
+                (g.size_bytes, g.reclaimable_bytes, g.label)
+            } else {
+                (
+                    file_size.saturating_mul(copies),
+                    file_size.saturating_mul(copies - 1),
+                    format!(
+                        "{}x {} identical: {} (+{} copy; {})",
+                        copies,
+                        crate::planner::explain::format_bytes(file_size),
+                        sanitize_basename(&canonical),
+                        copies - 1,
+                        cow_hint
+                    ),
+                )
+            };
             let mut blocks = Vec::new();
-            let pv = proc_snap.check_path(&g.canonical);
+            let pv = proc_snap.check_path(&canonical);
             if pv.state != ActivityState::Idle {
                 blocks.push(format!(
                     "os_process: {} ({})",
                     pv.reason,
-                    sanitize_basename(&g.canonical)
+                    sanitize_basename(&canonical)
                 ));
             }
-            for dup in &g.duplicates {
+            for dup in &duplicates {
                 let pv = proc_snap.check_path(dup);
                 if pv.state != ActivityState::Idle {
                     blocks.push(format!(
@@ -1187,16 +1249,16 @@ pub fn collect_with_index(
                 id: String::new(),
                 collector: "dedup".into(),
                 kind: "duplicate_files".into(),
-                label: g.label,
-                path: Some(g.canonical.clone()),
-                size_bytes: g.size_bytes,
-                reclaimable_bytes: g.reclaimable_bytes,
+                label,
+                path: Some(canonical.clone()),
+                size_bytes,
+                reclaimable_bytes,
                 idle_hours: None,
                 eligible,
                 action: cfg.action,
                 prune_op: CollectorPruneOp::CowDeduplicate {
-                    canonical: g.canonical,
-                    duplicates: g.duplicates,
+                    canonical,
+                    duplicates,
                     expected_dev: g.expected_dev,
                 },
                 block_reasons: blocks,
@@ -1286,6 +1348,9 @@ pub fn collect_with_index(
             if is_hard_denied_path(root_dir) {
                 return Vec::new();
             }
+            if find_active_keep_pin(root_dir, Some(root_dir), now).is_some() {
+                return Vec::new();
+            }
             // Depth-0 kernel-delta fast path: emit cached root candidates in O(1) without touching disk!
             if let Some(clean_fn) = is_subtree_clean
                 && clean_fn(root_dir)
@@ -1309,9 +1374,11 @@ pub fn collect_with_index(
                 return Vec::new();
             }
             let ctx = DedupWalkCtx {
+                root_dir,
                 expected_dev: root_meta.dev(),
                 min_bytes,
                 max_depth: cfg.max_depth,
+                now,
                 now_ts,
                 excludes: &excludes,
                 dir_index: &dir_index,
@@ -1353,7 +1420,23 @@ pub fn collect_with_index(
 
     // Sort deterministically before hardlink inode deduplication so results are 100% repeatable.
     discovered_cands.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut keep_pin_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
     for cand in discovered_cands {
+        let is_pinned = if let Some(parent) = cand.path.parent() {
+            if let Some(&cached) = keep_pin_dir_cache.get(parent) {
+                cached
+            } else {
+                let stop = find_dedup_root_for(parent, &cfg.dirs);
+                let pinned = find_active_keep_pin(parent, stop, now).is_some();
+                keep_pin_dir_cache.insert(parent.to_path_buf(), pinned);
+                pinned
+            }
+        } else {
+            false
+        };
+        if is_pinned {
+            continue;
+        }
         // Deduplicate existing hardlinks so they aren't counted as separate copies.
         if !seen_inodes.insert((cand.dev, cand.ino)) {
             continue;
@@ -1368,6 +1451,9 @@ pub fn collect_with_index(
     // Ingest any caller-supplied extra candidate files with identical safety/size filters.
     for extra in extra_files {
         if is_hard_denied_path(extra) {
+            continue;
+        }
+        if find_active_keep_pin(extra, find_dedup_root_for(extra, &cfg.dirs), now).is_some() {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(extra) else {
@@ -1727,6 +1813,13 @@ pub fn cow_deduplicate_group(
     if is_hard_denied_path(canonical) {
         return Err("canonical path is hard-denied".into());
     }
+    let now = Utc::now();
+    if let Some(pin) = find_active_keep_pin(canonical, None, now) {
+        return Err(format!(
+            "refusing to CoW-reflink pinned canonical file: {}",
+            format_keep_pin_reason(&pin)
+        ));
+    }
     let canon_meta = std::fs::symlink_metadata(canonical).map_err(|e| e.to_string())?;
     if !canon_meta.is_file() || canon_meta.file_type().is_symlink() || canon_meta.dev() != expected_dev {
         return Err("canonical file changed or crossed device".into());
@@ -1737,9 +1830,14 @@ pub fn cow_deduplicate_group(
     let canon_hash = full_blake3(canonical).map_err(|e| e.to_string())?;
     let mut deduped = 0usize;
     let mut nocow_skipped = 0usize;
+    let mut pinned_skipped = 0usize;
 
     for dup in duplicates {
         if is_hard_denied_path(dup) {
+            continue;
+        }
+        if find_active_keep_pin(dup, None, now).is_some() {
+            pinned_skipped += 1;
             continue;
         }
         let Ok(dm) = std::fs::symlink_metadata(dup) else {
@@ -1808,6 +1906,12 @@ pub fn cow_deduplicate_group(
         }
     }
 
+    if deduped == 0 && pinned_skipped > 0 && nocow_skipped == 0 {
+        return Err(format!(
+            "refused to CoW-reflink {} .wsgc-keep pinned duplicate file(s)",
+            pinned_skipped
+        ));
+    }
     if deduped == 0 && nocow_skipped > 0 {
         return Err(format!(
             "refused to CoW-reflink {} Btrfs NOCOW (+C) duplicate file(s)",
@@ -2347,5 +2451,82 @@ mod tests {
             assert_eq!(item.size_bytes, 8 * 1024 * 1024);
             assert_eq!(item.reclaimable_bytes, 4 * 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn dedup_skips_files_in_wsgc_keep_pinned_directories_and_report_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_dir = tmp.path().join("dedup_root");
+        let sub_a = root_dir.join("dir_a");
+        let sub_b = root_dir.join("dir_b");
+        let sub_c = root_dir.join("dir_c/nested");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&sub_c).unwrap();
+
+        let payload: Vec<u8> = (0..(1_200 * 1024))
+            .map(|i| ((i * 7 + 5) % 251) as u8)
+            .collect();
+        std::fs::write(sub_a.join("blob.bin"), &payload).unwrap();
+        std::fs::write(sub_b.join("blob.bin"), &payload).unwrap();
+        std::fs::write(sub_c.join("blob.bin"), &payload).unwrap();
+
+        // Pin `dir_c` (ancestor of `dir_c/nested/blob.bin`) before initial scan.
+        std::fs::write(
+            root_dir.join("dir_c").join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"golden dataset\"\n",
+        )
+        .unwrap();
+
+        let state_dir = tmp.path().join("state");
+        let cfg = DedupCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![root_dir.clone()],
+            min_file_mib: 1,
+            max_depth: 5,
+            max_files_hashed: 100,
+            exclude: Vec::new(),
+        };
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+
+        // Run 1: dir_c is skipped, leaving only dir_a + dir_b (2 copies, 1 reclaimable).
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta(&cfg, &state_dir, &proc_snap, &[], None, &mut id1);
+        assert!(rep1.ok);
+        assert_eq!(rep1.items.len(), 1);
+        assert_eq!(rep1.items[0].reclaimable_bytes, payload.len() as u64);
+
+        // Pin `dir_b` after report cache was populated; whole-report fast path MUST still skip it!
+        std::fs::write(
+            sub_b.join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"late pin\"\n",
+        )
+        .unwrap();
+        let always_clean = |_: &Path| true;
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta(
+            &cfg,
+            &state_dir,
+            &proc_snap,
+            &[],
+            Some(&always_clean),
+            &mut id2,
+        );
+        assert!(rep2.ok);
+        assert!(
+            rep2.items.is_empty(),
+            "only 1 unpinned copy remains after pinning dir_b; expected 0 dedup groups, got: {:?}",
+            rep2.items
+        );
+        assert_eq!(rep2.reclaimable_bytes, 0);
     }
 }

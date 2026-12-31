@@ -32,6 +32,8 @@ pub struct ProjectBuildCacheTightening {
     pub disabled: bool,
     #[serde(default)]
     pub min_idle_hours: Option<u64>,
+    #[serde(default)]
+    pub preserve_release_binaries: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +52,7 @@ pub struct EffectiveProjectPolicy {
     pub protect_globs: GlobSet,
     pub build_cache_disabled: bool,
     pub build_cache_idle_hours: u64,
+    pub preserve_release_binaries: bool,
     pub sim_rules: Vec<ProjectSimOutputRule>,
 }
 
@@ -131,6 +134,16 @@ impl ProjectConfig {
         let host_bc = host_classes.get(&ArtifactClass::BuildCache);
         let host_bc_enabled = host_bc.map(|c| c.enabled).unwrap_or(false);
         let host_bc_idle = host_bc.map(|c| c.idle_hours).unwrap_or(48);
+        let host_preserve = host_bc
+            .map(|c| c.preserve_release_binaries)
+            .unwrap_or(false);
+        // Tighten-only: repo-local `.wsgc.toml` can turn `preserve_release_binaries` ON
+        // (`false -> true`), never OFF (`true -> false`).
+        let preserve_release_binaries = host_preserve
+            || project
+                .and_then(|p| p.build_cache.as_ref())
+                .and_then(|b| b.preserve_release_binaries)
+                .unwrap_or(false);
 
         let (bc_disabled, bc_idle) = match project.and_then(|p| p.build_cache.as_ref()) {
             Some(pbc) => (
@@ -167,6 +180,7 @@ impl ProjectConfig {
             protect_globs,
             build_cache_disabled: bc_disabled,
             build_cache_idle_hours: bc_idle,
+            preserve_release_binaries,
             sim_rules,
         })
     }
@@ -189,4 +203,83 @@ pub fn validate_relative_glob(pat: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ClassAction;
+    use std::collections::BTreeMap;
+
+    fn host_classes_with_preserve(preserve: bool) -> BTreeMap<ArtifactClass, ClassPolicy> {
+        let mut classes = BTreeMap::new();
+        classes.insert(
+            ArtifactClass::BuildCache,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 48,
+                action: ClassAction::Delete,
+                keep_last: 0,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: Vec::new(),
+                pin_markers: Vec::new(),
+                preserve_release_binaries: preserve,
+            },
+        );
+        classes
+    }
+
+    #[test]
+    fn preserve_release_binaries_enforces_one_way_tightening() {
+        let proj_enable: ProjectConfig = toml::from_str(
+            r#"
+version = 1
+[build_cache]
+preserve_release_binaries = true
+"#,
+        )
+        .unwrap();
+        proj_enable.validate().unwrap();
+
+        let proj_disable: ProjectConfig = toml::from_str(
+            r#"
+version = 1
+[build_cache]
+preserve_release_binaries = false
+"#,
+        )
+        .unwrap();
+        proj_disable.validate().unwrap();
+
+        // Host false + no project config -> false
+        let host_off = host_classes_with_preserve(false);
+        assert!(
+            !ProjectConfig::tighten(None, &[], &host_off)
+                .unwrap()
+                .preserve_release_binaries
+        );
+
+        // Host false + project true -> tightened to true!
+        assert!(
+            ProjectConfig::tighten(Some(&proj_enable), &[], &host_off)
+                .unwrap()
+                .preserve_release_binaries
+        );
+
+        // Host true + project false -> CANNOT weaken; remains true!
+        let host_on = host_classes_with_preserve(true);
+        assert!(
+            ProjectConfig::tighten(Some(&proj_disable), &[], &host_on)
+                .unwrap()
+                .preserve_release_binaries
+        );
+
+        // Host true + no project config -> true
+        assert!(
+            ProjectConfig::tighten(None, &[], &host_on)
+                .unwrap()
+                .preserve_release_binaries
+        );
+    }
 }

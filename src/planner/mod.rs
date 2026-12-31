@@ -22,6 +22,7 @@ use jwalk::rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -134,6 +135,10 @@ const BLOATED_GIT_MIN_BYTES: u64 = 512 * 1024 * 1024;
 const BLOATED_GIT_LFS_MIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Minimum `target/{debug,release}/incremental` size (256 MiB) before emitting a zero-double-counting granular hint.
 const GRANULAR_INCREMENTAL_HINT_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum size (16 MiB) for a surgical Cargo intermediate subdir (`deps/`, `incremental/`,
+/// `build/`, `.fingerprint/`, `examples/`, `doc/`, `tmp/`, `flycheck*`, `criterion/`, etc.)
+/// emitted when `preserve_release_binaries = true`.
+const MIN_CARGO_INTERMEDIATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Minimum size (256 MiB) for dated/named backup project dirs inside managed roots.
 const DATED_BACKUP_MIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Schema version for `CachedProjectDiscovery` stored in `dir_cache`'s `kv_cache`.
@@ -1021,6 +1026,7 @@ fn scan_root(
         };
 
         let mut discovered_any = false;
+        let mut covered_cache_roots: Vec<PathBuf> = Vec::new();
         let raw_cache_dirs = match cached_disc.as_ref() {
             Some(c) => c.cache_dirs.clone(),
             None => find_verified_build_caches(proj_dir, expected_dev),
@@ -1034,6 +1040,7 @@ fn scan_root(
                 continue;
             }
             discovered_any = true;
+            covered_cache_roots.push(cache_path.clone());
             let cp = rcfg.classes.get(&cache_class);
             let enabled = cp.map(|c| c.enabled).unwrap_or(false) && !eff.build_cache_disabled;
             let req_idle = cp
@@ -1046,10 +1053,57 @@ fn scan_root(
             } else {
                 ClassAction::Report
             };
+            let preserve_release_binaries = cp
+                .map(|c| c.preserve_release_binaries)
+                .unwrap_or(false)
+                || eff.preserve_release_binaries;
 
-            if let Ok(cand) = evaluate_candidate(
+            if preserve_release_binaries && is_verified_cargo_target_dir(cache_path, proj_dir) {
+                // Surgical mode: target ONLY intermediate Cargo subdirs (`deps/`, `incremental/`,
+                // `build/`, `.fingerprint/`, `examples/`, `doc/`, `tmp/`, `flycheck*`, etc.)
+                // >= 16 MiB so compiled binaries in `target/<profile>/<bin>` stay 100% intact.
+                // Never fall back to deleting the whole `target/` if 0 intermediate subdirs qualify.
+                for sub_path in find_cargo_intermediate_subdirs(cache_path, expected_dev) {
+                    let sub_rel = sub_path
+                        .strip_prefix(proj_dir)
+                        .unwrap_or(&sub_path)
+                        .to_string_lossy();
+                    if eff.protect_globs.is_match(sub_rel.as_ref())
+                        || is_hard_denied_path(&sub_path)
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(cand)) = evaluate_candidate(
+                        root_name,
+                        &rcfg.volume,
+                        &rcfg.path,
+                        &sub_path,
+                        proj_dir,
+                        cache_class,
+                        expected_dev,
+                        now,
+                        req_idle,
+                        action,
+                        enabled,
+                        false,
+                        rcfg.require_lease,
+                        false,
+                        t3_snap,
+                        proc_snap,
+                        lease_store,
+                        ext_queues,
+                        dir_cache,
+                        delta,
+                        None,
+                        Some(MIN_CARGO_INTERMEDIATE_BYTES),
+                    ) {
+                        out.push(cand);
+                    }
+                }
+            } else if let Ok(Some(cand)) = evaluate_candidate(
                 root_name,
                 &rcfg.volume,
+                &rcfg.path,
                 cache_path,
                 proj_dir,
                 cache_class,
@@ -1067,6 +1121,7 @@ fn scan_root(
                 ext_queues,
                 dir_cache,
                 delta,
+                None,
                 None,
             ) {
                 out.push(cand);
@@ -1167,9 +1222,60 @@ fn scan_root(
                         } else {
                             ClassAction::Report
                         };
-                        if let Ok(cand) = evaluate_candidate(
+                        let preserve_release_binaries = cp
+                            .map(|c| c.preserve_release_binaries)
+                            .unwrap_or(false)
+                            || eff.preserve_release_binaries;
+
+                        if preserve_release_binaries
+                            && is_verified_cargo_target_dir(wt_cache, wt_dir)
+                        {
+                            for sub_path in find_cargo_intermediate_subdirs(wt_cache, expected_dev)
+                            {
+                                let sub_rel = sub_path
+                                    .strip_prefix(proj_dir)
+                                    .unwrap_or(&sub_path)
+                                    .to_string_lossy();
+                                if eff.protect_globs.is_match(sub_rel.as_ref())
+                                    || is_hard_denied_path(&sub_path)
+                                {
+                                    continue;
+                                }
+                                if let Ok(Some(cand)) = evaluate_candidate(
+                                    root_name,
+                                    &rcfg.volume,
+                                    &rcfg.path,
+                                    &sub_path,
+                                    wt_dir,
+                                    ArtifactClass::WorktreeDehydrate,
+                                    expected_dev,
+                                    now,
+                                    req_idle,
+                                    action,
+                                    enabled,
+                                    false,
+                                    rcfg.require_lease,
+                                    false,
+                                    t3_snap,
+                                    proc_snap,
+                                    lease_store,
+                                    ext_queues,
+                                    dir_cache,
+                                    delta,
+                                    None,
+                                    Some(MIN_CARGO_INTERMEDIATE_BYTES),
+                                ) {
+                                    wt_cache_bytes =
+                                        wt_cache_bytes.saturating_add(cand.stats.total_bytes);
+                                    local_captured =
+                                        local_captured.saturating_add(cand.stats.total_bytes);
+                                    local_cands.push(cand);
+                                }
+                            }
+                        } else if let Ok(Some(cand)) = evaluate_candidate(
                             root_name,
                             &rcfg.volume,
+                            &rcfg.path,
                             wt_cache,
                             wt_dir,
                             ArtifactClass::WorktreeDehydrate,
@@ -1187,6 +1293,7 @@ fn scan_root(
                             ext_queues,
                             dir_cache,
                             delta,
+                            None,
                             None,
                         ) {
                             wt_cache_bytes =
@@ -1220,6 +1327,16 @@ fn scan_root(
                                     / 3600.0;
                                 let mut adj_stats = wt_stats;
                                 adj_stats.total_bytes = residual;
+                                let mut block_reasons = vec![format!(
+                                    "report-only: cross-host orphaned/prunable AI worktree (missing gitdir: {})",
+                                    missing_gitdir.display()
+                                )];
+                                append_keep_pin_reason_if_present(
+                                    &mut block_reasons,
+                                    wt_dir,
+                                    &rcfg.path,
+                                    now,
+                                );
                                 local_cands.push(Candidate {
                                     id: String::new(),
                                     root: root_name.to_string(),
@@ -1234,10 +1351,7 @@ fn scan_root(
                                     intended_action: ClassAction::Report,
                                     eligible: false,
                                     verdicts: Vec::new(),
-                                    block_reasons: vec![format!(
-                                        "report-only: cross-host orphaned/prunable AI worktree (missing gitdir: {})",
-                                        missing_gitdir.display()
-                                    )],
+                                    block_reasons,
                                 });
                             }
                         } else if residual >= unknown_threshold_bytes {
@@ -1246,9 +1360,10 @@ fn scan_root(
                             if wt_dir.join(".git").is_file() {
                                 // Pass `Some(wt_stats)` so `evaluate_candidate` NEVER re-walks
                                 // this worktree directory a second time!
-                                if let Ok(mut cand) = evaluate_candidate(
+                                if let Ok(Some(mut cand)) = evaluate_candidate(
                                     root_name,
                                     &rcfg.volume,
+                                    &rcfg.path,
                                     wt_dir,
                                     wt_dir,
                                     ArtifactClass::WorktreePrune,
@@ -1267,6 +1382,7 @@ fn scan_root(
                                     dir_cache,
                                     delta,
                                     Some(wt_stats),
+                                    None,
                                 ) {
                                     // Subtract already-emitted inner caches so totals are strictly additive.
                                     cand.stats.total_bytes = residual;
@@ -1278,6 +1394,15 @@ fn scan_root(
                                         / 3600.0;
                                 let mut adj_stats = wt_stats;
                                 adj_stats.total_bytes = residual;
+                                let mut block_reasons = vec![
+                                    "report-only: repo-local AI worktree dir (verify before removing)".into(),
+                                ];
+                                append_keep_pin_reason_if_present(
+                                    &mut block_reasons,
+                                    wt_dir,
+                                    &rcfg.path,
+                                    now,
+                                );
                                 local_cands.push(Candidate {
                                     id: String::new(),
                                     root: root_name.to_string(),
@@ -1292,9 +1417,7 @@ fn scan_root(
                                     intended_action: ClassAction::Report,
                                     eligible: false,
                                     verdicts: Vec::new(),
-                                    block_reasons: vec![
-                                        "report-only: repo-local AI worktree dir (verify before removing)".into(),
-                                    ],
+                                    block_reasons,
                                 });
                             }
                         }
@@ -1341,6 +1464,10 @@ fn scan_root(
                     discovered_any = true;
                     let idle_hours =
                         ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
+                    let mut block_reasons = vec![
+                        "repo-local agent worktree pool (report/review-only; prune with git worktree remove)".into(),
+                    ];
+                    append_keep_pin_reason_if_present(&mut block_reasons, pool_dir, &rcfg.path, now);
                     out.push(Candidate {
                         id: String::new(),
                         root: root_name.to_string(),
@@ -1355,9 +1482,7 @@ fn scan_root(
                         intended_action: ClassAction::Report,
                         eligible: false,
                         verdicts: Vec::new(),
-                        block_reasons: vec![
-                            "repo-local agent worktree pool (report/review-only; prune with git worktree remove)".into(),
-                        ],
+                        block_reasons,
                     });
                 }
             }
@@ -1395,9 +1520,10 @@ fn scan_root(
                 }
                 discovered_any = true;
                 let req_idle = sim_cp.idle_hours.max(queue_min_idle);
-                if let Ok(cand) = evaluate_candidate(
+                if let Ok(Some(cand)) = evaluate_candidate(
                     root_name,
                     &rcfg.volume,
+                    &rcfg.path,
                     &sim_path,
                     proj_dir,
                     ArtifactClass::SimOutput,
@@ -1416,6 +1542,7 @@ fn scan_root(
                     dir_cache,
                     delta,
                     None,
+                    None,
                 ) {
                     out.push(cand);
                 }
@@ -1429,9 +1556,10 @@ fn scan_root(
         {
             discovered_any = true;
             let req_idle = wt_cp.idle_hours.max(queue_min_idle);
-            if let Ok(cand) = evaluate_candidate(
+            if let Ok(Some(cand)) = evaluate_candidate(
                 root_name,
                 &rcfg.volume,
+                &rcfg.path,
                 proj_dir,
                 proj_dir,
                 ArtifactClass::WorktreePrune,
@@ -1450,6 +1578,7 @@ fn scan_root(
                 dir_cache,
                 delta,
                 None,
+                None,
             ) {
                 out.push(cand);
             }
@@ -1461,7 +1590,7 @@ fn scan_root(
         let mut emitted_lfs_bytes = 0u64;
         let mut git_lfs_bloated = false;
         if check_lfs
-            && let Some(lfs_cand) = inspect_bloated_git_lfs(
+            && let Some(mut lfs_cand) = inspect_bloated_git_lfs(
                 root_name,
                 &rcfg.volume,
                 proj_dir,
@@ -1475,13 +1604,19 @@ fn scan_root(
             discovered_any = true;
             git_lfs_bloated = true;
             emitted_lfs_bytes = lfs_cand.stats.total_bytes;
+            append_keep_pin_reason_if_present(
+                &mut lfs_cand.block_reasons,
+                &lfs_cand.path,
+                &rcfg.path,
+                now,
+            );
             out.push(lfs_cand);
         }
 
         let check_git = cached_disc.as_ref().map(|c| c.git_dir_bloated).unwrap_or(true);
         let mut git_dir_bloated = false;
         if check_git
-            && let Some(git_cand) = inspect_bloated_git_dir_excluding_lfs(
+            && let Some(mut git_cand) = inspect_bloated_git_dir_excluding_lfs(
                 root_name,
                 &rcfg.volume,
                 proj_dir,
@@ -1495,6 +1630,12 @@ fn scan_root(
         {
             discovered_any = true;
             git_dir_bloated = true;
+            append_keep_pin_reason_if_present(
+                &mut git_cand.block_reasons,
+                &git_cand.path,
+                &rcfg.path,
+                now,
+            );
             out.push(git_cand);
         }
 
@@ -1527,6 +1668,8 @@ fn scan_root(
                 } else {
                     "unclassified large directory (report/advise-only; never auto-cleaned)"
                 };
+                let mut block_reasons = vec![reason.into()];
+                append_keep_pin_reason_if_present(&mut block_reasons, proj_dir, &rcfg.path, now);
                 out.push(Candidate {
                     id: String::new(),
                     root: root_name.to_string(),
@@ -1541,7 +1684,7 @@ fn scan_root(
                     intended_action: ClassAction::Report,
                     eligible: false,
                     verdicts: Vec::new(),
-                    block_reasons: vec![reason.into()],
+                    block_reasons,
                 });
             }
         } else if is_dated_backup_proj && !is_linked_wt {
@@ -1568,6 +1711,15 @@ fn scan_root(
                     let idle_hours =
                         ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
                     stats.total_bytes = residual;
+                    let mut block_reasons = vec![
+                        "report-only: dated backup directory (review before removing)".into(),
+                    ];
+                    append_keep_pin_reason_if_present(
+                        &mut block_reasons,
+                        proj_dir,
+                        &rcfg.path,
+                        now,
+                    );
                     out.push(Candidate {
                         id: String::new(),
                         root: root_name.to_string(),
@@ -1582,9 +1734,7 @@ fn scan_root(
                         intended_action: ClassAction::Report,
                         eligible: false,
                         verdicts: Vec::new(),
-                        block_reasons: vec![
-                            "report-only: dated backup directory (review before removing)".into(),
-                        ],
+                        block_reasons,
                     });
                 }
             }
@@ -1598,6 +1748,7 @@ fn scan_root(
                 .iter()
                 .filter(|c| c.path.starts_with(proj_dir))
                 .map(|c| c.path.clone())
+                .chain(covered_cache_roots.iter().cloned())
                 .collect();
 
             let sub_candidates: Vec<(PathBuf, bool)> = if let Some(ref c) = cached_disc
@@ -1677,6 +1828,8 @@ fn scan_root(
                 } else {
                     "unclassified large project subdir (report/advise-only; never auto-cleaned)"
                 };
+                let mut block_reasons = vec![reason.into()];
+                append_keep_pin_reason_if_present(&mut block_reasons, child, &rcfg.path, now);
                 Some(Candidate {
                     id: String::new(),
                     root: root_name.to_string(),
@@ -1691,7 +1844,7 @@ fn scan_root(
                     intended_action: ClassAction::Report,
                     eligible: false,
                     verdicts: Vec::new(),
-                    block_reasons: vec![reason.into()],
+                    block_reasons,
                 })
             };
 
@@ -1748,10 +1901,73 @@ fn scan_root(
     Ok(per_dir.into_iter().flatten().collect())
 }
 
+fn append_keep_pin_reason_if_present(
+    block_reasons: &mut Vec<String>,
+    path: &Path,
+    root_path: &Path,
+    now: DateTime<Utc>,
+) {
+    if let Some(pin) =
+        crate::detectors::keep_marker::find_active_keep_pin(path, Some(root_path), now)
+    {
+        block_reasons.push(crate::detectors::keep_marker::format_keep_pin_reason(&pin));
+    }
+}
+
+fn is_file_flocked(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| std::fs::OpenOptions::new().read(true).open(path))
+    else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+/// Check `target_path` and every enclosing ancestor directory up to and including `parent_project`
+/// for a currently held Cargo `.cargo-lock` via non-blocking `flock(2)`.
+/// Ensures surgical pruning of nested Cargo intermediate subdirs (e.g. `target/release/deps` or
+/// `target/proto-target/release/deps`) can NEVER race an active `cargo build`.
+fn find_held_enclosing_cargo_lock(target_path: &Path, parent_project: &Path) -> Option<PathBuf> {
+    let canon_target = crate::detectors::canonical_or_raw(target_path);
+    let canon_parent = crate::detectors::canonical_or_raw(parent_project);
+
+    let mut cur: Option<&Path> = Some(canon_target.as_path());
+    while let Some(dir) = cur {
+        let lock_path = dir.join(".cargo-lock");
+        if lock_path.is_file() && is_file_flocked(&lock_path) {
+            return Some(lock_path);
+        }
+        if dir == canon_parent || !dir.starts_with(&canon_parent) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
     root_name: &str,
     volume_name: &str,
+    root_path: &Path,
     target_path: &Path,
     parent_project: &Path,
     class: ArtifactClass,
@@ -1770,13 +1986,26 @@ fn evaluate_candidate(
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
     precomputed_stats: Option<DirStats>,
-) -> Result<Candidate> {
+    min_bytes: Option<u64>,
+) -> Result<Option<Candidate>> {
     let identity = FileIdentity::capture(target_path)?;
 
-    // SAFETY INVARIANT: Live process, T3, lease, and external-queue detectors are NEVER cached
-    // and run BEFORE walking disk so actively-building directories skip expensive 100k-file walks!
-    let proc_verdict = proc_snap.check_path(target_path);
+    // SAFETY INVARIANT: Live process, Cargo lock, T3, lease, external-queue, and `.wsgc-keep`
+    // detectors are NEVER cached and run BEFORE walking disk so actively-building directories
+    // skip expensive 100k-file walks!
+    let mut proc_verdict = proc_snap.check_path(target_path);
+    if proc_verdict.state == ActivityState::Idle
+        && let Some(lock_path) = find_held_enclosing_cargo_lock(target_path, parent_project)
+    {
+        proc_verdict = DetectorVerdict {
+            detector: "os_process".into(),
+            state: ActivityState::Active,
+            reason: format!("held Cargo flock at {}", lock_path.display()),
+        };
+    }
     let ext_verdict = ext_queues.check_path(root_name, target_path);
+    let keep_verdict =
+        crate::detectors::keep_marker::verdict_for_keep_pin(target_path, Some(root_path), now);
     let live_build_active = class.is_regenerable_cache()
         && (proc_verdict.state == ActivityState::Active
             || ext_verdict.state == ActivityState::Active);
@@ -1786,6 +2015,7 @@ fn evaluate_candidate(
         proc_verdict,
         lease_store.check_path(target_path, require_collected, require_lease_done),
         ext_verdict,
+        keep_verdict,
     ];
 
     let stats = match precomputed_stats {
@@ -1815,6 +2045,11 @@ fn evaluate_candidate(
             }
         }
     };
+    if let Some(min) = min_bytes
+        && stats.total_bytes < min
+    {
+        return Ok(None);
+    }
     let idle_hours = ((now.timestamp() - stats.newest_mtime_secs).max(0) as f64) / 3600.0;
 
     if is_worktree_removal {
@@ -1917,7 +2152,7 @@ fn evaluate_candidate(
         );
     }
 
-    Ok(Candidate {
+    Ok(Some(Candidate {
         id: String::new(),
         root: root_name.to_string(),
         volume: volume_name.to_string(),
@@ -1932,7 +2167,7 @@ fn evaluate_candidate(
         eligible,
         verdicts,
         block_reasons,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2086,7 +2321,9 @@ fn inspect_bloated_git_lfs(
 }
 
 fn is_verified_cargo_target_dir(target_path: &Path, parent_project: &Path) -> bool {
-    if target_path.join(".rustc_info.json").is_file() {
+    if target_path.join(".rustc_info.json").is_file()
+        || target_path.join(".cargo-lock").is_file()
+    {
         return true;
     }
     target_path.file_name().and_then(|s| s.to_str()) == Some("target")
@@ -2094,6 +2331,123 @@ fn is_verified_cargo_target_dir(target_path: &Path, parent_project: &Path) -> bo
             .parent()
             .is_some_and(|p| p.join("Cargo.toml").is_file())
             || parent_project.join("Cargo.toml").is_file())
+}
+
+fn is_cargo_standalone_intermediate_name(name: &str) -> bool {
+    matches!(
+        name,
+        "doc" | "tmp" | "criterion" | "llvm-cov-target" | "rls"
+    ) || name.starts_with("flycheck")
+}
+
+fn is_cargo_profile_intermediate_name(name: &str) -> bool {
+    matches!(
+        name,
+        "deps" | "incremental" | "build" | ".fingerprint" | "examples"
+    )
+}
+
+fn is_known_cargo_profile_name(name: &str) -> bool {
+    matches!(
+        name,
+        "debug" | "release" | "lto" | "bench" | "test" | "profiling" | "dev"
+    ) || name.starts_with("release-")
+}
+
+/// Discover surgical Cargo intermediate cache subdirectories inside a verified Cargo `target/`
+/// directory (including standard profiles `debug`/`release`, cross-compile triples like
+/// `wasm32-unknown-unknown/release`, custom profiles like `lto`/`release-*`, and nested
+/// custom target directories like `target/proto-target/release`, `target/outside-target/debug`,
+/// `target/pubtree/target/release`).
+///
+/// CRITICAL INVARIANTS:
+/// - NEVER emits `target_dir` itself or any profile directory (`debug/`, `release/`, `lto/`, ...)
+///   so top-level compiled binaries (`target/<profile>/<bin>`, `target/<custom>/<profile>/<bin>`,
+///   `target/<triple>/<profile>/<bin>`, `*.wasm`, `*.dylib`, `*.so`) are 100% preserved.
+/// - Never follows symlinks, never crosses devices (`expected_dev`), skips `.git` and hard-denied paths.
+/// - Does NOT skip `.wsgc-keep` during discovery so `evaluate_candidate` marks pinned dirs as
+///   `BLOCKED: keep_marker` transparently.
+/// - Never descends into an already-matched intermediate subdir (zero double-counting).
+/// - Returns deterministically sorted, deduplicated paths.
+pub(crate) fn find_cargo_intermediate_subdirs(target_dir: &Path, expected_dev: u64) -> Vec<PathBuf> {
+    if !is_same_dev_dir(target_dir, expected_dev) {
+        return Vec::new();
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut pending: Vec<(PathBuf, usize)> = vec![(target_dir.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut has_target_root_file = false;
+        let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_file() {
+                if matches!(name.as_str(), ".rustc_info.json" | ".cargo-lock")
+                    || (name == "CACHEDIR.TAG" && has_valid_cachedir_tag(&dir))
+                {
+                    has_target_root_file = true;
+                }
+            } else if ft.is_dir() {
+                if name == ".git" {
+                    continue;
+                }
+                let child = entry.path();
+                if is_same_dev_dir(&child, expected_dev) && !is_hard_denied_path(&child) {
+                    child_dirs.push((name, child));
+                }
+            }
+        }
+
+        let has_profile_child = child_dirs.iter().any(|(n, _)| {
+            matches!(n.as_str(), "debug" | "release" | "lto") || n.starts_with("release-")
+        });
+        let has_profile_marker_child = child_dirs
+            .iter()
+            .any(|(n, _)| matches!(n.as_str(), "deps" | ".fingerprint" | "incremental"));
+
+        let is_target_root = depth == 0 || has_target_root_file || has_profile_child;
+        let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let is_profile_dir = depth > 0
+            && !is_target_root
+            && (is_known_cargo_profile_name(dir_name) || has_profile_marker_child);
+
+        if is_profile_dir {
+            // Inside a Cargo profile directory, match ONLY intermediate subdirs and never
+            // emit the profile directory itself or descend into remaining children (e.g. `.dSYM`).
+            for (name, child) in child_dirs {
+                if is_cargo_profile_intermediate_name(&name) {
+                    found.push(child);
+                }
+            }
+            continue;
+        }
+
+        for (name, child) in child_dirs {
+            if is_target_root && is_cargo_standalone_intermediate_name(&name) {
+                found.push(child);
+                continue;
+            }
+            if depth < 3 {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3667,6 +4021,7 @@ mod tests {
                 require_lease_done: false,
                 patterns: Vec::new(),
                 pin_markers: Vec::new(),
+                preserve_release_binaries: false,
             },
         );
         let mut roots = BTreeMap::new();
@@ -3927,6 +4282,7 @@ mod tests {
                 require_lease_done: false,
                 patterns: Vec::new(),
                 pin_markers: Vec::new(),
+                preserve_release_binaries: false,
             },
         );
         let mut spice_classes = BTreeMap::new();
@@ -3941,6 +4297,7 @@ mod tests {
                 require_lease_done: false,
                 patterns: vec!["out-*".into()],
                 pin_markers: Vec::new(),
+                preserve_release_binaries: false,
             },
         );
         let mut roots = BTreeMap::new();
@@ -3980,11 +4337,15 @@ mod tests {
                 kind: "fsq".into(),
                 host_alias: "test-host".into(),
                 jobs_dir: Some(fsq_jobs.clone()),
+                done_dir: None,
                 ssh_host: None,
                 remote_jobs_dir: None,
+                remote_done_dir: None,
                 timing_status_cmd: vec!["true".into()],
                 protected_roots: vec!["spice".into()],
                 min_idle_hours_between_jobs: 72,
+                no_sync_idle_hours: 168,
+                protect_lane_siblings: true,
                 notify_thread_id: None,
             },
         );
@@ -4094,5 +4455,202 @@ mod tests {
                 cand.block_reasons
             );
         }
+    }
+
+    #[test]
+    fn find_cargo_intermediate_subdirs_covers_standard_cross_compile_and_fastspice_layouts() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+
+        // 1. Standard target/{debug,release} + standalone target-root intermediate dirs
+        for standalone in ["doc", "tmp", "criterion", "llvm-cov-target", "rls", "flycheck0"] {
+            let p = target.join(standalone);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        for profile in ["debug", "release"] {
+            for sub in ["deps", "incremental", "build", ".fingerprint", "examples"] {
+                let p = target.join(profile).join(sub);
+                std::fs::create_dir_all(&p).unwrap();
+                expected.push(p);
+            }
+        }
+        // Top-level binaries and macOS `.dSYM` bundle MUST NEVER be matched!
+        let release_bin = target.join("release/fastspice");
+        std::fs::write(&release_bin, b"ELF-fastspice").unwrap();
+        let debug_bin = target.join("debug/fastspice");
+        std::fs::write(&debug_bin, b"ELF-debug").unwrap();
+        let dsym = target.join("release/fastspice.dSYM/Contents/Resources");
+        std::fs::create_dir_all(&dsym).unwrap();
+
+        // 2. Cross-compile triple: target/wasm32-unknown-unknown/release/{deps,incremental,.fingerprint}
+        for sub in ["deps", "incremental", ".fingerprint"] {
+            let p = target.join("wasm32-unknown-unknown/release").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let wasm_bin = target.join("wasm32-unknown-unknown/release/app.wasm");
+        std::fs::write(&wasm_bin, b"\0asm").unwrap();
+
+        // 3. FastSPICE-style nested custom target dirs:
+        //    - target/proto-target/{release,lto,doc,flycheck1}
+        //    - target/outside-target/debug
+        //    - target/pubtree/target/release
+        let proto = target.join("proto-target");
+        std::fs::create_dir_all(&proto).unwrap();
+        std::fs::write(proto.join(".rustc_info.json"), "{}").unwrap();
+        for standalone in ["doc", "flycheck1"] {
+            let p = proto.join(standalone);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        for sub in ["deps", "incremental", "build", ".fingerprint", "examples"] {
+            let p = proto.join("release").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let compare_bin = proto.join("release/compare-bin");
+        std::fs::write(&compare_bin, b"ELF-compare").unwrap();
+        for sub in ["deps", "build", ".fingerprint"] {
+            let p = proto.join("lto").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let lto_bin = proto.join("lto/fastspice-lto");
+        std::fs::write(&lto_bin, b"ELF-lto").unwrap();
+
+        let outside = target.join("outside-target");
+        for sub in ["deps", "incremental", ".fingerprint"] {
+            let p = outside.join("debug").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let outside_bin = outside.join("debug/outside-tool");
+        std::fs::write(&outside_bin, b"ELF-outside").unwrap();
+
+        let pubtree_target = target.join("pubtree/target");
+        for sub in ["deps", "build"] {
+            let p = pubtree_target.join("release").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let pub_bin = pubtree_target.join("release/pub-bin");
+        std::fs::write(&pub_bin, b"ELF-pub").unwrap();
+
+        // 4. Custom profile detected via `deps`/`.fingerprint` sibling marker
+        for sub in ["deps", ".fingerprint", "build"] {
+            let p = target.join("custom-opt").join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            expected.push(p);
+        }
+        let custom_bin = target.join("custom-opt/custom-bin");
+        std::fs::write(&custom_bin, b"ELF-custom").unwrap();
+
+        // 5. Symlinked intermediate dir MUST NEVER be followed or matched!
+        let outside_real = tmp.path().join("outside-real-deps");
+        std::fs::create_dir_all(&outside_real).unwrap();
+        symlink(&outside_real, target.join("release-thin")).unwrap();
+        let link_profile = target.join("profiling");
+        std::fs::create_dir_all(&link_profile).unwrap();
+        symlink(&outside_real, link_profile.join("deps")).unwrap();
+
+        let dev = std::fs::symlink_metadata(&target).unwrap().dev();
+        let found = find_cargo_intermediate_subdirs(&target, dev);
+        expected.sort();
+
+        assert_eq!(found, expected);
+
+        // Critical safety invariants: target_dir, profile dirs, and all binaries NEVER appear!
+        for forbidden in [
+            target.clone(),
+            target.join("debug"),
+            target.join("release"),
+            target.join("wasm32-unknown-unknown/release"),
+            proto.join("release"),
+            proto.join("lto"),
+            outside.join("debug"),
+            pubtree_target.join("release"),
+            target.join("custom-opt"),
+            release_bin,
+            debug_bin,
+            wasm_bin,
+            compare_bin,
+            lto_bin,
+            outside_bin,
+            pub_bin,
+            custom_bin,
+            target.join("release/fastspice.dSYM"),
+            link_profile.join("deps"),
+        ] {
+            assert!(
+                !found.contains(&forbidden),
+                "forbidden path matched by find_cargo_intermediate_subdirs: {}",
+                forbidden.display()
+            );
+        }
+    }
+
+    #[test]
+    fn find_held_enclosing_cargo_lock_catches_ancestor_target_flock() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let target_deps = proj.join("target/release/deps");
+        let proto_deps = proj.join("target/proto-target/release/deps");
+        std::fs::create_dir_all(&target_deps).unwrap();
+        std::fs::create_dir_all(&proto_deps).unwrap();
+
+        let root_lock = proj.join("target/.cargo-lock");
+        let proto_lock = proj.join("target/proto-target/.cargo-lock");
+        std::fs::write(&root_lock, b"").unwrap();
+        std::fs::write(&proto_lock, b"").unwrap();
+
+        // Unlocked -> None
+        assert!(find_held_enclosing_cargo_lock(&target_deps, &proj).is_none());
+        assert!(find_held_enclosing_cargo_lock(&proto_deps, &proj).is_none());
+
+        // Hold exclusive flock on enclosing `target/.cargo-lock` -> blocks BOTH nested deps!
+        let f_root = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&root_lock)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f_root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let hit_root = find_held_enclosing_cargo_lock(&target_deps, &proj)
+            .expect("expected held enclosing target/.cargo-lock");
+        assert_eq!(hit_root, crate::detectors::canonical_or_raw(&root_lock));
+        let hit_nested = find_held_enclosing_cargo_lock(&proto_deps, &proj)
+            .expect("expected held enclosing target/.cargo-lock from proto-target/release/deps");
+        assert_eq!(hit_nested, crate::detectors::canonical_or_raw(&root_lock));
+        drop(f_root);
+
+        // Hold exclusive flock ONLY on `target/proto-target/.cargo-lock`:
+        // blocks `proto-target/release/deps`, does NOT block `target/release/deps`!
+        let f_proto = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&proto_lock)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f_proto.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(find_held_enclosing_cargo_lock(&target_deps, &proj).is_none());
+        let hit_proto = find_held_enclosing_cargo_lock(&proto_deps, &proj)
+            .expect("expected held proto-target/.cargo-lock");
+        assert_eq!(hit_proto, crate::detectors::canonical_or_raw(&proto_lock));
+        drop(f_proto);
+
+        assert!(find_held_enclosing_cargo_lock(&proto_deps, &proj).is_none());
     }
 }

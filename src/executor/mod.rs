@@ -315,6 +315,14 @@ fn revalidate_candidate(cand: &Candidate) -> std::result::Result<(), String> {
     if is_hard_denied_path(&cand.path) {
         return Err("path matched hard-denied list on revalidation".into());
     }
+    if let Some(pin) =
+        crate::detectors::keep_marker::find_active_keep_pin(&cand.path, None, Utc::now())
+    {
+        return Err(format!(
+            "vetoed at execution time: {}",
+            crate::detectors::keep_marker::format_keep_pin_reason(&pin)
+        ));
+    }
     let current = FileIdentity::capture(&cand.path).map_err(|e| e.to_string())?;
     if current != cand.identity {
         return Err(format!(
@@ -459,4 +467,55 @@ fn append_journal(state_dir: &Path, entry: &JournalEntry) -> Result<()> {
         source,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ArtifactClass;
+    use crate::fs::DirStats;
+
+    #[test]
+    fn revalidate_candidate_vetoes_when_keep_marker_added_after_plan() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let target = proj.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let identity = FileIdentity::capture(&target).unwrap();
+        let cand = Candidate {
+            id: "cand_0001".into(),
+            root: "projects".into(),
+            volume: "vol".into(),
+            path: target.clone(),
+            sanitized_name: "target".into(),
+            class: ArtifactClass::BuildCache,
+            identity,
+            stats: DirStats::default(),
+            idle_hours: 100.0,
+            required_idle_hours: 48,
+            intended_action: ClassAction::Quarantine,
+            eligible: true,
+            verdicts: Vec::new(),
+            block_reasons: Vec::new(),
+        };
+
+        // Initially passes revalidation.
+        assert!(revalidate_candidate(&cand).is_ok());
+
+        // Drop `.wsgc-keep` on parent project directory (simulating TOCTOU creation after plan).
+        std::fs::write(
+            proj.join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"active debug session\"\n",
+        )
+        .unwrap();
+
+        let err = revalidate_candidate(&cand)
+            .expect_err("revalidate_candidate must veto when .wsgc-keep exists on ancestor");
+        assert!(
+            err.contains("vetoed at execution time:") && err.contains("active debug session"),
+            "unexpected veto message: {}",
+            err
+        );
+    }
 }

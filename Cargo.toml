@@ -1,6 +1,6 @@
 [package]
 name = "wsgc"
-version = "0.15.3"
+version = "0.16.0"
 edition = "2024"
 description = "Deterministic, AI-aware workspace garbage collector for build caches, worktrees, and simulation outputs"
 license = "MIT"

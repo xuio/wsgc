@@ -936,13 +936,14 @@ fn emit_cached_root_items(
     expected_dev: u64,
     min_bytes: u64,
     my_uid: u32,
-    now_ts: i64,
+    now: DateTime<Utc>,
     cfg: &TmpScratchCollectorConfig,
     excludes: &GlobSet,
     t3_snap: &T3Snapshot,
     proc_snap: &ProcessSnapshot,
     items: &mut Vec<CollectorItem>,
 ) {
+    let now_ts = now.timestamp();
     for entry in cached_items {
         if entry.size_bytes < min_bytes {
             continue;
@@ -977,6 +978,13 @@ fn emit_cached_root_items(
         let tv = t3_snap.check_path(&p, false);
         if tv.state != ActivityState::Idle {
             blocks.push(format!("t3_code: {}", tv.reason));
+        }
+        if let Some(pin) = crate::detectors::keep_marker::find_active_keep_pin(
+            &p,
+            Some(resolved_dir),
+            now,
+        ) {
+            blocks.push(crate::detectors::keep_marker::format_keep_pin_reason(&pin));
         }
 
         let eligible = blocks.is_empty();
@@ -1137,7 +1145,7 @@ fn collect_inner(
                 expected_dev,
                 min_bytes,
                 my_uid,
-                now_ts,
+                now,
                 cfg,
                 &excludes,
                 t3_snap,
@@ -1339,7 +1347,7 @@ fn collect_inner(
                     expected_dev,
                     min_bytes,
                     my_uid,
-                    now_ts,
+                    now,
                     cfg,
                     &excludes,
                     t3_snap,
@@ -1418,6 +1426,13 @@ fn collect_inner(
             let tv = t3_snap.check_path(&p, false);
             if tv.state != ActivityState::Idle {
                 blocks.push(format!("t3_code: {}", tv.reason));
+            }
+            if let Some(pin) = crate::detectors::keep_marker::find_active_keep_pin(
+                &p,
+                Some(&resolved_dir),
+                now,
+            ) {
+                blocks.push(crate::detectors::keep_marker::format_keep_pin_reason(&pin));
             }
 
             let eligible = blocks.is_empty();
@@ -2677,5 +2692,87 @@ mod tests {
         let suffix_with_bytes =
             format_tmp_accounting_suffix(0, 72, 0, 4, 2 * 1024 * 1024);
         assert_eq!(suffix_with_bytes, ", other_uid=4 entries (2.0 MiB)");
+    }
+
+    #[test]
+    fn tmp_scratch_respects_wsgc_keep_marker_on_live_and_cached_scans() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("state");
+        let pinned_dir = scratch.join("pinned_job");
+        let unpinned_dir = scratch.join("unpinned_job");
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        std::fs::create_dir_all(&unpinned_dir).unwrap();
+        std::fs::write(pinned_dir.join("out.bin"), vec![1u8; 1_500 * 1024]).unwrap();
+        std::fs::write(unpinned_dir.join("out.bin"), vec![2u8; 1_500 * 1024]).unwrap();
+        std::fs::write(
+            pinned_dir.join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"hold scratch\"\n",
+        )
+        .unwrap();
+
+        let cfg = TmpScratchCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Report,
+            dirs: vec![scratch.clone()],
+            include_user_tmpdir: false,
+            idle_hours: 1,
+            min_size_mib: 1,
+            exclude: Vec::new(),
+        };
+        let t3 = T3Snapshot::disabled();
+        let proc_snap = idle_proc_snap();
+        let now = Utc::now() + ChronoDuration::hours(2);
+
+        // Live scan blocks `pinned_job` and leaves `unpinned_job` eligible.
+        let mut id1 = 1usize;
+        let rep1 = collect_with_delta(&cfg, Some(&state_dir), now, &t3, &proc_snap, None, &mut id1);
+        assert_eq!(rep1.items.len(), 2);
+        let canon_pinned = std::fs::canonicalize(&pinned_dir).unwrap();
+        let canon_unpinned = std::fs::canonicalize(&unpinned_dir).unwrap();
+        let p_item = rep1
+            .items
+            .iter()
+            .find(|i| i.path.as_deref() == Some(canon_pinned.as_path()))
+            .unwrap();
+        assert!(!p_item.eligible);
+        assert!(
+            p_item
+                .block_reasons
+                .iter()
+                .any(|r| r.contains(".wsgc-keep") && r.contains("hold scratch")),
+            "expected .wsgc-keep block reason, got: {:?}",
+            p_item.block_reasons
+        );
+        let u_item = rep1
+            .items
+            .iter()
+            .find(|i| i.path.as_deref() == Some(canon_unpinned.as_path()))
+            .unwrap();
+        assert!(u_item.eligible);
+
+        // Fast Path A also re-checks `.wsgc-keep` live when newly added to `unpinned_job`!
+        std::fs::write(
+            unpinned_dir.join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"late pin\"\n",
+        )
+        .unwrap();
+        let always_clean = |_: &Path| true;
+        let mut id2 = 1usize;
+        let rep2 = collect_with_delta(
+            &cfg,
+            Some(&state_dir),
+            now + ChronoDuration::seconds(30),
+            &t3,
+            &proc_snap,
+            Some(&always_clean),
+            &mut id2,
+        );
+        assert!(rep2.detail.contains("root_delta_hits=1"));
+        assert!(
+            rep2.items.iter().all(|i| !i.eligible),
+            "Fast Path A must live-veto newly pinned tmp_scratch entries: {:?}",
+            rep2.items
+        );
     }
 }

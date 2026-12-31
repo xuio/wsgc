@@ -5,6 +5,7 @@ use wsgc::advise;
 use wsgc::collectors::ScanProfile;
 use wsgc::config::Policy;
 use wsgc::detectors::external_queue::ExternalQueuesSnapshot;
+use wsgc::detectors::keep_marker;
 use wsgc::detectors::lease;
 use wsgc::detectors::process::ProcessSnapshot;
 use wsgc::executor;
@@ -62,6 +63,25 @@ enum Commands {
         origin: String,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin, unpin, or list `.wsgc-keep` protection markers on directories
+    Keep {
+        /// Target directory to pin or unpin (omit when using --list)
+        path: Option<PathBuf>,
+        /// Optional human/agent reason stored in `.wsgc-keep`
+        #[arg(long)]
+        reason: Option<String>,
+        /// Optional expiry date (`YYYY-MM-DD` or RFC3339); omit for permanent pin
+        #[arg(long)]
+        expires: Option<String>,
+        /// Remove `.wsgc-keep` from the target directory
+        #[arg(long)]
+        remove: bool,
+        /// List active `.wsgc-keep` markers across configured roots (or under `path` if provided)
+        #[arg(long)]
+        list: bool,
         #[arg(long)]
         json: bool,
     },
@@ -296,6 +316,14 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Lease { action } => handle_lease(&cli.config, action),
+        Commands::Keep {
+            path,
+            reason,
+            expires,
+            remove,
+            list,
+            json,
+        } => handle_keep(&cli.config, path, reason, expires, remove, list, json),
         Commands::HookCheck { cwd, json } => {
             let sd = resolve_state_dir(&cli.config, None);
             let matches = provenance::hook_check(&sd, &cwd);
@@ -720,6 +748,7 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Commands::Lease { .. }
+                | Commands::Keep { .. }
                 | Commands::HookCheck { .. }
                 | Commands::FsJournal { .. } => unreachable!(),
             }
@@ -830,4 +859,108 @@ fn handle_lease(config: &Path, action: LeaseCmd) -> wsgc::error::Result<ExitCode
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn handle_keep(
+    config: &Path,
+    path: Option<PathBuf>,
+    reason: Option<String>,
+    expires: Option<String>,
+    remove: bool,
+    list: bool,
+    json: bool,
+) -> wsgc::error::Result<ExitCode> {
+    if list && remove {
+        return Err(wsgc::error::WsgcError::Config(
+            "cannot combine --list and --remove".into(),
+        ));
+    }
+
+    let now = chrono::Utc::now();
+
+    if list {
+        let roots: Vec<PathBuf> = if let Some(p) = path {
+            vec![wsgc::config::expand_tilde(&p)]
+        } else {
+            let policy = Policy::load(config)?;
+            policy.roots.values().map(|r| r.path.clone()).collect()
+        };
+        let pins = keep_marker::list_keep_markers(&roots, now);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&pins)?);
+        } else if pins.is_empty() {
+            println!("No active {} markers found.", keep_marker::KEEP_MARKER_FILENAME);
+        } else {
+            for pin in &pins {
+                let exp = if pin.malformed_expires {
+                    "malformed-expires".to_string()
+                } else if let Some(dt) = pin.expires_at {
+                    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                } else {
+                    "permanent".to_string()
+                };
+                let reason_part = pin
+                    .reason
+                    .as_deref()
+                    .map(|r| format!("  reason={:?}", r))
+                    .unwrap_or_default();
+                let sym_part = if pin.symlinked { "  [symlinked]" } else { "" };
+                println!(
+                    "{}  expires={}{}{}",
+                    pin.dir.display(),
+                    exp,
+                    reason_part,
+                    sym_part
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(raw_path) = path else {
+        return Err(wsgc::error::WsgcError::Config(
+            "target directory <PATH> is required unless --list is specified".into(),
+        ));
+    };
+    let target = wsgc::config::expand_tilde(&raw_path);
+
+    if remove {
+        let removed = keep_marker::remove_keep_marker(&target)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "action": "remove",
+                    "dir": target,
+                    "marker_path": target.join(keep_marker::KEEP_MARKER_FILENAME),
+                    "removed": removed,
+                }))?
+            );
+        } else if removed {
+            println!(
+                "Removed {}",
+                target.join(keep_marker::KEEP_MARKER_FILENAME).display()
+            );
+        } else {
+            println!(
+                "No {} found in {}",
+                keep_marker::KEEP_MARKER_FILENAME,
+                target.display()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let pin =
+        keep_marker::create_keep_marker(&target, reason.as_deref(), expires.as_deref(), now)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&pin)?);
+    } else {
+        println!(
+            "Created {} ({})",
+            pin.marker_path.display(),
+            keep_marker::format_keep_pin_reason(&pin)
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }

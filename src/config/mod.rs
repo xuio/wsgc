@@ -1093,6 +1093,11 @@ pub struct ClassPolicy {
     pub patterns: Vec<String>,
     #[serde(default)]
     pub pin_markers: Vec<String>,
+    /// For Cargo `target/` caches: target only intermediate cache subdirectories
+    /// (`deps`, `incremental`, `build`, `.fingerprint`, `examples`, `doc`, `tmp`, `flycheck*`, `criterion`)
+    /// so top-level compiled binaries (`target/<profile>/<bin>`) stay intact.
+    #[serde(default)]
+    pub preserve_release_binaries: bool,
 }
 
 fn default_idle_hours() -> u64 {
@@ -1105,16 +1110,29 @@ pub struct ExternalQueueConfig {
     pub host_alias: String,
     #[serde(default)]
     pub jobs_dir: Option<PathBuf>,
+    /// Optional local `done/` directory (auto-derived as sibling `done` of `jobs_dir` when omitted).
+    #[serde(default)]
+    pub done_dir: Option<PathBuf>,
     #[serde(default)]
     pub ssh_host: Option<String>,
     #[serde(default)]
     pub remote_jobs_dir: Option<String>,
+    /// Optional remote `done/` directory (auto-derived as sibling `done` of `remote_jobs_dir` when omitted).
+    #[serde(default)]
+    pub remote_done_dir: Option<String>,
     #[serde(default)]
     pub timing_status_cmd: Vec<String>,
     #[serde(default)]
     pub protected_roots: Vec<String>,
     #[serde(default = "default_queue_idle")]
     pub min_idle_hours_between_jobs: u64,
+    /// Extended cooldown (hours) for workspaces recently used with `--no-sync` (default: 168h / 7d).
+    #[serde(default = "default_queue_no_sync_idle")]
+    pub no_sync_idle_hours: u64,
+    /// Protect sibling worker dirs sharing an active lane prefix (e.g. `fs-rustapi130-*`)
+    /// while any job in that lane is active/queued.
+    #[serde(default = "default_true")]
+    pub protect_lane_siblings: bool,
     /// Optional originating coordinator T3 thread ID for routing disk-exhaustion / runaway-write alerts
     /// from remote queue jobs back to the owning thread (only used when `nudge_mode = "notify"`).
     #[serde(default)]
@@ -1123,6 +1141,10 @@ pub struct ExternalQueueConfig {
 
 fn default_queue_idle() -> u64 {
     48
+}
+
+fn default_queue_no_sync_idle() -> u64 {
+    168
 }
 
 impl Policy {
@@ -1159,6 +1181,9 @@ impl Policy {
         }
         for q in self.external_queues.values_mut() {
             if let Some(ref mut d) = q.jobs_dir {
+                *d = expand_tilde(d);
+            }
+            if let Some(ref mut d) = q.done_dir {
                 *d = expand_tilde(d);
             }
         }

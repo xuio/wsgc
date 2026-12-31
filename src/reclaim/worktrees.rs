@@ -1032,8 +1032,18 @@ fn run_git_bytes_with_timeout(
     timeout: Duration,
 ) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let mut cmd = Command::new("git");
+    // Disable fsmonitor/auto-maintenance/auto-gc so read-only git probes NEVER spawn
+    // background daemons (e.g. `git fsmonitor--daemon`) that inherit stdout/stderr pipe FDs!
     cmd.arg("-C")
         .arg(repo_dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
@@ -1058,21 +1068,23 @@ fn run_git_bytes_with_timeout(
         None
     };
 
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
+    let _out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = out_pipe {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_thread = std::thread::spawn(move || {
+    let _err_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = err_pipe {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -1083,11 +1095,6 @@ fn run_git_bytes_with_timeout(
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
-                    if let Some(h) = in_thread {
-                        let _ = h.join();
-                    }
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1103,8 +1110,11 @@ fn run_git_bytes_with_timeout(
     if let Some(h) = in_thread {
         let _ = h.join();
     }
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    // Bounded pipe drain: if a grandchild process ever inherited stdout/stderr FDs,
+    // never hang indefinitely waiting for EOF after the direct git child already exited.
+    let drain_timeout = Duration::from_millis(500);
+    let stdout = out_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
     Some((status.success(), stdout, stderr))
 }
 
@@ -1442,7 +1452,18 @@ fn resolve_main_repo_root(wt_path: &Path) -> Option<PathBuf> {
     if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(wt_path)
-        .args(["rev-parse", "--git-common-dir"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "rev-parse",
+            "--git-common-dir",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .output()
         && out.status.success()
     {

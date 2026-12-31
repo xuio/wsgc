@@ -49,6 +49,7 @@ fn base_policy(tmp: &Path, mode: Mode) -> Policy {
             require_lease_done: false,
             patterns: Vec::new(),
             pin_markers: Vec::new(),
+            preserve_release_binaries: false,
         },
     );
 
@@ -171,6 +172,7 @@ min_idle_hours = 1
             require_lease_done: false,
             patterns: Vec::new(),
             pin_markers: Vec::new(),
+            preserve_release_binaries: false,
         },
     );
     let eff = ProjectConfig::tighten(Some(&proj), &[], &host_classes).unwrap();
@@ -365,11 +367,15 @@ fn external_fsq_queue_protects_active_job_dirs_and_fails_closed_when_missing() {
             kind: "fsq".into(),
             host_alias: "m6".into(),
             jobs_dir: Some(jobs_dir),
+            done_dir: None,
             ssh_host: None,
             remote_jobs_dir: None,
+            remote_done_dir: None,
             timing_status_cmd: Vec::new(),
             protected_roots: vec!["spice".into()],
             min_idle_hours_between_jobs: 48,
+            no_sync_idle_hours: 168,
+            protect_lane_siblings: true,
             notify_thread_id: None,
         },
     );
@@ -1046,4 +1052,253 @@ fn file_count_storm_triggers_targeted_high_urgency_nudge() {
     let prom = render_prometheus(&policy, &p2);
     assert!(prom.contains("wsgc_provenance_file_storms 1"));
     assert!(prom.contains("wsgc_volume_burn_bytes_per_hour"));
+}
+
+#[test]
+fn surgical_cargo_intermediate_pruning_deletes_deps_and_preserves_release_binaries() {
+    use std::os::unix::io::AsRawFd;
+
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("projects/fastspice");
+    let target = proj.join("target");
+    let rel_deps = target.join("release/deps");
+    let rel_fp = target.join("release/.fingerprint");
+    let proto_target = target.join("proto-target");
+    let proto_deps = proto_target.join("release/deps");
+    std::fs::create_dir_all(&rel_deps).unwrap();
+    std::fs::create_dir_all(&rel_fp).unwrap();
+    std::fs::create_dir_all(&proto_deps).unwrap();
+
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"fastspice\"\n").unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proto_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+
+    // 17 MiB real non-zero payloads in both `deps/` directories (above 16 MiB surgical threshold).
+    std::fs::write(rel_deps.join("libfoo.rlib"), vec![0xABu8; 17 * 1024 * 1024]).unwrap();
+    std::fs::write(proto_deps.join("libbar.rlib"), vec![0xCDu8; 17 * 1024 * 1024]).unwrap();
+    // Small `.fingerprint` (< 16 MiB) must NOT be emitted as noisy spam.
+    std::fs::write(rel_fp.join("tiny.json"), b"{}").unwrap();
+
+    // Compiled release binaries sitting directly under profile dirs — MUST survive byte-for-byte!
+    let compare_bin = target.join("release/my-compare-bin");
+    let proto_bin = proto_target.join("release/proto-bin");
+    let compare_payload = b"\x7fELF-my-compare-bin-golden-bytes-0123456789".to_vec();
+    let proto_payload = b"\x7fELF-proto-bin-golden-bytes-abcdefghij".to_vec();
+    std::fs::write(&compare_bin, &compare_payload).unwrap();
+    std::fs::write(&proto_bin, &proto_payload).unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Enforce);
+    policy.unknown_large_mib = 1; // Low threshold to ensure preserved `target/` never triggers UnknownLarge
+    let bc = policy
+        .roots
+        .get_mut("projects")
+        .unwrap()
+        .classes
+        .get_mut(&ArtifactClass::BuildCache)
+        .unwrap();
+    bc.action = ClassAction::Delete;
+    bc.idle_hours = 0;
+    bc.preserve_release_binaries = true;
+
+    // 1. Verify ancestor `.cargo-lock` blocks nested surgical intermediate pruning!
+    let proto_lock = proto_target.join(".cargo-lock");
+    std::fs::write(&proto_lock, b"").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&proto_lock)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let locked_plan = build_plan(&policy).unwrap();
+    let proto_cand = locked_plan
+        .candidates
+        .iter()
+        .find(|c| c.path == proto_deps)
+        .expect("proto-target/release/deps should be discovered");
+    assert!(
+        !proto_cand.eligible,
+        "held enclosing proto-target/.cargo-lock must block proto-target/release/deps"
+    );
+    assert!(
+        proto_cand
+            .block_reasons
+            .iter()
+            .any(|r| r.contains("held Cargo flock")),
+        "expected Cargo flock block reason, got {:?}",
+        proto_cand.block_reasons
+    );
+    let rel_cand = locked_plan
+        .candidates
+        .iter()
+        .find(|c| c.path == rel_deps)
+        .expect("target/release/deps should be discovered");
+    assert!(
+        rel_cand.eligible,
+        "unrelated target/release/deps should remain eligible: {:?}",
+        rel_cand.block_reasons
+    );
+    drop(lock_file);
+
+    // 2. Unlocked plan + Mode::Enforce Delete: deletes ONLY both `deps/` dirs!
+    let plan = build_plan(&policy).unwrap();
+    let mut paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
+    paths.sort();
+    let mut expected = vec![rel_deps.clone(), proto_deps.clone()];
+    expected.sort();
+    assert_eq!(
+        paths, expected,
+        "expected ONLY the two >=16 MiB deps/ subdirs, got {:?}",
+        paths
+    );
+    assert!(plan.candidates.iter().all(|c| c.eligible));
+
+    let report = apply_plan(&policy, &plan).unwrap();
+    assert_eq!(report.applied_count, 2);
+    assert!(!rel_deps.exists(), "target/release/deps should be deleted");
+    assert!(
+        !proto_deps.exists(),
+        "target/proto-target/release/deps should be deleted"
+    );
+
+    // Both release binaries MUST survive intact byte-for-byte!
+    assert_eq!(std::fs::read(&compare_bin).unwrap(), compare_payload);
+    assert_eq!(std::fs::read(&proto_bin).unwrap(), proto_payload);
+
+    // 3. Re-plan after surgical cleanup: 0 intermediate subdirs >= 16 MiB remain ->
+    //    MUST emit 0 candidates (NEVER falls back to deleting whole `target/` or UnknownLarge!).
+    let post_plan = build_plan(&policy).unwrap();
+    assert!(
+        post_plan.candidates.is_empty(),
+        "expected 0 candidates after surgical cleanup, got {:?}",
+        post_plan
+            .candidates
+            .iter()
+            .map(|c| (&c.path, c.class, c.eligible))
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Verify `.wsgc.toml` one-way tightening in `build_plan`:
+    //    Recreate 17 MiB deps and test BOTH directions!
+    std::fs::create_dir_all(&rel_deps).unwrap();
+    std::fs::write(rel_deps.join("libfoo.rlib"), vec![0xABu8; 17 * 1024 * 1024]).unwrap();
+
+    // 4a. Host false + `.wsgc.toml` preserve_release_binaries = true -> tightens to surgical mode!
+    std::fs::write(
+        proj.join(".wsgc.toml"),
+        "version = 1\n[build_cache]\npreserve_release_binaries = true\n",
+    )
+    .unwrap();
+    policy
+        .roots
+        .get_mut("projects")
+        .unwrap()
+        .classes
+        .get_mut(&ArtifactClass::BuildCache)
+        .unwrap()
+        .preserve_release_binaries = false;
+    let tightened_plan = build_plan(&policy).unwrap();
+    assert_eq!(tightened_plan.candidates.len(), 1);
+    assert_eq!(tightened_plan.candidates[0].path, rel_deps);
+
+    // 4b. Host true + `.wsgc.toml` preserve_release_binaries = false -> CANNOT weaken; stays surgical!
+    std::fs::write(
+        proj.join(".wsgc.toml"),
+        "version = 1\n[build_cache]\npreserve_release_binaries = false\n",
+    )
+    .unwrap();
+    policy
+        .roots
+        .get_mut("projects")
+        .unwrap()
+        .classes
+        .get_mut(&ArtifactClass::BuildCache)
+        .unwrap()
+        .preserve_release_binaries = true;
+    let cannot_weaken_plan = build_plan(&policy).unwrap();
+    assert_eq!(cannot_weaken_plan.candidates.len(), 1);
+    assert_eq!(cannot_weaken_plan.candidates[0].path, rel_deps);
+}
+
+#[test]
+fn wsgc_keep_marker_blocks_project_target_in_plan() {
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("projects/pinned-rust");
+    let target = proj.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"pinned\"\n").unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(target.join("artifact.bin"), vec![11u8; 4096]).unwrap();
+
+    // Place a `.wsgc-keep` marker at project root (ancestor of `target/`).
+    std::fs::write(
+        proj.join(wsgc::detectors::keep_marker::KEEP_MARKER_FILENAME),
+        "reason = \"pinned for benchmark comparison\"\n",
+    )
+    .unwrap();
+
+    // Also create a dated backup / UnknownLarge directory with `.wsgc-keep`.
+    let backup = tmp.path().join("projects/old-sim.backup-2026-01");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("dump.bin"), vec![22u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(
+        backup.join(wsgc::detectors::keep_marker::KEEP_MARKER_FILENAME),
+        "reason = \"reference baseline\"\n",
+    )
+    .unwrap();
+
+    let mut policy = base_policy(tmp.path(), Mode::Quarantine);
+    policy.unknown_large_mib = 1;
+    let plan = build_plan(&policy).unwrap();
+
+    let cand = plan
+        .candidates
+        .iter()
+        .find(|c| c.path == target)
+        .expect("missing pinned target candidate");
+    assert!(
+        !cand.eligible,
+        "expected .wsgc-keep on project root to block target/, got eligible=true"
+    );
+    assert!(
+        cand.block_reasons
+            .iter()
+            .any(|r| r.contains("keep_marker") && r.contains(".wsgc-keep")),
+        "expected keep_marker block reason, got {:?}",
+        cand.block_reasons
+    );
+
+    let backup_cand = plan
+        .candidates
+        .iter()
+        .find(|c| c.path == backup)
+        .expect("missing dated backup candidate");
+    assert!(!backup_cand.eligible);
+    assert!(
+        backup_cand
+            .block_reasons
+            .iter()
+            .any(|r| r.contains("pinned by .wsgc-keep") && r.contains("reference baseline")),
+        "expected keep pin reason on UnknownLarge dated backup, got {:?}",
+        backup_cand.block_reasons
+    );
+
+    // Executor must leave pinned target untouched!
+    let report = apply_plan(&policy, &plan).unwrap();
+    assert_eq!(report.applied_count, 0);
+    assert!(target.join("artifact.bin").is_file());
 }
