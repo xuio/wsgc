@@ -595,7 +595,7 @@ pub(crate) fn is_ml_blob_file(path: &Path, name: &str) -> bool {
 }
 
 pub(crate) fn is_mlmodelc_bundle_name(name: &str) -> bool {
-    name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".mlmodelc")
+    name.len() > 9 && name.as_bytes()[name.len() - 9..].eq_ignore_ascii_case(b".mlmodelc")
 }
 
 fn should_skip_dir(name: &str, dir_path: &Path, library_root: Option<&Path>) -> bool {
@@ -1523,5 +1523,15 @@ mod tests {
             assert!(!scattered_paths.contains(random_non_blob.as_path()));
             assert!(!scattered_paths.contains(hex_outside_blobs.as_path()));
         }
+    }
+
+    #[test]
+    fn is_mlmodelc_bundle_name_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 chars where `len() - 9` falls mid-codepoint (e.g. 'Ö' [0..2], 'т' [2..4]).
+        assert!(!is_mlmodelc_bundle_name("Öffentlich"));
+        assert!(!is_mlmodelc_bundle_name("abт12345678"));
+        assert!(is_mlmodelc_bundle_name("Öffentlich.mlmodelc"));
+        assert!(is_mlmodelc_bundle_name("модель.MLMODELC"));
+        assert!(!is_mlmodelc_bundle_name(".mlmodelc"));
     }
 }
