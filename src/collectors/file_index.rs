@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Schema version persisted inside `fidx_root:*` and `fidx_child:*` KV cache entries.
-pub const FILE_INDEX_SCHEMA_VERSION: u32 = 1;
+pub const FILE_INDEX_SCHEMA_VERSION: u32 = 2;
 
 /// Default maximum recursion depth from each indexed root.
 pub const DEFAULT_FILE_INDEX_MAX_DEPTH: usize = 8;
@@ -654,8 +654,15 @@ fn collect_policy_roots(policy: &Policy, home_override: Option<&Path>) -> Vec<(P
 
     if policy.collectors.redundant_archives.enabled {
         let cfg = &policy.collectors.redundant_archives;
+        let explicit = !cfg.dirs.is_empty();
+        let default_downloads = resolve_home_path("~/Downloads", home_override);
         for d in derive_archive_roots(policy, cfg, home_override) {
-            add(d, DEFAULT_FILE_INDEX_MAX_DEPTH);
+            let req = if !explicit && d == default_downloads {
+                DEFAULT_FILE_INDEX_MAX_DEPTH.saturating_sub(1).max(1)
+            } else {
+                DEFAULT_FILE_INDEX_MAX_DEPTH
+            };
+            add(d, req);
         }
     }
 
@@ -761,6 +768,9 @@ fn collapse_requested_roots(
 
 fn should_skip_dir(name: &str, dir_path: &Path, library_root: Option<&Path>) -> bool {
     if SKIP_DIR_NAMES.contains(&name) {
+        return true;
+    }
+    if crate::fs::macos_tcc_skip_path(dir_path) {
         return true;
     }
     if let Some(lib_root) = library_root
@@ -1871,5 +1881,73 @@ mod tests {
         clean_subvol_delta.clean_btrfs_subvols.insert(root.clone());
         let idx4 = SharedFileIndex::build(&policy, now, Some(&cache), Some(&clean_subvol_delta));
         assert_eq!(idx4.stats(), (1, 0, 0));
+    }
+
+    #[test]
+    fn shared_file_index_flags_xip_as_archive_and_invalidates_v1_cache() {
+        assert_eq!(FILE_INDEX_SCHEMA_VERSION, 2);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let downloads = home.join("Downloads");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let xip_path = downloads.join("Xcode_15.4.xip");
+        std::fs::write(&xip_path, vec![0x99u8; 2 * 1024 * 1024]).unwrap();
+
+        let mut policy = test_policy(state_dir.clone(), downloads.clone());
+        policy.collectors.dedup.enabled = false;
+        policy.collectors.ml_models.enabled = false;
+        policy.collectors.sqlite_bloat.enabled = false;
+        policy.collectors.redundant_archives.dirs = Vec::new();
+
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        let now = Utc::now();
+
+        // Seed a legacy schema=1 cached root entry with empty archives to verify v2 invalidates it!
+        let root_meta = std::fs::symlink_metadata(&downloads).unwrap();
+        let legacy_payload = CachedRootIndex {
+            schema: 1,
+            dev: root_meta.dev(),
+            params: FileIndexParams::from_policy(&policy),
+            files: Vec::new(),
+            archives: Vec::new(),
+        };
+        cache.put_kv(
+            &format!("fidx_root:{}", downloads.to_string_lossy()),
+            serde_json::to_string(&legacy_payload).unwrap(),
+            now.timestamp(),
+        );
+
+        let clean_delta = FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let idx = SharedFileIndex::build_in_home(
+            &policy,
+            Some(&home),
+            now,
+            Some(&cache),
+            Some(&clean_delta),
+        );
+        // Must miss legacy v1 cache and index Xcode_15.4.xip with FLAG_ARCHIVE!
+        assert_eq!(idx.stats().0, 0, "legacy schema v1 cache entry must not hit");
+
+        let indexed_xip = idx
+            .roots
+            .iter()
+            .flat_map(|r| r.files.iter())
+            .find(|f| f.path == xip_path)
+            .expect("expected Xcode_15.4.xip in IndexedFile list");
+        assert_ne!(
+            indexed_xip.flags & FLAG_ARCHIVE,
+            0,
+            "Xcode_15.4.xip must carry FLAG_ARCHIVE"
+        );
+
+        let cands = idx.archives_for_roots(std::slice::from_ref(&downloads));
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].path, xip_path);
     }
 }

@@ -36,8 +36,8 @@ pub(crate) struct ParsedArchive {
     pub is_multipart: bool,
     /// Canonical archive format family used to group multi-part segments together.
     pub archive_kind: &'static str,
-    /// True for standalone formats eligible for `stale_archive_shard` detection
-    /// (`.tar`, `.tar.gz`, `.tgz`, `.iso`).
+    /// True for standalone formats eligible for `stale_archive_shard` /
+    /// `stale_installer_archive` detection (`.tar`, `.tar.gz`, `.tgz`, `.iso`, `.xip`).
     pub is_shard_ext: bool,
 }
 
@@ -60,7 +60,7 @@ pub(crate) fn is_split_zip_part(name: &str) -> bool {
 ///
 /// Recognizes:
 /// - Single archives: `.rar`, `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.zst`,
-///   `.tar.xz`, `.tar.bz2`, `.7z`, `.iso`
+///   `.tar.xz`, `.tar.bz2`, `.7z`, `.iso`, `.xip`
 /// - Multi-part groups: `*.part1.rar`..`*.partN.rar`, `*_part_1.rar`..`*_part_N.rar`,
 ///   `*-part-1.rar`..`*-part-N.rar`, `*.7z.001`..`*.7z.00N`, `*.z01`..`*.zip`
 pub(crate) fn parse_archive_name(name: &str) -> Option<ParsedArchive> {
@@ -124,6 +124,7 @@ pub(crate) fn parse_archive_name(name: &str) -> Option<ParsedArchive> {
         (".tgz", "tgz", true),
         (".7z", "7z", false),
         (".iso", "iso", true),
+        (".xip", "xip", true),
     ];
 
     let (stem_after_ext, archive_kind, is_shard_ext) = ext_table
@@ -322,6 +323,7 @@ pub fn collect_with_index_in_home(
     let mut items: Vec<CollectorItem> = Vec::new();
     let mut extracted_matches = 0usize;
     let mut stale_shards = 0usize;
+    let mut stale_installers = 0usize;
 
     for (_key, mut group) in groups {
         group.parts.sort_by(|a, b| a.file_name.cmp(&b.file_name));
@@ -417,6 +419,42 @@ pub fn collect_with_index_in_home(
             continue;
         }
 
+        // Unmatched standalone Apple signed `.xip` installer archives (e.g. `Xcode_13.4.1.xip`
+        // left idle in `~/Downloads` or staging/work dirs after extraction to `/Applications`).
+        if group.parts.len() == 1
+            && !group.parsed.is_multipart
+            && group.parsed.archive_kind == "xip"
+        {
+            if total_size >= stale_shard_min_bytes && idle_secs >= stale_shard_idle_secs {
+                stale_installers += 1;
+                let idle_days = idle_secs.max(0) / 86_400;
+                let label = format!(
+                    "Stale Xcode/Apple .xip installer archive '{}' ({}, idle {}d) — review and remove manually (report-only)",
+                    sanitize_basename(&primary.path),
+                    format_bytes(total_size),
+                    idle_days
+                );
+                items.push(CollectorItem {
+                    id: String::new(),
+                    collector: "redundant_archives".into(),
+                    kind: "stale_installer_archive".into(),
+                    label,
+                    path: Some(primary.path.clone()),
+                    size_bytes: total_size,
+                    reclaimable_bytes: 0,
+                    idle_hours: Some(idle_hours),
+                    eligible: false,
+                    action: CollectorAction::Report,
+                    prune_op: CollectorPruneOp::None,
+                    block_reasons: vec![format!(
+                        "report-only: unmatched Apple .xip installer archive >= {} MiB idle {}d; verify installation and remove manually",
+                        cfg.stale_shard_min_mib, idle_days
+                    )],
+                });
+            }
+            continue;
+        }
+
         // Unmatched standalone `.tar` / `.tar.gz` / `.tgz` / `.iso` shards in work/CI/staging dirs.
         if group.parts.len() == 1
             && !group.parsed.is_multipart
@@ -467,9 +505,10 @@ pub fn collect_with_index_in_home(
     let detail = if let Some(idx) = shared_index {
         let (rh, ch, cw) = idx.stats();
         format!(
-            "extracted_matches={}, stale_shards={}, roots={} (index_hits={}, fidx_roots_hit={}, fidx_child_hits={}, fidx_walked={})",
+            "extracted_matches={}, stale_shards={}, stale_installers={}, roots={} (index_hits={}, fidx_roots_hit={}, fidx_child_hits={}, fidx_walked={})",
             extracted_matches,
             stale_shards,
+            stale_installers,
             scan_roots.len(),
             index_root_hits,
             rh,
@@ -478,9 +517,10 @@ pub fn collect_with_index_in_home(
         )
     } else {
         format!(
-            "extracted_matches={}, stale_shards={}, roots={} (fidx_roots_hit={}, fidx_child_hits={}, fidx_walked={})",
+            "extracted_matches={}, stale_shards={}, stale_installers={}, roots={} (fidx_roots_hit={}, fidx_child_hits={}, fidx_walked={})",
             extracted_matches,
             stale_shards,
+            stale_installers,
             scan_roots.len(),
             fallback_stats.0,
             fallback_stats.1,
@@ -612,11 +652,18 @@ pub(crate) fn derive_scan_roots(
         for z in &policy.radar.zones {
             raw_roots.push(z.path.clone());
         }
+        let downloads = resolve_home_path("~/Downloads", home_override);
+        if !crate::fs::macos_tcc_skip_path(&downloads) {
+            raw_roots.push(downloads);
+        }
     }
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<PathBuf> = Vec::new();
     for root in raw_roots {
+        if crate::fs::macos_tcc_skip_path(&root) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&root) else {
             continue;
         };
@@ -720,8 +767,16 @@ mod tests {
         assert_eq!(p7.archive_kind, "tar.gz");
         assert!(p7.is_shard_ext);
 
+        let p8 = parse_archive_name("Xcode_13.4.1.xip").unwrap();
+        assert_eq!(p8.raw_stem, "xcode_13.4.1");
+        assert_eq!(p8.base_stem, "xcode_13.4.1");
+        assert!(!p8.is_multipart);
+        assert_eq!(p8.archive_kind, "xip");
+        assert!(p8.is_shard_ext);
+
         assert!(parse_archive_name("notes.txt").is_none());
         assert!(parse_archive_name(".rar").is_none());
+        assert!(parse_archive_name(".xip").is_none());
     }
 
     #[test]
@@ -867,5 +922,106 @@ mod tests {
             "out-ax.tar",
             std::slice::from_ref(&root_under_build)
         ));
+    }
+
+    #[test]
+    fn redundant_archives_detects_stale_xip_installer_in_downloads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let downloads = home.join("Downloads");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let now = Utc::now();
+        let old_ts = now.timestamp() - 67 * 86_400;
+
+        // 1. Stale Apple Xcode .xip in ~/Downloads (3 MiB, idle 67d) -> stale_installer_archive!
+        let stale_xip = downloads.join("Xcode_13.4.1.xip");
+        std::fs::write(&stale_xip, vec![0x11; 3 * 1024 * 1024]).unwrap();
+        set_mtime_secs(&stale_xip, old_ts);
+
+        // 2. Fresh .xip in ~/Downloads (0d idle) -> MUST NOT be flagged!
+        let fresh_xip = downloads.join("Xcode_16.0.xip");
+        std::fs::write(&fresh_xip, vec![0x22; 3 * 1024 * 1024]).unwrap();
+
+        // 3. Undersized stale .xip (< stale_shard_min_mib = 2 MiB) -> MUST NOT be flagged!
+        let small_xip = downloads.join("small_tool.xip");
+        std::fs::write(&small_xip, vec![0x33; 512 * 1024]).unwrap();
+        set_mtime_secs(&small_xip, old_ts);
+
+        // 4. Stale .tar in ~/Downloads (NOT a work/CI/staging dir) -> MUST NOT emit stale_archive_shard!
+        let plain_tar = downloads.join("personal_backup.tar");
+        std::fs::write(&plain_tar, vec![0x44; 3 * 1024 * 1024]).unwrap();
+        set_mtime_secs(&plain_tar, old_ts);
+
+        // 5. Extracted .xip with matching sibling dir -> redundant_archive_extracted!
+        std::fs::create_dir_all(downloads.join("Command_Line_Tools")).unwrap();
+        let extracted_xip = downloads.join("Command_Line_Tools.xip");
+        std::fs::write(&extracted_xip, vec![0x55; 2 * 1024 * 1024]).unwrap();
+
+        // Empty `cfg.dirs` so `derive_scan_roots` auto-discovers `~/Downloads` via `home_override`.
+        let policy = test_policy(state_dir.clone(), Vec::new());
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+
+        let shared_index = SharedFileIndex::build_in_home(&policy, Some(&home), now, Some(&cache), None);
+        let mut next_id = 1usize;
+        let rep = collect_with_index_in_home(
+            &policy,
+            Some(&home),
+            now,
+            Some(&cache),
+            None,
+            Some(&shared_index),
+            &mut next_id,
+        );
+
+        assert!(rep.ok);
+        assert_eq!(rep.reclaimable_bytes, 0);
+        assert_eq!(
+            rep.items.len(),
+            2,
+            "expected 1 stale_installer_archive + 1 redundant_archive_extracted, got: {:?}",
+            rep.items
+        );
+
+        for item in &rep.items {
+            assert!(!item.eligible);
+            assert_eq!(item.action, CollectorAction::Report);
+            assert_eq!(item.reclaimable_bytes, 0);
+            assert!(matches!(item.prune_op, CollectorPruneOp::None));
+        }
+
+        let xip_item = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "stale_installer_archive")
+            .expect("missing stale_installer_archive for Xcode_13.4.1.xip");
+        assert_eq!(xip_item.path.as_deref(), Some(stale_xip.as_path()));
+        assert_eq!(xip_item.size_bytes, 3 * 1024 * 1024);
+        assert!(
+            xip_item.label.contains("Stale Xcode/Apple .xip installer archive")
+                && xip_item.label.contains("Xcode_13.4.1.xip")
+                && xip_item.label.contains("idle 67d")
+                && xip_item.label.contains("report-only"),
+            "unexpected label: {}",
+            xip_item.label
+        );
+
+        let extracted_item = rep
+            .items
+            .iter()
+            .find(|i| i.kind == "redundant_archive_extracted")
+            .expect("missing redundant_archive_extracted for Command_Line_Tools.xip");
+        assert_eq!(extracted_item.path.as_deref(), Some(extracted_xip.as_path()));
+
+        assert!(
+            !rep.items.iter().any(|i| {
+                i.label.contains("Xcode_16.0.xip")
+                    || i.label.contains("small_tool.xip")
+                    || i.label.contains("personal_backup.tar")
+            }),
+            "unexpected extra items: {:?}",
+            rep.items
+        );
     }
 }

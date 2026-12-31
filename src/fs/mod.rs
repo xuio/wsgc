@@ -7,7 +7,7 @@ use jwalk::WalkDirGeneric;
 use jwalk::rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
@@ -68,6 +68,16 @@ const HIERARCHICAL_RECURSE_MIN_FILES: u64 = 500;
 
 /// Bookmark key inside `fs_bookmarks` tracking the last time `DirSizeCache::prune_stale` ran.
 const DIR_CACHE_LAST_PRUNE_KEY: &str = "wsgc:dir_cache_last_prune";
+
+/// Bookmark key inside `fs_bookmarks` tracking the `dir_sizes` schema version.
+/// Schema v2 introduced hardlink-accurate byte accounting and the `has_hardlinks` column,
+/// clearing stale pre-v2 `dir_sizes` rows once on upgrade.
+const DIR_CACHE_SCHEMA_KEY: &str = "wsgc:dir_cache_schema";
+const DIR_CACHE_SCHEMA_VERSION: u64 = 2;
+
+/// Cap on unique hardlinked `(dev, ino)` entries tracked per tree measurement to bound
+/// memory on pathological trees while accurately deduplicating large snapshot pools.
+const MAX_TRACKED_HARDLINKS: usize = 200_000;
 
 /// Minimum interval (1 hour) between `DirSizeCache::prune_stale` write transactions.
 const DIR_CACHE_PRUNE_INTERVAL_SECS: i64 = 3_600;
@@ -156,6 +166,90 @@ impl DirStats {
             let entry = self.extension_bytes.entry(ext.clone()).or_insert(0);
             *entry = entry.saturating_add(*bytes);
         }
+    }
+
+    /// Deduct a duplicate hardlinked file's bytes and file count from this directory's totals.
+    fn deduct_duplicate_hardlink(&mut self, bytes: u64, ext: &str) {
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        self.file_count = self.file_count.saturating_sub(1);
+        let remove_key = if let Some(entry) = self.extension_bytes.get_mut(ext) {
+            *entry = entry.saturating_sub(bytes);
+            *entry == 0
+        } else {
+            false
+        };
+        if remove_key {
+            self.extension_bytes.remove(ext);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HardlinkRecord {
+    dev: u64,
+    ino: u64,
+    bytes: u64,
+    ext: String,
+}
+
+#[derive(Debug, Default)]
+struct MeasuredDir {
+    stats: DirStats,
+    /// True if any regular file inside this measured tree had `nlink > 1`.
+    has_hardlinks: bool,
+    /// Unique `(dev, ino)` hardlinked files counted in `stats` (empty for 99.9% of dirs).
+    hardlinks: Vec<HardlinkRecord>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct HardlinkDedupInner {
+    has_hardlinks: bool,
+    seen: HashSet<(u64, u64)>,
+    records: Vec<HardlinkRecord>,
+}
+
+#[cfg(target_os = "macos")]
+struct HardlinkDedup {
+    collect_records: bool,
+    state: Mutex<HardlinkDedupInner>,
+}
+
+#[cfg(target_os = "macos")]
+impl HardlinkDedup {
+    fn new(collect_records: bool) -> Self {
+        Self {
+            collect_records,
+            state: Mutex::new(HardlinkDedupInner::default()),
+        }
+    }
+
+    /// Record a file with `nlink > 1`. Returns `true` if this `(dev, ino)` has not been
+    /// counted yet in this tree (caller should add its bytes/count), or `false` if duplicate.
+    fn claim(&self, dev: u64, ino: u64, bytes: u64, ext: &str) -> bool {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        inner.has_hardlinks = true;
+        let key = (dev, ino);
+        if inner.seen.contains(&key) {
+            return false;
+        }
+        if inner.seen.len() < MAX_TRACKED_HARDLINKS {
+            inner.seen.insert(key);
+            if self.collect_records {
+                inner.records.push(HardlinkRecord {
+                    dev,
+                    ino,
+                    bytes,
+                    ext: ext.to_string(),
+                });
+            }
+        }
+        true
+    }
+
+    fn into_parts(self) -> (bool, Vec<HardlinkRecord>) {
+        let inner = self.state.into_inner().unwrap_or_else(|e| e.into_inner());
+        (inner.has_hardlinks, inner.records)
     }
 }
 
@@ -418,6 +512,7 @@ struct CachedDirRow {
     cached_at: i64,
     markers_json: String,
     ext_json: String,
+    has_hardlinks: bool,
 }
 
 #[derive(Clone)]
@@ -536,6 +631,7 @@ struct CacheUpsertRow {
     dev: u64,
     top_mtime: i64,
     top_ctime: i64,
+    has_hardlinks: bool,
     stats: DirStats,
 }
 
@@ -548,7 +644,7 @@ impl DirSizeCache {
             source,
         })?;
         let db_path = state_dir.join("dir_cache.sqlite");
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
@@ -564,7 +660,8 @@ impl DirSizeCache {
                  newest_mtime INTEGER NOT NULL,
                  cached_at INTEGER NOT NULL,
                  markers_json TEXT NOT NULL DEFAULT '[]',
-                 ext_json TEXT NOT NULL DEFAULT '{}'
+                 ext_json TEXT NOT NULL DEFAULT '{}',
+                 has_hardlinks INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS git_verdicts (
                  path TEXT PRIMARY KEY,
@@ -589,7 +686,7 @@ impl DirSizeCache {
                  updated_at INTEGER NOT NULL
              );",
         )?;
-        // Forward-compatible migration if a minimal 8-column table already existed.
+        // Forward-compatible migrations if an earlier table schema already existed.
         let _ = conn.execute(
             "ALTER TABLE dir_sizes ADD COLUMN markers_json TEXT NOT NULL DEFAULT '[]'",
             [],
@@ -598,6 +695,45 @@ impl DirSizeCache {
             "ALTER TABLE dir_sizes ADD COLUMN ext_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE dir_sizes ADD COLUMN has_hardlinks INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
+        // One-time schema v2 migration: clear stale pre-hardlink-accurate `dir_sizes` rows
+        // and persist `fs_bookmarks["wsgc:dir_cache_schema"] = 2`.
+        let current_schema: u64 = conn
+            .query_row(
+                "SELECT cursor FROM fs_bookmarks WHERE key = ?1",
+                params![DIR_CACHE_SCHEMA_KEY],
+                |row| Ok(row.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if current_schema < DIR_CACHE_SCHEMA_VERSION {
+            let now_ts = chrono::Utc::now().timestamp();
+            if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                let _ = tx.execute("DELETE FROM dir_sizes", []);
+                let _ = tx.execute(
+                    "INSERT INTO fs_bookmarks (
+                         key, volume_uuid_or_boot_id, cursor, overflow_epoch, updated_at, full_reconcile_at
+                     )
+                     VALUES (?1, '', ?2, 0, ?3, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         cursor = excluded.cursor,
+                         updated_at = excluded.updated_at,
+                         full_reconcile_at = excluded.full_reconcile_at",
+                    params![
+                        DIR_CACHE_SCHEMA_KEY,
+                        DIR_CACHE_SCHEMA_VERSION as i64,
+                        now_ts
+                    ],
+                );
+                let _ = tx.commit();
+            }
+        }
 
         let (dir_map, kv_map, git_map, bookmarks_map) = Self::preload_all(&conn);
         let last_prune_at = bookmarks_map
@@ -630,7 +766,7 @@ impl DirSizeCache {
     ) {
         let mut dir_map = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
+            "SELECT path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json, has_hardlinks
              FROM dir_sizes",
         ) && let Ok(rows) = stmt.query_map([], |row| {
             let path: String = row.get(0)?;
@@ -646,6 +782,7 @@ impl DirSizeCache {
                     cached_at: row.get(7)?,
                     markers_json: row.get(8)?,
                     ext_json: row.get(9)?,
+                    has_hardlinks: row.get::<_, i64>(10)? != 0,
                 },
             ))
         }) {
@@ -767,9 +904,9 @@ impl DirSizeCache {
         if !batch.dir_upserts.is_empty()
             && let Ok(mut stmt) = tx.prepare_cached(
                 "INSERT INTO dir_sizes (
-                     path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json
+                     path, dev, top_mtime, top_ctime, size_bytes, file_count, newest_mtime, cached_at, markers_json, ext_json, has_hardlinks
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(path) DO UPDATE SET
                      dev = excluded.dev,
                      top_mtime = excluded.top_mtime,
@@ -779,7 +916,8 @@ impl DirSizeCache {
                      newest_mtime = excluded.newest_mtime,
                      cached_at = excluded.cached_at,
                      markers_json = excluded.markers_json,
-                     ext_json = excluded.ext_json",
+                     ext_json = excluded.ext_json,
+                     has_hardlinks = excluded.has_hardlinks",
             )
         {
             for (path, row) in &batch.dir_upserts {
@@ -795,6 +933,7 @@ impl DirSizeCache {
                     row.cached_at,
                     row.markers_json,
                     row.ext_json,
+                    if row.has_hardlinks { 1i64 } else { 0i64 },
                 ]);
             }
         }
@@ -1188,6 +1327,7 @@ impl DirSizeCache {
                         cached_at,
                         markers_json,
                         ext_json,
+                        has_hardlinks: r.has_hardlinks,
                     },
                 )
             })
@@ -1435,6 +1575,7 @@ pub fn measure_directory_cached_with_delta(
                 dev: expected_dev,
                 top_mtime,
                 top_ctime,
+                has_hardlinks: root_meta.nlink() > 1,
                 stats: stats.clone(),
             }],
             now_ts,
@@ -1448,7 +1589,7 @@ pub fn measure_directory_cached_with_delta(
         DEFAULT_MAX_CACHE_DEPTH
     };
     let mut batch_writes: Vec<CacheUpsertRow> = Vec::new();
-    let stats = measure_dir_cached_recursive(
+    let measured = measure_dir_cached_recursive(
         c,
         path,
         expected_dev,
@@ -1467,11 +1608,12 @@ pub fn measure_directory_cached_with_delta(
         dev: expected_dev,
         top_mtime,
         top_ctime,
-        stats: stats.clone(),
+        has_hardlinks: measured.has_hardlinks,
+        stats: measured.stats.clone(),
     });
     c.upsert_batch(&batch_writes, now_ts);
 
-    Ok(stats)
+    Ok(measured.stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1487,15 +1629,19 @@ fn measure_dir_cached_recursive(
     max_cache_depth: usize,
     delta: Option<&fsevents::FsChangeDelta>,
     batch_writes: &mut Vec<CacheUpsertRow>,
-) -> Result<DirStats> {
+) -> Result<MeasuredDir> {
     if depth >= max_cache_depth {
-        return measure_directory(path, expected_dev);
+        return measure_directory_measured(path, expected_dev, depth > 0);
     }
 
+    let collect_records = depth > 0;
     let mut stats = DirStats {
         newest_mtime_secs: dir_mtime,
         ..Default::default()
     };
+    let mut has_hardlinks = false;
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut hardlinks: Vec<HardlinkRecord> = Vec::new();
     let mut child_dirs: Vec<(PathBuf, i64, i64)> = Vec::new();
     let mut found_markers = [false; DIR_MARKERS.len()];
 
@@ -1528,10 +1674,33 @@ fn measure_dir_cached_recursive(
 
                     match entry.file_type {
                         FastFileType::File => {
-                            if let Some(bytes) = fast_entry_file_bytes(path, &entry, expected_dev) {
+                            if let Some((bytes, ino, nlink)) =
+                                fast_entry_file_info(path, &entry, expected_dev)
+                            {
+                                let ext = if nlink > 1 {
+                                    has_hardlinks = true;
+                                    let key = (expected_dev, ino);
+                                    if seen_hardlinks.contains(&key) {
+                                        continue;
+                                    }
+                                    let ext = normalized_extension(Path::new(&entry.name));
+                                    if seen_hardlinks.len() < MAX_TRACKED_HARDLINKS {
+                                        seen_hardlinks.insert(key);
+                                        if collect_records {
+                                            hardlinks.push(HardlinkRecord {
+                                                dev: expected_dev,
+                                                ino,
+                                                bytes,
+                                                ext: ext.clone(),
+                                            });
+                                        }
+                                    }
+                                    ext
+                                } else {
+                                    normalized_extension(Path::new(&entry.name))
+                                };
                                 stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                                 stats.file_count = stats.file_count.saturating_add(1);
-                                let ext = normalized_extension(Path::new(&entry.name));
                                 let e = stats.extension_bytes.entry(ext).or_insert(0);
                                 *e = e.saturating_add(bytes);
                             }
@@ -1557,7 +1726,7 @@ fn measure_dir_cached_recursive(
             }
             Err(_) => {
                 // Fallback if getattrlistbulk is unsupported on this mount.
-                return measure_directory(path, expected_dev);
+                return measure_directory_measured(path, expected_dev, collect_records);
             }
         }
     }
@@ -1565,7 +1734,11 @@ fn measure_dir_cached_recursive(
     #[cfg(not(target_os = "macos"))]
     {
         let Ok(rd) = std::fs::read_dir(path) else {
-            return Ok(stats);
+            return Ok(MeasuredDir {
+                stats,
+                has_hardlinks,
+                hardlinks,
+            });
         };
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else {
@@ -1592,9 +1765,30 @@ fn measure_dir_cached_recursive(
             }
             if cm.is_file() {
                 let bytes = file_logical_or_sparse_bytes(&cm);
+                let ext = if cm.nlink() > 1 {
+                    has_hardlinks = true;
+                    let key = (cm.dev(), cm.ino());
+                    if seen_hardlinks.contains(&key) {
+                        continue;
+                    }
+                    let ext = normalized_extension(&cp);
+                    if seen_hardlinks.len() < MAX_TRACKED_HARDLINKS {
+                        seen_hardlinks.insert(key);
+                        if collect_records {
+                            hardlinks.push(HardlinkRecord {
+                                dev: cm.dev(),
+                                ino: cm.ino(),
+                                bytes,
+                                ext: ext.clone(),
+                            });
+                        }
+                    }
+                    ext
+                } else {
+                    normalized_extension(&cp)
+                };
                 stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                 stats.file_count = stats.file_count.saturating_add(1);
-                let ext = normalized_extension(&cp);
                 let e = stats.extension_bytes.entry(ext).or_insert(0);
                 *e = e.saturating_add(bytes);
             } else if cm.is_dir() {
@@ -1610,20 +1804,30 @@ fn measure_dir_cached_recursive(
     }
 
     if child_dirs.is_empty() {
-        return Ok(stats);
+        return Ok(MeasuredDir {
+            stats,
+            has_hardlinks,
+            hardlinks,
+        });
     }
 
     // Batch-lookup ALL immediate non-empty child directories in SQLite under ONE lock.
     let child_paths: Vec<PathBuf> = child_dirs.iter().map(|(p, _, _)| p.clone()).collect();
     let cached_rows = dc.lookup_batch(&child_paths);
 
+    let mut hit_children: Vec<(PathBuf, i64, i64, u64, DirStats)> = Vec::new();
     let mut missed_children: Vec<(PathBuf, i64, i64, u64)> = Vec::new();
     for ((child_path, child_mtime, child_ctime), cached_row) in
         child_dirs.into_iter().zip(cached_rows.into_iter())
     {
         if let Some(row) = cached_row {
             let prev_files = row.file_count;
-            let hit_stats = if let Some(d) = delta {
+            // Child directories containing hardlinked files (`has_hardlinks == true`) may share
+            // inodes with sibling subdirectories, so skip child-cache serving and walk them to
+            // preserve exact cross-sibling hardlink deduplication. (They can still hit at depth 0!)
+            let hit_stats = if row.has_hardlinks {
+                None
+            } else if let Some(d) = delta {
                 if d.is_subtree_clean(&child_path) {
                     row.into_valid_delta_clean_with_meta(
                         expected_dev,
@@ -1646,8 +1850,7 @@ fn measure_dir_cached_recursive(
                 )
             };
             if let Some(valid_stats) = hit_stats {
-                dc.child_hits.fetch_add(1, Ordering::Relaxed);
-                stats.merge_child(&valid_stats);
+                hit_children.push((child_path, child_mtime, child_ctime, prev_files, valid_stats));
                 continue;
             }
             missed_children.push((child_path, child_mtime, child_ctime, prev_files));
@@ -1663,7 +1866,7 @@ fn measure_dir_cached_recursive(
         i64,
         u64,
     )|
-     -> Option<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> {
+     -> Option<(PathBuf, i64, i64, MeasuredDir, Vec<CacheUpsertRow>)> {
         let standard_recurse = depth + 1 < DEFAULT_MAX_CACHE_DEPTH
             && (depth == 0
                 || prev_files >= HIERARCHICAL_RECURSE_MIN_FILES
@@ -1692,12 +1895,12 @@ fn measure_dir_cached_recursive(
             .ok()?;
             Some((child_path, child_mtime, child_ctime, cs, local_writes))
         } else {
-            let cs = measure_directory(&child_path, expected_dev).ok()?;
+            let cs = measure_directory_measured(&child_path, expected_dev, true).ok()?;
             Some((child_path, child_mtime, child_ctime, cs, Vec::new()))
         }
     };
 
-    let measured: Vec<(PathBuf, i64, i64, DirStats, Vec<CacheUpsertRow>)> =
+    let mut measured: Vec<(PathBuf, i64, i64, MeasuredDir, Vec<CacheUpsertRow>)> =
         if missed_children.len() > 1 {
             missed_children
                 .into_par_iter()
@@ -1710,27 +1913,81 @@ fn measure_dir_cached_recursive(
                 .collect()
         };
 
+    // Check if any direct file or newly measured sibling contains hardlinked files (`nlink > 1`).
+    // If so, a previously cached sibling (`has_hardlinks = false`) might have been newly hardlinked
+    // from outside (e.g. `cp -al day1 day2`, which increments file `nlink` from 1->2 without
+    // bumping `day1`'s directory mtime/ctime!). Re-measure `hit_children` ONLY in that rare case
+    // so cross-sibling hardlinks never double-count; normal non-hardlinked trees keep O(1) hits!
+    let any_child_hardlinks =
+        has_hardlinks || measured.iter().any(|(_, _, _, cm, _)| cm.has_hardlinks);
+    if any_child_hardlinks && !hit_children.is_empty() {
+        let recheck_inputs: Vec<(PathBuf, i64, i64, u64)> = hit_children
+            .into_iter()
+            .map(|(p, m, c, prev, _)| (p, m, c, prev))
+            .collect();
+        let remeasured: Vec<(PathBuf, i64, i64, MeasuredDir, Vec<CacheUpsertRow>)> =
+            if recheck_inputs.len() > 1 {
+                recheck_inputs
+                    .into_par_iter()
+                    .filter_map(measure_child)
+                    .collect()
+            } else {
+                recheck_inputs
+                    .into_iter()
+                    .filter_map(measure_child)
+                    .collect()
+            };
+        measured.extend(remeasured);
+    } else if !hit_children.is_empty() {
+        dc.child_hits
+            .fetch_add(hit_children.len(), Ordering::Relaxed);
+        for (_, _, _, _, valid_stats) in hit_children {
+            stats.merge_child(&valid_stats);
+        }
+    }
+
     let (min_files, min_bytes) = if depth == 0 {
         (CHILD_CACHE_MIN_FILES, CHILD_CACHE_MIN_BYTES)
     } else {
         (DEEP_CHILD_CACHE_MIN_FILES, DEEP_CHILD_CACHE_MIN_BYTES)
     };
 
-    for (child_path, child_mtime, child_ctime, child_stats, extra_writes) in measured {
-        stats.merge_child(&child_stats);
-        if child_stats.file_count >= min_files || child_stats.total_bytes >= min_bytes {
+    for (child_path, child_mtime, child_ctime, child_measured, extra_writes) in measured {
+        stats.merge_child(&child_measured.stats);
+        if child_measured.has_hardlinks {
+            has_hardlinks = true;
+            for rec in child_measured.hardlinks {
+                let key = (rec.dev, rec.ino);
+                if seen_hardlinks.contains(&key) {
+                    stats.deduct_duplicate_hardlink(rec.bytes, &rec.ext);
+                } else if seen_hardlinks.len() < MAX_TRACKED_HARDLINKS {
+                    seen_hardlinks.insert(key);
+                    if collect_records {
+                        hardlinks.push(rec);
+                    }
+                }
+            }
+        }
+        if child_measured.stats.file_count >= min_files
+            || child_measured.stats.total_bytes >= min_bytes
+        {
             batch_writes.push(CacheUpsertRow {
                 path: child_path,
                 dev: expected_dev,
                 top_mtime: child_mtime,
                 top_ctime: child_ctime,
-                stats: child_stats,
+                has_hardlinks: child_measured.has_hardlinks,
+                stats: child_measured.stats,
             });
         }
         batch_writes.extend(extra_writes);
     }
 
-    Ok(stats)
+    Ok(MeasuredDir {
+        stats,
+        has_hardlinks,
+        hardlinks,
+    })
 }
 
 /// File type reported by fast flat directory enumeration (`fast_list_dir_entries`).
@@ -1753,6 +2010,8 @@ pub struct FastDirEntry {
     pub ctime_secs: Option<i64>,
     pub uid: u32,
     pub file_id: u64,
+    /// Hard-link count for regular files (`ATTR_FILE_LINKCOUNT` on macOS, matches `st_nlink`).
+    pub nlink: Option<u32>,
     /// Number of immediate items inside a directory (`ATTR_DIR_ENTRYCOUNT` on macOS).
     /// On APFS, `Some(0)` guarantees an empty directory without any `open()`/`lstat()`/`readdir()`.
     pub dir_entry_count: Option<u32>,
@@ -1808,6 +2067,10 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
     const _: () = assert!(std::mem::size_of::<libc::off_t>() == 8);
     const _: () = assert!(std::mem::size_of::<libc::attribute_set_t>() == 20);
     const _: () = assert!(std::mem::size_of::<libc::attrreference_t>() == 8);
+    const _: () = assert!(
+        libc::ATTR_FILE_LINKCOUNT < libc::ATTR_FILE_ALLOCSIZE
+            && libc::ATTR_FILE_ALLOCSIZE < libc::ATTR_FILE_DATALENGTH
+    );
 
     let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -1842,7 +2105,8 @@ pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
     // full vnodes and check the mount table for every directory (~8x slowdown on large
     // APFS directories). `ATTR_CMN_DEVID` already detects cross-mount boundaries at zero cost.
     attr_list.dirattr = libc::ATTR_DIR_ENTRYCOUNT;
-    attr_list.fileattr = libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
+    attr_list.fileattr =
+        libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 
     let mut buf = vec![0u8; INITIAL_BUF_SIZE];
     let mut out = Vec::new();
@@ -2067,7 +2331,13 @@ fn parse_getattrlistbulk_entry(
         is_mountpoint = (mnt_status & mnt_flags_mask) != 0;
     }
 
-    // File attributes in strictly ascending bit order.
+    // File attributes in strictly ascending bit order:
+    // ATTR_FILE_LINKCOUNT (0x0001) < ATTR_FILE_ALLOCSIZE (0x0004) < ATTR_FILE_DATALENGTH (0x0200).
+    let mut nlink: Option<u32> = None;
+    if (ret_file & libc::ATTR_FILE_LINKCOUNT) != 0 {
+        nlink = Some(read_u32(entry, &mut cur)?);
+    }
+
     let mut alloc_size: Option<u64> = None;
     if (ret_file & libc::ATTR_FILE_ALLOCSIZE) != 0 {
         alloc_size = Some(read_i64(entry, &mut cur)?.max(0) as u64);
@@ -2093,6 +2363,7 @@ fn parse_getattrlistbulk_entry(
         ctime_secs,
         uid,
         file_id,
+        nlink,
         dir_entry_count,
         is_mountpoint,
         alloc_size,
@@ -2131,6 +2402,7 @@ pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirSta
         newest_mtime_secs: root_meta.mtime(),
         ..Default::default()
     };
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
     let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(path.to_path_buf(), true)];
     while let Some((cur, is_top)) = stack.pop() {
@@ -2176,6 +2448,15 @@ pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirSta
             if ft.is_dir() {
                 stack.push((ep, false));
             } else if ft.is_file() {
+                if meta.nlink() > 1 {
+                    let key = (meta.dev(), meta.ino());
+                    if seen_hardlinks.contains(&key) {
+                        continue;
+                    }
+                    if seen_hardlinks.len() < MAX_TRACKED_HARDLINKS {
+                        seen_hardlinks.insert(key);
+                    }
+                }
                 let allocated = meta.blocks().saturating_mul(512);
                 let bytes = if allocated > 0 && allocated < meta.len() {
                     allocated
@@ -2196,6 +2477,9 @@ struct EntryMetaSnap {
     mtime: i64,
     bytes: u64,
     is_file: bool,
+    dev: u64,
+    ino: u64,
+    nlink: u64,
 }
 
 fn file_logical_or_sparse_bytes(meta: &std::fs::Metadata) -> u64 {
@@ -2220,30 +2504,43 @@ fn measure_single_file(path: &Path, meta: &std::fs::Metadata) -> DirStats {
     }
 }
 
+/// Return `(bytes, ino, nlink)` for a regular file entry returned by `getattrlistbulk(2)`,
+/// falling back to `symlink_metadata` only on mounts that omit file size, link count, or inode.
 #[cfg(target_os = "macos")]
-fn fast_entry_file_bytes(dir: &Path, entry: &FastDirEntry, expected_dev: u64) -> Option<u64> {
-    match (entry.data_length, entry.alloc_size) {
+fn fast_entry_file_info(
+    dir: &Path,
+    entry: &FastDirEntry,
+    expected_dev: u64,
+) -> Option<(u64, u64, u64)> {
+    let bytes = match (entry.data_length, entry.alloc_size) {
         (Some(data_len), Some(alloc)) => Some(if alloc > 0 && alloc < data_len {
             alloc
         } else {
             data_len
         }),
         (Some(data_len), None) => Some(data_len),
-        (None, _) => {
-            let cp = dir.join(&entry.name);
-            let m = std::fs::symlink_metadata(&cp).ok()?;
-            if m.file_type().is_symlink() || m.dev() != expected_dev {
-                return None;
-            }
-            Some(file_logical_or_sparse_bytes(&m))
+        (None, _) => None,
+    };
+    if let (Some(bytes), Some(nlink)) = (bytes, entry.nlink) {
+        if nlink <= 1 {
+            return Some((bytes, entry.file_id, nlink as u64));
+        }
+        if entry.file_id != 0 {
+            return Some((bytes, entry.file_id, nlink as u64));
         }
     }
+    let cp = dir.join(&entry.name);
+    let m = std::fs::symlink_metadata(&cp).ok()?;
+    if m.file_type().is_symlink() || m.dev() != expected_dev {
+        return None;
+    }
+    Some((file_logical_or_sparse_bytes(&m), m.ino(), m.nlink()))
 }
 
 /// Fast recursive parallel directory measurement on macOS using `getattrlistbulk(2)`.
 ///
 /// Eliminates per-file `lstat(2)` calls and skips empty directories (`ATTR_DIR_ENTRYCOUNT == 0`)
-/// with zero `open()`/`readdir()` syscalls while preserving exact `DirStats` semantics.
+/// with zero `open()`/`readdir()` syscalls while preserving exact hardlink-deduplicated `DirStats`.
 /// Uses Rayon work-stealing `par_iter` (deadlock-free even when nested inside Rayon workers)
 /// and switches to an iterative heap stack at depth >= 64 to prevent stack overflow.
 #[cfg(target_os = "macos")]
@@ -2252,8 +2549,10 @@ fn measure_directory_macos_bulk(
     expected_dev: u64,
     root_mtime: i64,
     allow_parallel: bool,
-) -> std::io::Result<DirStats> {
+    collect_records: bool,
+) -> std::io::Result<MeasuredDir> {
     let root_entries = fast_list_dir_entries(path)?;
+    let dedup = HardlinkDedup::new(collect_records);
     let mut stats = DirStats {
         newest_mtime_secs: root_mtime,
         ..Default::default()
@@ -2286,10 +2585,14 @@ fn measure_directory_macos_bulk(
 
         match entry.file_type {
             FastFileType::File => {
-                if let Some(bytes) = fast_entry_file_bytes(path, &entry, expected_dev) {
+                if let Some((bytes, ino, nlink)) = fast_entry_file_info(path, &entry, expected_dev)
+                {
+                    let ext = normalized_extension(Path::new(&entry.name));
+                    if nlink > 1 && !dedup.claim(expected_dev, ino, bytes, &ext) {
+                        continue;
+                    }
                     stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                     stats.file_count = stats.file_count.saturating_add(1);
-                    let ext = normalized_extension(Path::new(&entry.name));
                     let e = stats.extension_bytes.entry(ext).or_insert(0);
                     *e = e.saturating_add(bytes);
                 }
@@ -2310,11 +2613,16 @@ fn measure_directory_macos_bulk(
     }
 
     if !subdirs.is_empty() {
-        let child_stats = walk_macos_subdirs(&subdirs, expected_dev, 1, allow_parallel);
+        let child_stats = walk_macos_subdirs(&subdirs, expected_dev, 1, allow_parallel, &dedup);
         stats.merge_child(&child_stats);
     }
 
-    Ok(stats)
+    let (has_hardlinks, hardlinks) = dedup.into_parts();
+    Ok(MeasuredDir {
+        stats,
+        has_hardlinks,
+        hardlinks,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -2323,10 +2631,11 @@ fn walk_macos_subdirs(
     expected_dev: u64,
     depth: usize,
     allow_parallel: bool,
+    dedup: &HardlinkDedup,
 ) -> DirStats {
     if allow_parallel && dirs.len() > 1 && depth < 64 {
         dirs.par_iter()
-            .map(|dir| walk_macos_single_dir(dir, expected_dev, depth, allow_parallel))
+            .map(|dir| walk_macos_single_dir(dir, expected_dev, depth, allow_parallel, dedup))
             .reduce(
                 || DirStats {
                     newest_mtime_secs: i64::MIN,
@@ -2343,7 +2652,7 @@ fn walk_macos_subdirs(
             ..Default::default()
         };
         for dir in dirs {
-            let item = walk_macos_single_dir(dir, expected_dev, depth, allow_parallel);
+            let item = walk_macos_single_dir(dir, expected_dev, depth, allow_parallel, dedup);
             acc.merge_child(&item);
         }
         acc
@@ -2356,6 +2665,7 @@ fn walk_macos_single_dir(
     expected_dev: u64,
     depth: usize,
     allow_parallel: bool,
+    dedup: &HardlinkDedup,
 ) -> DirStats {
     let mut stats = DirStats {
         newest_mtime_secs: i64::MIN,
@@ -2388,10 +2698,15 @@ fn walk_macos_single_dir(
                 }
                 match entry.file_type {
                     FastFileType::File => {
-                        if let Some(bytes) = fast_entry_file_bytes(&cur, &entry, expected_dev) {
+                        if let Some((bytes, ino, nlink)) =
+                            fast_entry_file_info(&cur, &entry, expected_dev)
+                        {
+                            let ext = normalized_extension(Path::new(&entry.name));
+                            if nlink > 1 && !dedup.claim(expected_dev, ino, bytes, &ext) {
+                                continue;
+                            }
                             stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                             stats.file_count = stats.file_count.saturating_add(1);
-                            let ext = normalized_extension(Path::new(&entry.name));
                             let e = stats.extension_bytes.entry(ext).or_insert(0);
                             *e = e.saturating_add(bytes);
                         }
@@ -2432,10 +2747,15 @@ fn walk_macos_single_dir(
         }
         match entry.file_type {
             FastFileType::File => {
-                if let Some(bytes) = fast_entry_file_bytes(dir, &entry, expected_dev) {
+                if let Some((bytes, ino, nlink)) =
+                    fast_entry_file_info(dir, &entry, expected_dev)
+                {
+                    let ext = normalized_extension(Path::new(&entry.name));
+                    if nlink > 1 && !dedup.claim(expected_dev, ino, bytes, &ext) {
+                        continue;
+                    }
                     stats.total_bytes = stats.total_bytes.saturating_add(bytes);
                     stats.file_count = stats.file_count.saturating_add(1);
-                    let ext = normalized_extension(Path::new(&entry.name));
                     let e = stats.extension_bytes.entry(ext).or_insert(0);
                     *e = e.saturating_add(bytes);
                 }
@@ -2450,7 +2770,8 @@ fn walk_macos_single_dir(
     }
 
     if !subdirs.is_empty() {
-        let sub_stats = walk_macos_subdirs(&subdirs, expected_dev, depth + 1, allow_parallel);
+        let sub_stats =
+            walk_macos_subdirs(&subdirs, expected_dev, depth + 1, allow_parallel, dedup);
         stats.merge_child(&sub_stats);
     }
 
@@ -2491,7 +2812,25 @@ pub fn measure_directory_jwalk(path: &Path, expected_dev: u64) -> Result<DirStat
     if root_meta.is_file() {
         return Ok(measure_single_file(path, &root_meta));
     }
-    measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism)
+    Ok(measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism, false)?.stats)
+}
+
+fn measure_directory_measured(
+    path: &Path,
+    expected_dev: u64,
+    collect_records: bool,
+) -> Result<MeasuredDir> {
+    if macos_tcc_skip_path(path) {
+        return Ok(MeasuredDir::default());
+    }
+    let parallelism = if jwalk::rayon::current_thread_index().is_some() {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonDefaultPool {
+            busy_timeout: std::time::Duration::from_secs(10),
+        }
+    };
+    measure_directory_with_parallelism_inner(path, expected_dev, parallelism, collect_records)
 }
 
 fn measure_directory_with_parallelism(
@@ -2499,6 +2838,18 @@ fn measure_directory_with_parallelism(
     expected_dev: u64,
     parallelism: jwalk::Parallelism,
 ) -> Result<DirStats> {
+    Ok(
+        measure_directory_with_parallelism_inner(path, expected_dev, parallelism, false)?
+            .stats,
+    )
+}
+
+fn measure_directory_with_parallelism_inner(
+    path: &Path,
+    expected_dev: u64,
+    parallelism: jwalk::Parallelism,
+    collect_records: bool,
+) -> Result<MeasuredDir> {
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
         path: path.to_path_buf(),
         source,
@@ -2519,19 +2870,39 @@ fn measure_directory_with_parallelism(
     }
 
     if root_meta.is_file() {
-        return Ok(measure_single_file(path, &root_meta));
+        let stats = measure_single_file(path, &root_meta);
+        let has_hardlinks = root_meta.nlink() > 1;
+        let hardlinks = if has_hardlinks && collect_records {
+            vec![HardlinkRecord {
+                dev: root_meta.dev(),
+                ino: root_meta.ino(),
+                bytes: stats.total_bytes,
+                ext: normalized_extension(path),
+            }]
+        } else {
+            Vec::new()
+        };
+        return Ok(MeasuredDir {
+            stats,
+            has_hardlinks,
+            hardlinks,
+        });
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(stats) =
-            measure_directory_macos_bulk(path, expected_dev, root_meta.mtime(), true)
-        {
-            return Ok(stats);
+        if let Ok(measured) = measure_directory_macos_bulk(
+            path,
+            expected_dev,
+            root_meta.mtime(),
+            true,
+            collect_records,
+        ) {
+            return Ok(measured);
         }
     }
 
-    measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism)
+    measure_directory_jwalk_inner(path, expected_dev, &root_meta, parallelism, collect_records)
 }
 
 fn measure_directory_jwalk_inner(
@@ -2539,11 +2910,15 @@ fn measure_directory_jwalk_inner(
     expected_dev: u64,
     root_meta: &std::fs::Metadata,
     parallelism: jwalk::Parallelism,
-) -> Result<DirStats> {
+    collect_records: bool,
+) -> Result<MeasuredDir> {
     let mut stats = DirStats {
         newest_mtime_secs: root_meta.mtime(),
         ..Default::default()
     };
+    let mut has_hardlinks = false;
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut hardlinks: Vec<HardlinkRecord> = Vec::new();
 
     // Detect immediate marker files at candidate top level.
     for marker in DIR_MARKERS {
@@ -2584,6 +2959,9 @@ fn measure_directory_jwalk_inner(
                         mtime: m.mtime(),
                         bytes,
                         is_file,
+                        dev: m.dev(),
+                        ino: m.ino(),
+                        nlink: m.nlink(),
                     });
                     true
                 }
@@ -2601,14 +2979,39 @@ fn measure_directory_jwalk_inner(
             stats.newest_mtime_secs = snap.mtime;
         }
         if snap.is_file {
+            let ext = if snap.nlink > 1 {
+                has_hardlinks = true;
+                let key = (snap.dev, snap.ino);
+                if seen_hardlinks.contains(&key) {
+                    continue;
+                }
+                let ext = normalized_extension(&entry.path());
+                if seen_hardlinks.len() < MAX_TRACKED_HARDLINKS {
+                    seen_hardlinks.insert(key);
+                    if collect_records {
+                        hardlinks.push(HardlinkRecord {
+                            dev: snap.dev,
+                            ino: snap.ino,
+                            bytes: snap.bytes,
+                            ext: ext.clone(),
+                        });
+                    }
+                }
+                ext
+            } else {
+                normalized_extension(&entry.path())
+            };
             stats.total_bytes = stats.total_bytes.saturating_add(snap.bytes);
             stats.file_count = stats.file_count.saturating_add(1);
-            let ext = normalized_extension(&entry.path());
             *stats.extension_bytes.entry(ext).or_insert(0) += snap.bytes;
         }
     }
 
-    Ok(stats)
+    Ok(MeasuredDir {
+        stats,
+        has_hardlinks,
+        hardlinks,
+    })
 }
 
 fn normalized_extension(path: &Path) -> String {
@@ -3106,6 +3509,7 @@ mod tests {
                     dev: 1,
                     top_mtime: cached_at,
                     top_ctime: cached_at,
+                    has_hardlinks: false,
                     stats: DirStats {
                         total_bytes: 4096,
                         file_count: 1,
@@ -3174,6 +3578,7 @@ mod tests {
                     dev: 42,
                     top_mtime: base_ts - 500,
                     top_ctime: base_ts - 500,
+                    has_hardlinks: false,
                     stats: DirStats {
                         total_bytes: 987_654,
                         file_count: 77,
@@ -3382,5 +3787,264 @@ mod tests {
                 p
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fast_list_dir_entries_nlink_and_sizes_match_symlink_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("nlink_test");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let single = root.join("single.bin");
+        let linked_a = root.join("linked_a.bin");
+        let linked_b = root.join("linked_b.bin");
+        std::fs::write(&single, vec![1u8; 8192]).unwrap();
+        std::fs::write(&linked_a, vec![2u8; 16384]).unwrap();
+        std::fs::hard_link(&linked_a, &linked_b).unwrap();
+
+        let entries = fast_list_dir_entries(&root).unwrap();
+        assert_eq!(entries.len(), 3);
+        for fe in entries {
+            let meta = std::fs::symlink_metadata(root.join(&fe.name)).unwrap();
+            assert_eq!(
+                fe.nlink,
+                Some(meta.nlink() as u32),
+                "ATTR_FILE_LINKCOUNT mismatch for {}",
+                fe.name
+            );
+            assert_eq!(
+                fe.file_id,
+                meta.ino(),
+                "ATTR_CMN_FILEID mismatch for {}",
+                fe.name
+            );
+            assert_eq!(
+                fe.data_length,
+                Some(meta.len()),
+                "ATTR_FILE_DATALENGTH mismatch for {} (check XNU bit ordering!)",
+                fe.name
+            );
+            assert!(
+                fe.alloc_size.is_some_and(|a| a > 0),
+                "ATTR_FILE_ALLOCSIZE missing for {}",
+                fe.name
+            );
+        }
+    }
+
+    #[test]
+    fn hardlink_deduplication_flat_cross_sibling_and_cached_with_schema_v2() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+
+        // 1. Flat directory with 3 hardlinks to the same 64 KiB file (including different ext).
+        let flat = tmp.path().join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let payload_len = 64 * 1024usize;
+        std::fs::write(flat.join("orig.bin"), vec![0xAB; payload_len]).unwrap();
+        std::fs::hard_link(flat.join("orig.bin"), flat.join("copy1.bin")).unwrap();
+        std::fs::hard_link(flat.join("orig.bin"), flat.join("copy2.bak")).unwrap();
+
+        let dev = std::fs::symlink_metadata(&flat).unwrap().dev();
+        let expected_flat_bytes =
+            file_logical_or_sparse_bytes(&std::fs::symlink_metadata(flat.join("orig.bin")).unwrap());
+
+        let m_flat = measure_directory(&flat, dev).unwrap();
+        let j_flat = measure_directory_jwalk(&flat, dev).unwrap();
+        let s_flat = measure_directory_serial(&flat, dev).unwrap();
+        assert_eq!(m_flat.total_bytes, expected_flat_bytes);
+        assert_eq!(j_flat.total_bytes, expected_flat_bytes);
+        assert_eq!(s_flat.total_bytes, expected_flat_bytes);
+        assert_eq!(m_flat.file_count, 1);
+        assert_eq!(j_flat.file_count, 1);
+        assert_eq!(s_flat.file_count, 1);
+        assert_eq!(
+            m_flat.extension_bytes.values().sum::<u64>(),
+            expected_flat_bytes
+        );
+        assert_eq!(
+            j_flat.extension_bytes.values().sum::<u64>(),
+            expected_flat_bytes
+        );
+
+        // 2. Cross-sibling hardlinks under `parent/{dir_a,dir_b}` + normal non-hardlinked `dir_plain`.
+        // Make each child >= CHILD_CACHE_MIN_FILES (32) or >= 1 MiB so child caching applies!
+        let parent = tmp.path().join("trash_sim");
+        let dir_a = parent.join("nightly_a");
+        let dir_b = parent.join("nightly_b");
+        let dir_plain = parent.join("plain_dir");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_plain).unwrap();
+
+        let big_size = 128 * 1024usize;
+        std::fs::write(dir_a.join("big.bin"), vec![0xCD; big_size]).unwrap();
+        std::fs::hard_link(dir_a.join("big.bin"), dir_b.join("big.bin")).unwrap();
+
+        // Add 35 unique 1 KiB files in each child so every child exceeds CHILD_CACHE_MIN_FILES.
+        for i in 0..35usize {
+            std::fs::write(dir_a.join(format!("ua_{:02}.txt", i)), vec![1u8; 1024]).unwrap();
+            std::fs::write(dir_b.join(format!("ub_{:02}.txt", i)), vec![2u8; 1024]).unwrap();
+            std::fs::write(dir_plain.join(format!("up_{:02}.txt", i)), vec![3u8; 1024]).unwrap();
+        }
+
+        let big_bytes =
+            file_logical_or_sparse_bytes(&std::fs::symlink_metadata(dir_a.join("big.bin")).unwrap());
+        let unit_bytes = file_logical_or_sparse_bytes(
+            &std::fs::symlink_metadata(dir_a.join("ua_00.txt")).unwrap(),
+        );
+        let expected_parent_bytes = big_bytes + (35 * 3) as u64 * unit_bytes;
+        let expected_parent_files = 1 + 35 * 3;
+
+        let now_ts = Utc::now().timestamp();
+        let cold_ts = now_ts - 10 * 86_400;
+        set_tree_mtime(&parent, cold_ts);
+
+        // Verify uncached measurers report exact 1x (NOT 2x!).
+        let m_parent = measure_directory(&parent, dev).unwrap();
+        let j_parent = measure_directory_jwalk(&parent, dev).unwrap();
+        let s_parent = measure_directory_serial(&parent, dev).unwrap();
+        assert_eq!(m_parent.total_bytes, expected_parent_bytes);
+        assert_eq!(j_parent.total_bytes, expected_parent_bytes);
+        assert_eq!(s_parent.total_bytes, expected_parent_bytes);
+        assert_eq!(m_parent.file_count, expected_parent_files);
+        assert_eq!(j_parent.file_count, expected_parent_files);
+        assert_eq!(s_parent.file_count, expected_parent_files);
+        assert_eq!(
+            m_parent.extension_bytes.values().sum::<u64>(),
+            expected_parent_bytes
+        );
+
+        // Verify schema v2 one-time migration clears stale pre-v2 `dir_sizes` rows!
+        {
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let conn = Connection::open(state_dir.join("dir_cache.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dir_sizes (
+                     path TEXT PRIMARY KEY,
+                     dev INTEGER NOT NULL,
+                     top_mtime INTEGER NOT NULL,
+                     top_ctime INTEGER NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     newest_mtime INTEGER NOT NULL,
+                     cached_at INTEGER NOT NULL,
+                     markers_json TEXT NOT NULL DEFAULT '[]',
+                     ext_json TEXT NOT NULL DEFAULT '{}'
+                 );
+                 INSERT INTO dir_sizes VALUES (
+                     '/stale/v1/row', 1, 100, 100, 999999, 10, 100, 100, '[]', '{}'
+                 );",
+            )
+            .unwrap();
+        }
+        let cache = DirSizeCache::open(&state_dir).unwrap();
+        assert!(
+            cache.lookup("/stale/v1/row").is_none(),
+            "schema v2 migration must clear stale pre-v2 dir_sizes rows"
+        );
+        assert_eq!(
+            cache
+                .get_fs_bookmark(DIR_CACHE_SCHEMA_KEY)
+                .map(|b| b.cursor),
+            Some(DIR_CACHE_SCHEMA_VERSION)
+        );
+
+        // Prime `dir_a` directly at depth 0 first (so `dir_a` is already cached with `has_hardlinks = true`).
+        let a_only = measure_directory_cached_with_delta(
+            Some(&cache),
+            &dir_a,
+            dev,
+            now_ts,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            None,
+        )
+        .unwrap();
+        assert_eq!(a_only.total_bytes, big_bytes + 35 * unit_bytes);
+        assert!(cache.lookup(&dir_a).unwrap().has_hardlinks);
+
+        // Now measure `parent` via `measure_directory_cached_with_delta` (must NOT double-count `big.bin`!).
+        let c1 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &parent,
+            dev,
+            now_ts,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c1.total_bytes, expected_parent_bytes);
+        assert_eq!(c1.file_count, expected_parent_files);
+        assert_eq!(c1.extension_bytes.values().sum::<u64>(), expected_parent_bytes);
+        assert!(cache.lookup(&parent).unwrap().has_hardlinks);
+        assert!(cache.lookup(&dir_b).unwrap().has_hardlinks);
+        assert!(!cache.lookup(&dir_plain).unwrap().has_hardlinks);
+
+        // Depth-0 hit on clean delta serves exact 1x deduplicated size in O(1)!
+        let clean_delta = fsevents::FsChangeDelta {
+            available: true,
+            source: "test:clean".into(),
+            ..Default::default()
+        };
+        let hits_before = cache.stats().0;
+        let c2 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &parent,
+            dev,
+            now_ts + 10,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&clean_delta),
+        )
+        .unwrap();
+        assert_eq!(cache.stats().0, hits_before + 1);
+        assert_eq!(c2.total_bytes, expected_parent_bytes);
+
+        // Add a 3rd hardlinked sibling `dir_c/big.bin` AND test the `cp -al` Day-1 -> Day-2 case:
+        // hardlink a file from previously non-hardlinked cached `dir_plain/up_00.txt` into `dir_c`
+        // WITHOUT modifying `dir_plain`'s directory mtime/ctime! Both `big.bin` (3 links) and
+        // `up_00.txt` (2 links) must deduplicate to EXACTLY 1x!
+        let dir_c = parent.join("nightly_c");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        std::fs::hard_link(dir_a.join("big.bin"), dir_c.join("big.bin")).unwrap();
+        std::fs::hard_link(dir_plain.join("up_00.txt"), dir_c.join("up_00_linked.txt")).unwrap();
+        std::fs::write(dir_c.join("uc_00.txt"), vec![4u8; 1024]).unwrap();
+
+        let mut dirty_delta = fsevents::FsChangeDelta {
+            available: true,
+            source: "test:dirty_c".into(),
+            ..Default::default()
+        };
+        dirty_delta.record_dirty_dir(&dir_c);
+        let c3 = measure_directory_cached_with_delta(
+            Some(&cache),
+            &parent,
+            dev,
+            now_ts + 20,
+            DEFAULT_DIR_CACHE_COLD_IDLE_SECS,
+            DEFAULT_DIR_CACHE_TTL_SECS,
+            Some(&dirty_delta),
+        )
+        .unwrap();
+        assert_eq!(c3.total_bytes, expected_parent_bytes + unit_bytes);
+        assert_eq!(c3.file_count, expected_parent_files + 1);
+        assert_eq!(
+            c3.extension_bytes.values().sum::<u64>(),
+            expected_parent_bytes + unit_bytes
+        );
+        // `dir_plain` is now marked `has_hardlinks = true` after the cp -al re-measurement!
+        assert!(cache.lookup(&dir_plain).unwrap().has_hardlinks);
+
+        // Flush and reopen: v2 schema is already 2, so cached rows survive reopen!
+        cache.flush();
+        let reopened = DirSizeCache::open(&state_dir).unwrap();
+        let persisted_parent = reopened
+            .lookup(&parent)
+            .expect("v2 dir_sizes rows must survive subsequent reopen");
+        assert_eq!(persisted_parent.size_bytes, expected_parent_bytes + unit_bytes);
+        assert!(persisted_parent.has_hardlinks);
     }
 }

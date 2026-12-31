@@ -14,6 +14,7 @@ use wsgc::planner::explain;
 use wsgc::provenance;
 use wsgc::reclaim;
 use wsgc::telemetry;
+use wsgc::triage;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +55,20 @@ enum Commands {
     },
     /// Run top-down unmanaged bloat radar across configured watch zones (read-only)
     Radar {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rank all multi-GB auto-eligible and report-only storage opportunities (deduplicated)
+    Triage {
+        /// Minimum item size in GiB to include in the triage table (default 5 GiB)
+        #[arg(long, default_value_t = 5)]
+        min_gib: u64,
+        /// Maximum number of triage items to display
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Interactively pin keepers with `.wsgc-keep` (never deletes files)
+        #[arg(long)]
+        interactive: bool,
         #[arg(long)]
         json: bool,
     },
@@ -363,6 +378,33 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                         println!("{}", serde_json::to_string_pretty(&plan.radar)?);
                     } else {
                         print!("{}", explain::render_radar_summary(&plan.radar));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Commands::Triage {
+                    min_gib,
+                    limit,
+                    interactive,
+                    json,
+                } => {
+                    let (plan, timings) =
+                        planner::build_plan_with_profile_and_timings(&policy, ScanProfile::Full)?;
+                    if show_timings {
+                        eprint!("{}", timings.render_stderr());
+                    }
+                    let min_bytes = min_gib.saturating_mul(1024 * 1024 * 1024);
+                    let report = triage::build_triage_report(&plan, min_bytes);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!("{}", triage::render_triage_summary(&report, Some(limit)));
+                        if interactive {
+                            let pinned = triage::run_interactive_triage(&policy, &report, limit)?;
+                            println!(
+                                "\nInteractive triage complete: pinned {} path(s).",
+                                pinned
+                            );
+                        }
                     }
                     Ok(ExitCode::SUCCESS)
                 }

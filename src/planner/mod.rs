@@ -958,8 +958,181 @@ fn scan_root(
         }
     }
 
+    // 0. Declarative `ArtifactClass::ExperimentRuns` (root-level retention of direct child runs).
+    // Preserves the newest `keep_last` runs completely untouched (allowing normal inner build_cache
+    // scanning inside kept runs), while emitting `ExperimentRuns` candidates for older runs and
+    // suppressing duplicate `UnknownLarge` / overlapping inner `BuildCache` candidates for them.
+    let mut captured_experiment_dirs: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    let mut experiment_candidates: Vec<Candidate> = Vec::new();
+    if let Some(exp_cp) = rcfg.classes.get(&ArtifactClass::ExperimentRuns)
+        && exp_cp.enabled
+    {
+        let host_protect_globs = {
+            let mut builder = globset::GlobSetBuilder::new();
+            for pat in &rcfg.protect {
+                if let Ok(g) = globset::Glob::new(pat) {
+                    builder.add(g);
+                }
+            }
+            builder.build().ok()
+        };
+        let pattern_globs = if exp_cp.patterns.is_empty() {
+            None
+        } else {
+            let mut builder = globset::GlobSetBuilder::new();
+            for pat in &exp_cp.patterns {
+                if let Ok(g) = globset::Glob::new(pat) {
+                    builder.add(g);
+                }
+            }
+            builder.build().ok()
+        };
+
+        let mut matched_dirs: Vec<(PathBuf, String)> = Vec::new();
+        if let Ok(exp_entries) = std::fs::read_dir(&rcfg.path) {
+            for entry in exp_entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == policy.quarantine.dir_name || is_hard_denied_path(&p) {
+                    continue;
+                }
+                if !rcfg.opt_in_subdirs.is_empty()
+                    && !rcfg.opt_in_subdirs.iter().any(|o| o == &name)
+                {
+                    continue;
+                }
+                if host_protect_globs
+                    .as_ref()
+                    .is_some_and(|g| g.is_match(&name))
+                {
+                    continue;
+                }
+                if !exp_cp.patterns.is_empty() {
+                    let Some(ref pg) = pattern_globs else {
+                        continue;
+                    };
+                    if !pg.is_match(&name) {
+                        continue;
+                    }
+                }
+                if rcfg.allow_project_config
+                    && let Ok(Some(proj_cfg)) = ProjectConfig::load_optional(&p)
+                    && let Ok(eff) =
+                        ProjectConfig::tighten(Some(&proj_cfg), &rcfg.protect, &rcfg.classes)
+                    && eff.protect_globs.is_match(&name)
+                {
+                    continue;
+                }
+                matched_dirs.push((p, name));
+            }
+        }
+
+        let measure_one = |(p, name): (PathBuf, String)| -> Option<(PathBuf, String, DirStats)> {
+            let stats = measure_directory_cached_with_delta(
+                dir_cache,
+                &p,
+                expected_dev,
+                now.timestamp(),
+                CACHE_DIR_STABLE_SECS,
+                DEFAULT_DIR_CACHE_TTL_SECS,
+                delta,
+            )
+            .ok()?;
+            Some((p, name, stats))
+        };
+        let mut measured_runs: Vec<(PathBuf, String, DirStats)> = if matched_dirs.len() > 1 {
+            matched_dirs.into_par_iter().filter_map(measure_one).collect()
+        } else {
+            matched_dirs.into_iter().filter_map(measure_one).collect()
+        };
+
+        // Sort newest first (`newest_mtime_secs` DESC), tie-breaking deterministically by path ASC.
+        measured_runs.sort_by(|a, b| {
+            b.2.newest_mtime_secs
+                .cmp(&a.2.newest_mtime_secs)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let older_runs: Vec<(PathBuf, String, DirStats)> =
+            measured_runs.into_iter().skip(exp_cp.keep_last).collect();
+
+        let req_idle = exp_cp.idle_hours.max(queue_min_idle);
+        // Defense-in-depth clamp: ExperimentRuns can NEVER use direct Delete.
+        let clamped_action = match exp_cp.action {
+            ClassAction::Delete => ClassAction::Quarantine,
+            other => other,
+        };
+
+        let eval_run =
+            |(run_path, _dir_name, stats): (PathBuf, String, DirStats)| -> Option<Candidate> {
+                let mut extra_verdicts = Vec::new();
+                if let Some(marker) = find_pin_marker_name(&run_path, &exp_cp.pin_markers) {
+                    extra_verdicts.push(DetectorVerdict {
+                        detector: "pin_marker".into(),
+                        state: ActivityState::Active,
+                        reason: format!("pinned by {} marker in {}", marker, run_path.display()),
+                    });
+                }
+                extra_verdicts.extend(experiment_run_git_verdicts(&run_path, expected_dev));
+
+                evaluate_candidate(
+                    root_name,
+                    &rcfg.volume,
+                    &rcfg.path,
+                    &run_path,
+                    &run_path,
+                    ArtifactClass::ExperimentRuns,
+                    expected_dev,
+                    now,
+                    req_idle,
+                    clamped_action,
+                    true,
+                    false,
+                    rcfg.require_lease || exp_cp.require_lease_done,
+                    exp_cp.require_collected,
+                    t3_snap,
+                    proc_snap,
+                    lease_store,
+                    ext_queues,
+                    dir_cache,
+                    delta,
+                    Some(stats),
+                    None,
+                    &extra_verdicts,
+                )
+                .ok()
+                .flatten()
+            };
+
+        let evaluated: Vec<Candidate> = if older_runs.len() > 1 {
+            older_runs.into_par_iter().filter_map(eval_run).collect()
+        } else {
+            older_runs.into_iter().filter_map(eval_run).collect()
+        };
+
+        for cand in evaluated {
+            captured_experiment_dirs.insert(cand.path.clone());
+            experiment_candidates.push(cand);
+        }
+    }
+
     let scan_one = |(proj_dir, dir_name): &(PathBuf, String)| -> Result<Vec<Candidate>> {
         let mut out = Vec::new();
+        if !captured_experiment_dirs.is_empty()
+            && (captured_experiment_dirs.contains(proj_dir)
+                || captured_experiment_dirs
+                    .iter()
+                    .any(|exp| proj_dir.starts_with(exp)))
+        {
+            return Ok(out);
+        }
         if dir_name == &policy.quarantine.dir_name || is_hard_denied_path(proj_dir) {
             return Ok(out);
         }
@@ -1111,6 +1284,7 @@ fn scan_root(
                 delta,
                 None,
                 None,
+                &[],
             ) {
                 out.push(cand);
             }
@@ -1269,6 +1443,7 @@ fn scan_root(
                             delta,
                             None,
                             None,
+                            &[],
                         ) {
                             wt_cache_bytes =
                                 wt_cache_bytes.saturating_add(cand.stats.total_bytes);
@@ -1357,6 +1532,7 @@ fn scan_root(
                                     delta,
                                     Some(wt_stats),
                                     None,
+                                    &[],
                                 ) {
                                     // Subtract already-emitted inner caches so totals are strictly additive.
                                     cand.stats.total_bytes = residual;
@@ -1517,6 +1693,7 @@ fn scan_root(
                     delta,
                     None,
                     None,
+                    &[],
                 ) {
                     out.push(cand);
                 }
@@ -1553,6 +1730,7 @@ fn scan_root(
                 delta,
                 None,
                 None,
+                &[],
             ) {
                 out.push(cand);
             }
@@ -1872,7 +2050,9 @@ fn scan_root(
             .collect::<Result<Vec<_>>>()?
     };
 
-    Ok(per_dir.into_iter().flatten().collect())
+    let mut all_cands = experiment_candidates;
+    all_cands.extend(per_dir.into_iter().flatten());
+    Ok(all_cands)
 }
 
 fn append_keep_pin_reason_if_present(
@@ -2009,6 +2189,7 @@ fn evaluate_cargo_intermediates_surgical(
             delta,
             None,
             Some(MIN_CARGO_INTERMEDIATE_BYTES),
+            &[],
         ) {
             let name = sub_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if matches!(name, "deps" | "build")
@@ -2055,6 +2236,7 @@ fn evaluate_cargo_intermediates_surgical(
             delta,
             None,
             min_bytes,
+            &[],
         ) {
             out.push(cand);
         }
@@ -2087,6 +2269,7 @@ fn evaluate_candidate(
     delta: Option<&FsChangeDelta>,
     precomputed_stats: Option<DirStats>,
     min_bytes: Option<u64>,
+    extra_verdicts: &[DetectorVerdict],
 ) -> Result<Option<Candidate>> {
     let identity = FileIdentity::capture(target_path)?;
 
@@ -2194,9 +2377,10 @@ fn evaluate_candidate(
             }
         };
         verdicts.push(git_verdict);
-    } else {
+    } else if class != ArtifactClass::ExperimentRuns {
         verdicts.push(git::verdict_for_cache_dehydration(parent_project));
     }
+    verdicts.extend_from_slice(extra_verdicts);
 
     let mut block_reasons = Vec::new();
     if !class_enabled {
@@ -3238,10 +3422,62 @@ fn find_declared_sim_outputs(
 }
 
 fn has_pin_marker(dir: &Path, markers: &[String]) -> bool {
+    find_pin_marker_name(dir, markers).is_some()
+}
+
+fn find_pin_marker_name<'a>(dir: &Path, markers: &'a [String]) -> Option<&'a str> {
     if dir.join(".keep").exists() {
-        return true;
+        return Some(".keep");
     }
-    markers.iter().any(|m| dir.join(m).exists())
+    markers
+        .iter()
+        .map(|s| s.as_str())
+        .find(|m| dir.join(m).exists())
+}
+
+/// Extra git safety gate for `ArtifactClass::ExperimentRuns`: if the run directory itself
+/// OR an immediate non-symlink child named `repo/` contains `.git`, inspect via
+/// `git::inspect_git_worktree` and emit an `ActivityState::Active` veto whenever uncommitted
+/// changes, unrecognized ignored files, stashes, locks/in-progress ops, or unpushed commits exist.
+fn experiment_run_git_verdicts(run_dir: &Path, expected_dev: u64) -> Vec<DetectorVerdict> {
+    let mut out = Vec::new();
+    let mut check_dirs: Vec<(&str, PathBuf)> = Vec::new();
+
+    let root_dot_git = run_dir.join(".git");
+    if root_dot_git.exists() || std::fs::symlink_metadata(&root_dot_git).is_ok() {
+        check_dirs.push(("run dir", run_dir.to_path_buf()));
+    }
+
+    let nested_repo = run_dir.join("repo");
+    if is_same_dev_dir(&nested_repo, expected_dev) {
+        let nested_dot_git = nested_repo.join(".git");
+        if nested_dot_git.exists() || std::fs::symlink_metadata(&nested_dot_git).is_ok() {
+            check_dirs.push(("repo/", nested_repo));
+        }
+    }
+
+    for (label, repo_dir) in check_dirs {
+        let info = git::inspect_git_worktree(&repo_dir);
+        if info.blockers.is_empty() {
+            out.push(DetectorVerdict {
+                detector: "git_safety".into(),
+                state: ActivityState::Idle,
+                reason: format!(
+                    "clean git repo in {} ({}) with HEAD pushed to remote",
+                    label,
+                    info.branch.as_deref().unwrap_or("detached")
+                ),
+            });
+        } else {
+            out.push(DetectorVerdict {
+                detector: "git_safety".into(),
+                state: ActivityState::Active,
+                reason: format!("{}: {}", label, info.blockers.join("; ")),
+            });
+        }
+    }
+
+    out
 }
 
 fn is_same_dev_dir(path: &Path, expected_dev: u64) -> bool {
@@ -4758,5 +4994,408 @@ mod tests {
         drop(f_proto);
 
         assert!(find_held_enclosing_cargo_lock(&proto_deps, &proj).is_none());
+    }
+
+    #[test]
+    fn experiment_runs_enforces_keep_last_idle_keep_pins_git_safety_and_no_double_counting() {
+        use crate::config::{
+            ClassPolicy, Mode, Policy, QuarantineConfig, RootConfig, T3Config, VolumeConfig,
+        };
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Command;
+
+        let set_mtime = |p: &Path, ts: i64| {
+            let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: ts as libc::time_t,
+                    tv_usec: 0,
+                },
+            ];
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), tv.as_ptr()) }, 0);
+        };
+        let set_tree_mtime = |root: &Path, ts: i64| {
+            let mut dirs = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                let Ok(m) = std::fs::symlink_metadata(&cur) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                if m.is_dir() {
+                    dirs.push(cur.clone());
+                    if let Ok(rd) = std::fs::read_dir(&cur) {
+                        for e in rd.flatten() {
+                            stack.push(e.path());
+                        }
+                    }
+                } else {
+                    set_mtime(&cur, ts);
+                }
+            }
+            for d in dirs.into_iter().rev() {
+                set_mtime(&d, ts);
+            }
+        };
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let exp_root = tmp.path().join("cutter-ci");
+        let bare_remote = tmp.path().join("origin.git");
+        std::fs::create_dir_all(&exp_root).unwrap();
+        std::fs::create_dir_all(&bare_remote).unwrap();
+        run_git(&bare_remote, &["init", "--bare"]);
+
+        let now = Utc::now().timestamp();
+
+        // 1. Newest run (keep_last #1, 1h old) with inner SwiftPM `.build` cache:
+        //    MUST be preserved untouched by ExperimentRuns, while inner `.build` is scanned normally!
+        let run_keep_1 = exp_root.join("run-01-newest");
+        let run_keep_1_build = run_keep_1.join(".build");
+        std::fs::create_dir_all(&run_keep_1_build).unwrap();
+        std::fs::write(run_keep_1_build.join("build.db"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(run_keep_1.join("log.txt"), vec![2u8; 16 * 1024]).unwrap();
+        set_tree_mtime(&run_keep_1, now - 3_600);
+
+        // 2. 2nd newest run (keep_last #2, 2h old): preserved completely!
+        let run_keep_2 = exp_root.join("run-02-second");
+        std::fs::create_dir_all(&run_keep_2).unwrap();
+        std::fs::write(run_keep_2.join("out.bin"), vec![3u8; 2 * 1024 * 1024]).unwrap();
+        set_tree_mtime(&run_keep_2, now - 2 * 3_600);
+
+        // 3. 3rd newest run (10h old < 48h idle_hours): emitted as ExperimentRuns, blocked by idle!
+        let run_fresh_blocked = exp_root.join("run-03-fresh");
+        std::fs::create_dir_all(&run_fresh_blocked).unwrap();
+        std::fs::write(run_fresh_blocked.join("data.bin"), vec![4u8; 2 * 1024 * 1024]).unwrap();
+        set_tree_mtime(&run_fresh_blocked, now - 10 * 3_600);
+
+        // 4. Older run pinned by `.wsgc-keep`: vetoed!
+        let run_wsgc_keep = exp_root.join("run-04-wsgc-keep");
+        std::fs::create_dir_all(&run_wsgc_keep).unwrap();
+        std::fs::write(run_wsgc_keep.join("results.bin"), vec![5u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(
+            run_wsgc_keep.join(crate::detectors::keep_marker::KEEP_MARKER_FILENAME),
+            "reason = \"paper benchmark baseline\"\n",
+        )
+        .unwrap();
+        set_tree_mtime(&run_wsgc_keep, now - 10 * 86_400);
+
+        // 5. Older run pinned by `.keep`: vetoed!
+        let run_dot_keep = exp_root.join("run-05-dot-keep");
+        std::fs::create_dir_all(&run_dot_keep).unwrap();
+        std::fs::write(run_dot_keep.join("results.bin"), vec![5u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(run_dot_keep.join(".keep"), b"").unwrap();
+        set_tree_mtime(&run_dot_keep, now - 11 * 86_400);
+
+        // 6. Older run with dirty nested `repo/.git`: vetoed by git_safety!
+        let run_dirty_repo = exp_root.join("run-06-dirty-repo");
+        let nested_repo = run_dirty_repo.join("repo");
+        std::fs::create_dir_all(&nested_repo).unwrap();
+        run_git(&nested_repo, &["init", "-b", "main"]);
+        run_git(&nested_repo, &["config", "user.email", "t@example.com"]);
+        run_git(&nested_repo, &["config", "user.name", "Test"]);
+        run_git(
+            &nested_repo,
+            &["remote", "add", "origin", bare_remote.to_str().unwrap()],
+        );
+        std::fs::write(nested_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&nested_repo, &["add", "."]);
+        run_git(&nested_repo, &["commit", "-m", "init"]);
+        run_git(&nested_repo, &["push", "-u", "origin", "main"]);
+        // Leave an uncommitted untracked file inside `repo/`!
+        std::fs::write(nested_repo.join("uncommitted.txt"), "wip").unwrap();
+        set_tree_mtime(&run_dirty_repo, now - 12 * 86_400);
+
+        // 7. Older run with unpushed commit directly in run dir `.git`: vetoed by git_safety!
+        let run_unpushed_git = exp_root.join("run-07-unpushed-git");
+        std::fs::create_dir_all(&run_unpushed_git).unwrap();
+        run_git(&run_unpushed_git, &["init", "-b", "main"]);
+        run_git(&run_unpushed_git, &["config", "user.email", "t@example.com"]);
+        run_git(&run_unpushed_git, &["config", "user.name", "Test"]);
+        std::fs::write(run_unpushed_git.join("main.rs"), "fn main() {}\n").unwrap();
+        run_git(&run_unpushed_git, &["add", "."]);
+        run_git(&run_unpushed_git, &["commit", "-m", "local only"]);
+        set_tree_mtime(&run_unpushed_git, now - 13 * 86_400);
+
+        // 8. Older idle non-git run containing a >1 MiB payload AND an inner SwiftPM `.build`:
+        //    MUST be ELIGIBLE with Quarantine, and MUST NOT emit duplicate UnknownLarge or BuildCache!
+        let run_eligible = exp_root.join("run-08-old-eligible");
+        let run_eligible_build = run_eligible.join(".build");
+        std::fs::create_dir_all(&run_eligible_build).unwrap();
+        std::fs::write(run_eligible_build.join("build.db"), vec![6u8; 512 * 1024]).unwrap();
+        std::fs::write(run_eligible.join("artifact.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        set_tree_mtime(&run_eligible, now - 14 * 86_400);
+
+        // 9. Older idle run with a clean, pushed nested `repo/.git`: ELIGIBLE with Quarantine!
+        let run_clean_git = exp_root.join("run-09-clean-git");
+        let clean_repo = run_clean_git.join("repo");
+        std::fs::create_dir_all(&clean_repo).unwrap();
+        run_git(&clean_repo, &["init", "-b", "main"]);
+        run_git(&clean_repo, &["config", "user.email", "t@example.com"]);
+        run_git(&clean_repo, &["config", "user.name", "Test"]);
+        run_git(
+            &clean_repo,
+            &["remote", "add", "origin", bare_remote.to_str().unwrap()],
+        );
+        run_git(&clean_repo, &["fetch", "origin"]);
+        run_git(&clean_repo, &["reset", "--hard", "origin/main"]);
+        set_tree_mtime(&run_clean_git, now - 15 * 86_400);
+
+        // 10. Protected run via `rcfg.protect`: completely skipped!
+        let run_protected = exp_root.join("run-10-golden");
+        std::fs::create_dir_all(&run_protected).unwrap();
+        std::fs::write(run_protected.join("golden.bin"), vec![8u8; 2 * 1024 * 1024]).unwrap();
+        set_tree_mtime(&run_protected, now - 20 * 86_400);
+
+        // 11. Non-matching subdir (doesn't match `patterns = ["run-*"]`): NOT ExperimentRuns!
+        let other_dir = exp_root.join("misc-notes");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("notes.bin"), vec![9u8; 2 * 1024 * 1024]).unwrap();
+        set_tree_mtime(&other_dir, now - 20 * 86_400);
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut classes = BTreeMap::new();
+        classes.insert(
+            ArtifactClass::ExperimentRuns,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 48,
+                action: ClassAction::Quarantine,
+                keep_last: 2,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: vec!["run-*".into()],
+                pin_markers: Vec::new(),
+                preserve_release_binaries: false,
+            },
+        );
+        classes.insert(
+            ArtifactClass::BuildCache,
+            ClassPolicy {
+                enabled: true,
+                idle_hours: 48,
+                action: ClassAction::Quarantine,
+                keep_last: 0,
+                require_collected: false,
+                require_lease_done: false,
+                patterns: Vec::new(),
+                pin_markers: Vec::new(),
+                preserve_release_binaries: false,
+            },
+        );
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "ci".into(),
+            RootConfig {
+                volume: "v".into(),
+                path: exp_root.clone(),
+                kind: RootKind::Projects,
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: vec!["run-10-*".into()],
+                opt_in_subdirs: Vec::new(),
+                classes,
+            },
+        );
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Report,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots,
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 1,
+        };
+
+        let plan = build_plan_with_profile(&policy, crate::collectors::ScanProfile::Fast).unwrap();
+
+        let exp_cands: Vec<&Candidate> = plan
+            .candidates
+            .iter()
+            .filter(|c| c.class == ArtifactClass::ExperimentRuns)
+            .collect();
+        let find_exp = |p: &Path| -> &Candidate {
+            exp_cands
+                .iter()
+                .copied()
+                .find(|c| c.path == p)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing ExperimentRuns candidate {}: {:?}",
+                        p.display(),
+                        exp_cands.iter().map(|c| &c.path).collect::<Vec<_>>()
+                    )
+                })
+        };
+
+        // 1 & 2. `keep_last = 2` preserves newest 2 runs untouched as ExperimentRuns,
+        //        while inner `.build` inside `run_keep_1` is STILL scanned as BuildCache!
+        assert!(!exp_cands.iter().any(|c| c.path == run_keep_1));
+        assert!(!exp_cands.iter().any(|c| c.path == run_keep_2));
+        assert!(
+            plan.candidates
+                .iter()
+                .any(|c| c.path == run_keep_1_build && c.class == ArtifactClass::BuildCache),
+            "inner .build inside preserved keep_last run must still be scanned as BuildCache"
+        );
+
+        // 3. Fresh run beyond keep_last -> blocked by idle_hours.
+        let c_fresh = find_exp(&run_fresh_blocked);
+        assert!(!c_fresh.eligible);
+        assert!(c_fresh.block_reasons.iter().any(|r| r.contains("below required 48h")));
+
+        // 4. `.wsgc-keep` vetoes.
+        let c_wsgc_keep = find_exp(&run_wsgc_keep);
+        assert!(!c_wsgc_keep.eligible);
+        assert!(
+            c_wsgc_keep
+                .block_reasons
+                .iter()
+                .any(|r| r.contains(".wsgc-keep") && r.contains("paper benchmark baseline")),
+            "expected .wsgc-keep veto: {:?}",
+            c_wsgc_keep.block_reasons
+        );
+
+        // 5. `.keep` vetoes.
+        let c_dot_keep = find_exp(&run_dot_keep);
+        assert!(!c_dot_keep.eligible);
+        assert!(c_dot_keep.block_reasons.iter().any(|r| r.contains(".keep")));
+
+        // 6. Dirty `repo/.git` vetoes via git_safety.
+        let c_dirty = find_exp(&run_dirty_repo);
+        assert!(!c_dirty.eligible);
+        assert!(
+            c_dirty
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("git_safety") && r.contains("uncommitted")),
+            "expected dirty git veto: {:?}",
+            c_dirty.block_reasons
+        );
+
+        // 7. Unpushed commit in `.git` vetoes via git_safety.
+        let c_unpushed = find_exp(&run_unpushed_git);
+        assert!(!c_unpushed.eligible);
+        assert!(
+            c_unpushed
+                .block_reasons
+                .iter()
+                .any(|r| r.contains("git_safety") && r.contains("unpushed")),
+            "expected unpushed git veto: {:?}",
+            c_unpushed.block_reasons
+        );
+
+        // 8. Older idle non-git run -> ELIGIBLE with Quarantine, ZERO duplicate UnknownLarge or BuildCache!
+        let c_eligible = find_exp(&run_eligible);
+        assert!(
+            c_eligible.eligible,
+            "expected run_eligible to be ELIGIBLE, got blockers: {:?}",
+            c_eligible.block_reasons
+        );
+        assert_eq!(c_eligible.intended_action, ClassAction::Quarantine);
+        let overlapping_for_eligible: Vec<&Candidate> = plan
+            .candidates
+            .iter()
+            .filter(|c| c.path == run_eligible || c.path.starts_with(&run_eligible))
+            .collect();
+        assert_eq!(
+            overlapping_for_eligible.len(),
+            1,
+            "older ExperimentRuns candidate MUST NOT emit duplicate UnknownLarge or inner BuildCache: {:?}",
+            overlapping_for_eligible
+                .iter()
+                .map(|c| (&c.path, c.class))
+                .collect::<Vec<_>>()
+        );
+
+        // 9. Clean, pushed git repo inside older idle run -> ELIGIBLE with Quarantine!
+        let c_clean = find_exp(&run_clean_git);
+        assert!(
+            c_clean.eligible,
+            "expected clean pushed git run to be ELIGIBLE, got blockers: {:?}",
+            c_clean.block_reasons
+        );
+        assert_eq!(c_clean.intended_action, ClassAction::Quarantine);
+
+        // 10. Protected run is completely skipped (no ExperimentRuns and no UnknownLarge).
+        assert!(!plan.candidates.iter().any(|c| c.path == run_protected));
+
+        // 11. Non-matching dir is NOT ExperimentRuns (handled normally as UnknownLarge).
+        assert!(!exp_cands.iter().any(|c| c.path == other_dir));
+        assert!(
+            plan.candidates
+                .iter()
+                .any(|c| c.path == other_dir && c.class == ArtifactClass::UnknownLarge)
+        );
+
+        // Strict additive root sum invariant.
+        let sum_bytes: u64 = plan.candidates.iter().map(|c| c.stats.total_bytes).sum();
+        assert_eq!(plan.roots[0].total_candidate_bytes, sum_bytes);
+
+        // Defense-in-depth: even if `ClassAction::Delete` is forced in-memory bypassing Policy::validate(),
+        // ExperimentRuns MUST clamp `intended_action` to `Quarantine`.
+        let mut clamped_policy = policy.clone();
+        clamped_policy
+            .roots
+            .get_mut("ci")
+            .unwrap()
+            .classes
+            .get_mut(&ArtifactClass::ExperimentRuns)
+            .unwrap()
+            .action = ClassAction::Delete;
+        let clamped_plan =
+            build_plan_with_profile(&clamped_policy, crate::collectors::ScanProfile::Fast).unwrap();
+        for c in clamped_plan
+            .candidates
+            .iter()
+            .filter(|c| c.class == ArtifactClass::ExperimentRuns)
+        {
+            assert_eq!(c.intended_action, ClassAction::Quarantine);
+        }
     }
 }

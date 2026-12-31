@@ -218,6 +218,23 @@ pub fn render_plan_summary(plan: &Plan) -> String {
         }
     }
 
+    let triage_totals = crate::triage::build_triage_report(plan, 1024 * 1024 * 1024);
+    out.push_str("\nTotals:\n");
+    out.push_str(&format!(
+        "  auto_eligible:   {} (roots={}, collectors={})\n",
+        format_bytes(triage_totals.auto_eligible_total_bytes),
+        format_bytes(triage_totals.auto_eligible_roots_bytes),
+        format_bytes(triage_totals.auto_eligible_collectors_bytes),
+    ));
+    out.push_str(&format!(
+        "  triage_review:   {} (run `wsgc triage` for ranked breakdown & safe actions)\n",
+        format_bytes(triage_totals.triage_review_total_bytes),
+    ));
+    out.push_str(&format!(
+        "  combined:        {}\n",
+        format_bytes(triage_totals.combined_potential_bytes),
+    ));
+
     out
 }
 
@@ -473,5 +490,11 @@ mod tests {
         let plan_txt = render_plan_summary(&plan);
         assert!(plan_txt.contains("clu_0001"));
         assert!(plan_txt.contains("gardenbus-live-demo"));
+        assert!(plan_txt.contains("Totals:"));
+        assert!(plan_txt.contains("auto_eligible:   0 B (roots=0 B, collectors=0 B)"));
+        assert!(plan_txt.contains(
+            "triage_review:   6.00 GiB (run `wsgc triage` for ranked breakdown & safe actions)"
+        ));
+        assert!(plan_txt.contains("combined:        6.00 GiB"));
     }
 }

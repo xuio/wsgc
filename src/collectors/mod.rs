@@ -3,6 +3,7 @@ pub mod containers;
 pub mod dedup;
 pub mod file_index;
 pub mod fs_health;
+pub mod git_lfs;
 pub mod ml_models;
 pub mod nix_store;
 pub mod package_caches;
@@ -35,6 +36,9 @@ use std::time::{Duration, Instant};
 pub enum CollectorPruneOp {
     None,
     NixStoreGc,
+    NixDeleteUserGenerations { keep_generations: usize },
+    NixRemoveUserGcrootsAndGc { symlinks: Vec<PathBuf> },
+    GitLfsPrune { repo_path: PathBuf, verify_remote: bool },
     PodmanImagePrune { idle_hours: u64 },
     PodmanContainerPrune { idle_hours: u64 },
     PodmanVolumePrune,
@@ -271,10 +275,11 @@ pub fn collect_all_with_profile_delta_and_timings(
                 s.spawn(|| {
                     let started = Instant::now();
                     let mut local_id = 1usize;
-                    let rep = system_junk::collect_with_delta(
+                    let rep = system_junk::collect_with_delta_and_procs(
                         &policy.collectors.system_junk,
                         Some(&policy.state_dir),
                         now,
+                        Some(proc_snap),
                         effective_dir_cache,
                         active_delta,
                         &mut local_id,
@@ -306,6 +311,20 @@ pub fn collect_all_with_profile_delta_and_timings(
                         proc_snap,
                         effective_dir_cache,
                         active_delta,
+                        &mut local_id,
+                    );
+                    (rep, started.elapsed().as_secs_f64() * 1000.0)
+                })
+            });
+            let h_git_lfs = (run_cold && policy.collectors.git_lfs.enabled).then(|| {
+                s.spawn(|| {
+                    let started = Instant::now();
+                    let mut local_id = 1usize;
+                    let rep = git_lfs::collect_with_cache(
+                        policy,
+                        now,
+                        proc_snap,
+                        effective_dir_cache,
                         &mut local_id,
                     );
                     (rep, started.elapsed().as_secs_f64() * 1000.0)
@@ -424,7 +443,7 @@ pub fn collect_all_with_profile_delta_and_timings(
 
             type TimedCollectorHandle<'scope> =
                 std::thread::ScopedJoinHandle<'scope, (CollectorReport, f64)>;
-            let mut out = Vec::with_capacity(13);
+            let mut out = Vec::with_capacity(14);
             let mut timing_map = std::collections::BTreeMap::new();
 
             let push_handle = |name: &str,
@@ -551,6 +570,7 @@ pub fn collect_all_with_profile_delta_and_timings(
                 timing_map.insert("redundant_archives".to_string(), ms);
                 out.push(rep);
             }
+            push_handle("git_lfs", h_git_lfs, &mut out, &mut timing_map);
 
             (out, timing_map)
         });
@@ -679,12 +699,74 @@ enum PruneResult {
     RaceRestored(String),
 }
 
+fn resolve_nix_bin(name: &str) -> String {
+    for dir in [
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+    ] {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
+fn remove_user_nix_gcroots_and_gc(symlinks: &[PathBuf]) -> std::result::Result<PruneResult, String> {
+    if symlinks.is_empty() {
+        return Err("refusing NixRemoveUserGcrootsAndGc with empty symlinks list".into());
+    }
+    let now = Utc::now();
+    // Validate every symlink up front before mutating anything.
+    for path in symlinks {
+        nix_store::validate_user_nix_gcroot_symlink(path, now)?;
+    }
+    for path in symlinks {
+        std::fs::remove_file(path)
+            .map_err(|e| format!("failed to unlink user gcroot {}: {}", path.display(), e))?;
+    }
+    let nix_store_bin = resolve_nix_bin("nix-store");
+    exec_simple(&nix_store_bin, &["--gc"], Duration::from_secs(600))?;
+    Ok(PruneResult::Ok(format!(
+        "unlinked {} user gcroot symlink(s) + nix-store --gc",
+        symlinks.len()
+    )))
+}
+
 fn run_prune_op(op: &CollectorPruneOp) -> std::result::Result<PruneResult, String> {
     match op {
         CollectorPruneOp::None => Ok(PruneResult::Ok("no-op".into())),
         CollectorPruneOp::NixStoreGc => {
-            exec_simple("nix-store", &["--gc"], Duration::from_secs(600))
+            let nix_store_bin = resolve_nix_bin("nix-store");
+            exec_simple(&nix_store_bin, &["--gc"], Duration::from_secs(600))
         }
+        CollectorPruneOp::NixDeleteUserGenerations { keep_generations } => {
+            if *keep_generations == 0 {
+                return Err(
+                    "refusing NixDeleteUserGenerations with keep_generations == 0".into(),
+                );
+            }
+            let keep_arg = format!("+{}", keep_generations);
+            let nix_env_bin = resolve_nix_bin("nix-env");
+            exec_simple(
+                &nix_env_bin,
+                &["--delete-generations", &keep_arg],
+                Duration::from_secs(120),
+            )?;
+            let nix_store_bin = resolve_nix_bin("nix-store");
+            exec_simple(&nix_store_bin, &["--gc"], Duration::from_secs(600))?;
+            Ok(PruneResult::Ok(format!(
+                "nix-env --delete-generations {} + nix-store --gc",
+                keep_arg
+            )))
+        }
+        CollectorPruneOp::NixRemoveUserGcrootsAndGc { symlinks } => {
+            remove_user_nix_gcroots_and_gc(symlinks)
+        }
+        CollectorPruneOp::GitLfsPrune {
+            repo_path,
+            verify_remote,
+        } => git_lfs::execute_git_lfs_prune(repo_path, *verify_remote).map(PruneResult::Ok),
         CollectorPruneOp::PodmanImagePrune { idle_hours } => {
             let filter = format!("until={}h", idle_hours);
             exec_simple(
@@ -981,11 +1063,12 @@ mod tests {
         std::fs::write(dedup_dir.join("b.bin"), &payload).unwrap();
 
         let mut policy = Policy::parse_str("version = 1\nmode = \"report\"\n").unwrap();
-        // Existing policy.toml files enable ml_models, sqlite_bloat & redundant_archives by default (strictly report-only).
+        // Existing policy.toml files enable ml_models, sqlite_bloat, redundant_archives & git_lfs by default (strictly report-only).
         assert!(policy.collectors.ml_models.enabled);
         assert!(policy.collectors.sqlite_bloat.enabled);
         assert!(policy.collectors.redundant_archives.enabled);
-        // Point them at hermetic temp dirs so this test validates all 5 collectors deterministically.
+        assert!(policy.collectors.git_lfs.enabled);
+        // Point them at hermetic temp dirs so this test validates all 6 collectors deterministically.
         let ml_dir = tmp.path().join("ml_empty");
         let sql_dir = tmp.path().join("sql_empty");
         let arch_dir = tmp.path().join("arch_empty");
@@ -1026,13 +1109,14 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(reports.len(), 5);
+        assert_eq!(reports.len(), 6);
         assert_eq!(reports[0].name, "tmp_scratch");
         assert_eq!(reports[1].name, "dedup");
         assert_eq!(reports[2].name, "ml_models");
         assert_eq!(reports[3].name, "sqlite_bloat");
         assert_eq!(reports[4].name, "redundant_archives");
-        assert_eq!(timings.len(), 6);
+        assert_eq!(reports[5].name, "git_lfs");
+        assert_eq!(timings.len(), 7);
         for key in [
             "tmp_scratch",
             "file_index",
@@ -1040,6 +1124,7 @@ mod tests {
             "ml_models",
             "sqlite_bloat",
             "redundant_archives",
+            "git_lfs",
         ] {
             assert!(
                 timings[key] >= 0.0 && timings[key].is_finite(),
@@ -1048,7 +1133,7 @@ mod tests {
             );
         }
 
-        // Fast profile records only fast collectors in timings map (skips file_index, dedup, ml_models, sqlite_bloat, redundant_archives).
+        // Fast profile records only fast collectors in timings map (skips file_index, dedup, ml_models, sqlite_bloat, redundant_archives, git_lfs).
         let (fast_reports, fast_timings) = collect_all_with_profile_delta_and_timings(
             &policy,
             now,
@@ -1066,6 +1151,7 @@ mod tests {
         assert!(!fast_timings.contains_key("ml_models"));
         assert!(!fast_timings.contains_key("sqlite_bloat"));
         assert!(!fast_timings.contains_key("redundant_archives"));
+        assert!(!fast_timings.contains_key("git_lfs"));
     }
 
     #[test]
@@ -1091,8 +1177,13 @@ mod tests {
         assert_eq!(p1.collectors.redundant_archives.min_archive_mib, 256);
         assert_eq!(p1.collectors.redundant_archives.stale_shard_min_mib, 1024);
         assert_eq!(p1.collectors.redundant_archives.stale_shard_idle_days, 30);
+        assert!(p1.collectors.git_lfs.enabled);
+        assert_eq!(p1.collectors.git_lfs.action, CollectorAction::Report);
+        assert_eq!(p1.collectors.git_lfs.min_reclaim_mib, 256);
+        assert_eq!(p1.collectors.git_lfs.idle_hours, 48);
+        assert!(!p1.collectors.git_lfs.verify_remote);
 
-        // 2. Existing TOML with [collectors.vm_storage] but no ml_models/sqlite_bloat/redundant_archives sections
+        // 2. Existing TOML with [collectors.vm_storage] but no ml_models/sqlite_bloat/redundant_archives/git_lfs sections
         let p2 = Policy::parse_str(
             "version = 1\nmode = \"report\"\n\n[collectors.vm_storage]\nenabled = true\n",
         )
@@ -1101,14 +1192,71 @@ mod tests {
         assert!(p2.collectors.ml_models.enabled);
         assert!(p2.collectors.sqlite_bloat.enabled);
         assert!(p2.collectors.redundant_archives.enabled);
+        assert!(p2.collectors.git_lfs.enabled);
 
         // 3. Explicit opt-out works
         let p3 = Policy::parse_str(
-            "version = 1\nmode = \"report\"\n\n[collectors.ml_models]\nenabled = false\n\n[collectors.sqlite_bloat]\nenabled = false\n\n[collectors.redundant_archives]\nenabled = false\n",
+            "version = 1\nmode = \"report\"\n\n[collectors.ml_models]\nenabled = false\n\n[collectors.sqlite_bloat]\nenabled = false\n\n[collectors.redundant_archives]\nenabled = false\n\n[collectors.git_lfs]\nenabled = false\n",
         )
         .unwrap();
         assert!(!p3.collectors.ml_models.enabled);
         assert!(!p3.collectors.sqlite_bloat.enabled);
         assert!(!p3.collectors.redundant_archives.enabled);
+        assert!(!p3.collectors.git_lfs.enabled);
+    }
+
+    #[test]
+    fn prune_op_safety_gates_reject_zero_keep_invalid_gcroots_and_locked_git_lfs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. NixDeleteUserGenerations MUST refuse keep_generations == 0.
+        let zero_err = run_prune_op(&CollectorPruneOp::NixDeleteUserGenerations {
+            keep_generations: 0,
+        })
+        .err()
+        .expect("keep_generations == 0 must be refused");
+        assert!(zero_err.contains("keep_generations == 0"));
+
+        // 2. NixRemoveUserGcrootsAndGc MUST refuse empty list, regular file, and non-store symlink without unlinking!
+        assert!(
+            run_prune_op(&CollectorPruneOp::NixRemoveUserGcrootsAndGc {
+                symlinks: Vec::new(),
+            })
+            .is_err()
+        );
+        let regular_file = tmp.path().join("important.txt");
+        std::fs::write(&regular_file, b"keep me").unwrap();
+        assert!(
+            run_prune_op(&CollectorPruneOp::NixRemoveUserGcrootsAndGc {
+                symlinks: vec![regular_file.clone()],
+            })
+            .is_err()
+        );
+        assert!(regular_file.exists(), "regular file must never be unlinked");
+
+        let bad_link = tmp.path().join("bad-result");
+        std::os::unix::fs::symlink("/etc/hosts", &bad_link).unwrap();
+        assert!(
+            run_prune_op(&CollectorPruneOp::NixRemoveUserGcrootsAndGc {
+                symlinks: vec![bad_link.clone()],
+            })
+            .is_err()
+        );
+        assert!(
+            std::fs::symlink_metadata(&bad_link).is_ok(),
+            "non-store symlink must never be unlinked"
+        );
+
+        // 3. GitLfsPrune MUST refuse non-git dir and locked git repo.
+        let locked_repo = tmp.path().join("locked-repo");
+        std::fs::create_dir_all(locked_repo.join(".git")).unwrap();
+        std::fs::write(locked_repo.join(".git/index.lock"), b"").unwrap();
+        assert!(
+            run_prune_op(&CollectorPruneOp::GitLfsPrune {
+                repo_path: locked_repo,
+                verify_remote: false,
+            })
+            .is_err()
+        );
     }
 }

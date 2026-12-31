@@ -424,10 +424,19 @@ pub fn purge_expired_quarantine(policy: &Policy) -> Result<(usize, u64)> {
             continue;
         }
         if let Some(slot_dir) = m.payload_path.parent() {
+            let worktree_repo = if m.class == crate::config::ArtifactClass::WorktreePrune {
+                find_enclosing_git_repo(&m.original_path)
+                    .or_else(|| read_worktree_parent_repo_from_payload(&m.payload_path))
+            } else {
+                None
+            };
             std::fs::remove_dir_all(slot_dir).map_err(|source| WsgcError::Io {
                 path: slot_dir.to_path_buf(),
                 source,
             })?;
+            if let Some(repo_dir) = worktree_repo {
+                best_effort_prune_git_worktree_metadata(&repo_dir);
+            }
             purged_count += 1;
             purged_bytes = purged_bytes.saturating_add(m.size_bytes);
             let entry = JournalEntry {
@@ -445,6 +454,111 @@ pub fn purge_expired_quarantine(policy: &Policy) -> Result<(usize, u64)> {
     }
 
     Ok((purged_count, purged_bytes))
+}
+
+/// Walk up to 4 ancestor directories of `original_path` looking for a git repository root
+/// whose `.git` entry is a real (non-symlink) directory.
+fn find_enclosing_git_repo(original_path: &Path) -> Option<PathBuf> {
+    let mut cur = original_path.parent();
+    for _ in 0..4 {
+        let dir = cur?;
+        let dot_git = dir.join(".git");
+        if std::fs::symlink_metadata(&dot_git)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Fallback for external linked git worktrees (e.g. `~/.t3/worktrees/<repo>/<wt>`) whose
+/// main repository is not an ancestor of `original_path`: inspect the quarantined payload's
+/// `.git` file before removal to locate `<repo>/.git/worktrees/<name>`'s parent `<repo>`.
+fn read_worktree_parent_repo_from_payload(payload_path: &Path) -> Option<PathBuf> {
+    let dot_git = payload_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4096 {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_gitdir = content
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir = Path::new(raw_gitdir);
+    if !gitdir.is_absolute() {
+        return None;
+    }
+    let worktrees_dir = gitdir.parent()?;
+    if worktrees_dir.file_name().and_then(|s| s.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let dot_git_dir = worktrees_dir.parent()?;
+    if dot_git_dir.file_name().and_then(|s| s.to_str()) != Some(".git") {
+        return None;
+    }
+    let repo_dir = dot_git_dir.parent()?;
+    if std::fs::symlink_metadata(dot_git_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        Some(repo_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Best-effort tidy of `.git/worktrees/<name>` metadata after permanently purging an expired
+/// quarantined linked worktree. Never passes `--force`, never touches branches, uses a 10s
+/// timeout, and silently ignores errors if the repo was moved or `git` is unavailable.
+fn best_effort_prune_git_worktree_metadata(repo_dir: &Path) {
+    let Ok(mut child) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "maintenance.auto=false",
+            "worktree",
+            "prune",
+            "--expire=now",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    let timeout = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
 }
 
 fn append_journal(state_dir: &Path, entry: &JournalEntry) -> Result<()> {
@@ -517,5 +631,152 @@ mod tests {
             "unexpected veto message: {}",
             err
         );
+    }
+
+    #[test]
+    fn purge_expired_quarantine_prunes_git_worktree_metadata_and_preserves_branch() {
+        use crate::config::{QuarantineConfig, T3Config, VolumeConfig};
+        use std::collections::BTreeMap;
+        use std::process::Command;
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "t@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        // 1. Repo-local linked worktree (`repo/.worktrees/wt-local`, discovered via ancestor walk).
+        let local_wt = repo.join(".worktrees/wt-local");
+        std::fs::create_dir_all(local_wt.parent().unwrap()).unwrap();
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/keep-local",
+                local_wt.to_str().unwrap(),
+            ],
+        );
+        let local_meta_dir = repo.join(".git/worktrees/wt-local");
+        assert!(local_meta_dir.is_dir());
+
+        // 2. External linked worktree (`tmp/ext-wt/wt-ext`, discovered via payload `.git` fallback).
+        let ext_wt = tmp.path().join("ext-wt/wt-ext");
+        std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/keep-ext",
+                ext_wt.to_str().unwrap(),
+            ],
+        );
+        let ext_meta_dir = repo.join(".git/worktrees/wt-ext");
+        assert!(ext_meta_dir.is_dir());
+
+        // Simulate both linked worktrees having been quarantined and now expired.
+        let q_root = tmp.path().join(".wsgc-quarantine");
+        let now = Utc::now();
+        for (qid, orig_wt) in [("qid_local", &local_wt), ("qid_ext", &ext_wt)] {
+            let slot_dir = q_root.join(qid);
+            let payload_path = slot_dir.join("payload");
+            std::fs::create_dir_all(&slot_dir).unwrap();
+            std::fs::rename(orig_wt, &payload_path).unwrap();
+            let manifest = QuarantineManifest {
+                schema: 1,
+                quarantine_id: qid.into(),
+                plan_id: "plan-test".into(),
+                candidate_id: format!("cand_{}", qid),
+                original_path: orig_wt.clone(),
+                payload_path,
+                class: ArtifactClass::WorktreePrune,
+                size_bytes: 4096,
+                quarantined_at: now - Duration::hours(200),
+                purge_after: now - Duration::hours(1),
+            };
+            std::fs::write(
+                slot_dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "vol".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let policy = Policy {
+            version: 1,
+            mode: Mode::Quarantine,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+
+        let (purged_count, purged_bytes) = purge_expired_quarantine(&policy).unwrap();
+        assert_eq!(purged_count, 2);
+        assert_eq!(purged_bytes, 8192);
+
+        // Quarantine slots must be gone.
+        assert!(!q_root.join("qid_local").exists());
+        assert!(!q_root.join("qid_ext").exists());
+
+        // Stale `.git/worktrees/<name>` metadata must be pruned cleanly!
+        assert!(
+            !local_meta_dir.exists(),
+            "expected .git/worktrees/wt-local to be pruned after purge"
+        );
+        assert!(
+            !ext_meta_dir.exists(),
+            "expected .git/worktrees/wt-ext to be pruned after purge"
+        );
+
+        // Branches MUST be 100% preserved!
+        run_git(&repo, &["rev-parse", "--verify", "refs/heads/feature/keep-local"]);
+        run_git(&repo, &["rev-parse", "--verify", "refs/heads/feature/keep-ext"]);
     }
 }

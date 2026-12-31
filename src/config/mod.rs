@@ -20,6 +20,7 @@ pub enum ArtifactClass {
     BuildCache,
     WorktreeDehydrate,
     SimOutput,
+    ExperimentRuns,
     WorktreePrune,
     UnknownLarge,
 }
@@ -30,6 +31,7 @@ impl ArtifactClass {
             Self::BuildCache => "build_cache",
             Self::WorktreeDehydrate => "worktree_dehydrate",
             Self::SimOutput => "sim_output",
+            Self::ExperimentRuns => "experiment_runs",
             Self::WorktreePrune => "worktree_prune",
             Self::UnknownLarge => "unknown_large",
         }
@@ -97,6 +99,8 @@ pub struct CollectorsConfig {
     pub sqlite_bloat: SqliteBloatCollectorConfig,
     #[serde(default = "RedundantArchivesCollectorConfig::default_enabled")]
     pub redundant_archives: RedundantArchivesCollectorConfig,
+    #[serde(default = "GitLfsCollectorConfig::default_enabled")]
+    pub git_lfs: GitLfsCollectorConfig,
 }
 
 fn default_collectors_for_toml() -> CollectorsConfig {
@@ -104,6 +108,7 @@ fn default_collectors_for_toml() -> CollectorsConfig {
         ml_models: MlModelsCollectorConfig::default_enabled(),
         sqlite_bloat: SqliteBloatCollectorConfig::default_enabled(),
         redundant_archives: RedundantArchivesCollectorConfig::default_enabled(),
+        git_lfs: GitLfsCollectorConfig::default_enabled(),
         ..CollectorsConfig::default()
     }
 }
@@ -130,6 +135,15 @@ pub struct NixStoreCollectorConfig {
     pub cache_idle_hours: u64,
     #[serde(default = "default_nix_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Opt-in: allow pruning old user Nix profile generations (`nix-env --delete-generations +<keep>`).
+    #[serde(default)]
+    pub prune_old_user_generations: bool,
+    /// Opt-in: allow removing user-owned stale `result` / `/tmp` Nix gcroot symlinks older than
+    /// `stale_gcroot_min_age_days` followed by `nix-store --gc`.
+    #[serde(default)]
+    pub prune_stale_gcroots: bool,
+    #[serde(default = "default_stale_gcroot_min_age_days")]
+    pub stale_gcroot_min_age_days: u64,
 }
 
 impl Default for NixStoreCollectorConfig {
@@ -145,8 +159,15 @@ impl Default for NixStoreCollectorConfig {
             scan_user_nix_cache: true,
             cache_idle_hours: default_collector_cache_idle_hours(),
             timeout_seconds: default_nix_timeout_seconds(),
+            prune_old_user_generations: false,
+            prune_stale_gcroots: false,
+            stale_gcroot_min_age_days: default_stale_gcroot_min_age_days(),
         }
     }
+}
+
+fn default_stale_gcroot_min_age_days() -> u64 {
+    30
 }
 
 fn default_keep_generations() -> usize {
@@ -477,6 +498,19 @@ pub struct SystemJunkCollectorConfig {
     pub scan_large_stale_logs: bool,
     #[serde(default = "default_system_junk_min_mib")]
     pub min_size_mib: u64,
+    /// Opt-in action for aged/pattern-matched user Trash entries (defaults to strictly `report`).
+    #[serde(default)]
+    pub trash_action: CollectorAction,
+    /// Minimum idle hours before general user Trash entries are eligible when `trash_action = "prune"`.
+    #[serde(default = "default_trash_idle_hours")]
+    pub trash_idle_hours: u64,
+    /// Optional glob patterns matching automated CI/build Trash entries (e.g. `nightly-edwork-*`)
+    /// eligible after `trash_pattern_idle_hours` when `trash_action = "prune"`.
+    #[serde(default)]
+    pub trash_prune_patterns: Vec<String>,
+    /// Minimum idle hours before pattern-matched Trash entries become eligible (default 72h).
+    #[serde(default = "default_trash_pattern_idle_hours")]
+    pub trash_pattern_idle_hours: u64,
 }
 
 impl Default for SystemJunkCollectorConfig {
@@ -495,8 +529,20 @@ impl Default for SystemJunkCollectorConfig {
             scan_linux_var_cache: true,
             scan_large_stale_logs: true,
             min_size_mib: default_system_junk_min_mib(),
+            trash_action: CollectorAction::Report,
+            trash_idle_hours: default_trash_idle_hours(),
+            trash_prune_patterns: Vec::new(),
+            trash_pattern_idle_hours: default_trash_pattern_idle_hours(),
         }
     }
+}
+
+fn default_trash_idle_hours() -> u64 {
+    336
+}
+
+fn default_trash_pattern_idle_hours() -> u64 {
+    72
 }
 
 fn default_system_junk_min_mib() -> u64 {
@@ -525,6 +571,14 @@ pub struct AiSessionsCollectorConfig {
     pub scan_cursor: bool,
     #[serde(default)]
     pub extra_dirs: Vec<PathBuf>,
+    /// Opt-in: allow pruning superseded older Claude Code & T3 Code runtime versions
+    /// (strictly preserving active/current versions) when `action = "prune"`.
+    #[serde(default)]
+    pub prune_superseded_versions: bool,
+    /// Scan well-known AI agent workspace folders inside `~/Documents` (`Codex`, `kimi`,
+    /// `Claude`, `Cursor`, `Antigravity`), strictly report-only.
+    #[serde(default = "default_true")]
+    pub scan_documents_ai_dirs: bool,
 }
 
 impl Default for AiSessionsCollectorConfig {
@@ -540,6 +594,8 @@ impl Default for AiSessionsCollectorConfig {
             scan_antigravity: true,
             scan_cursor: true,
             extra_dirs: Vec::new(),
+            prune_superseded_versions: false,
+            scan_documents_ai_dirs: true,
         }
     }
 }
@@ -706,6 +762,54 @@ fn default_redundant_archives_stale_shard_min_mib() -> u64 {
 
 fn default_redundant_archives_stale_shard_idle_days() -> u64 {
     30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitLfsCollectorConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: CollectorAction,
+    #[serde(default = "default_git_lfs_min_reclaim_mib")]
+    pub min_reclaim_mib: u64,
+    #[serde(default = "default_git_lfs_idle_hours")]
+    pub idle_hours: u64,
+    /// Pass `--verify-remote` to `git lfs prune` (requires network; default `false` so offline
+    /// hosts like laptops work safely while still keeping HEAD, recent, and unpushed refs).
+    #[serde(default)]
+    pub verify_remote: bool,
+    #[serde(default)]
+    pub extra_repos: Vec<PathBuf>,
+}
+
+impl Default for GitLfsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: CollectorAction::Report,
+            min_reclaim_mib: default_git_lfs_min_reclaim_mib(),
+            idle_hours: default_git_lfs_idle_hours(),
+            verify_remote: false,
+            extra_repos: Vec::new(),
+        }
+    }
+}
+
+impl GitLfsCollectorConfig {
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn default_git_lfs_min_reclaim_mib() -> u64 {
+    256
+}
+
+fn default_git_lfs_idle_hours() -> u64 {
+    48
 }
 
 fn default_vm_min_mib() -> u64 {
@@ -1221,6 +1325,9 @@ impl Policy {
             *d = expand_tilde(d);
         }
         for d in &mut self.collectors.redundant_archives.dirs {
+            *d = expand_tilde(d);
+        }
+        for d in &mut self.collectors.git_lfs.extra_repos {
             *d = expand_tilde(d);
         }
         for z in &mut self.radar.zones {
