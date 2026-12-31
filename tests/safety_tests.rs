@@ -1361,10 +1361,13 @@ helper = { path = "helper" }
     )
     .unwrap();
 
-    // 1. Initial `cargo build --release`
+    // 1. Initial `cargo build --release` (override inherited Nix CARGO_TARGET_DIR / CARGO_BUILD_TARGET)
     let build1 = Command::new("cargo")
         .args(["build", "--release", "--offline"])
         .current_dir(&proj)
+        .env("CARGO_TARGET_DIR", proj.join("target"))
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("RUSTC_WRAPPER")
         .output()
         .unwrap();
     assert!(
@@ -1431,6 +1434,9 @@ helper = { path = "helper" }
     let build2 = Command::new("cargo")
         .args(["build", "--release", "--offline"])
         .current_dir(&proj)
+        .env("CARGO_TARGET_DIR", proj.join("target"))
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("RUSTC_WRAPPER")
         .output()
         .unwrap();
     assert!(
