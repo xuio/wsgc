@@ -1383,12 +1383,30 @@ helper = { path = "helper" }
     let bin_path = proj.join("target/release/surgical_probe");
     let rel_deps = proj.join("target/release/deps");
     let rel_fp = proj.join("target/release/.fingerprint");
+    let rel_build = proj.join("target/release/build");
     assert!(bin_path.is_file());
-    assert!(rel_deps.is_dir());
-    assert!(rel_fp.is_dir());
 
-    // Pad `deps/` past the 16 MiB surgical threshold while leaving real `.fingerprint/` tiny (< 1 MiB).
-    std::fs::write(rel_deps.join("dummy-pad.rlib"), vec![0x5Au8; 17 * 1024 * 1024]).unwrap();
+    // Support both classic Cargo (<1.100: `deps/` + `.fingerprint/`) and Cargo >=1.100
+    // unified `build-dir` layout (`build/<crate>/<hash>/`).
+    let classic_layout = rel_deps.is_dir();
+    let primary_intermediate = if classic_layout {
+        assert!(rel_fp.is_dir(), "expected release/.fingerprint alongside release/deps");
+        &rel_deps
+    } else {
+        assert!(
+            rel_build.is_dir(),
+            "expected release/deps or Cargo 1.100+ release/build"
+        );
+        &rel_build
+    };
+
+    // Pad the primary intermediate dir past the 16 MiB surgical threshold while leaving any
+    // `.fingerprint/` tiny (< 1 MiB) to prove paired `.fingerprint` pruning too.
+    std::fs::write(
+        primary_intermediate.join("dummy-pad.rlib"),
+        vec![0x5Au8; 17 * 1024 * 1024],
+    )
+    .unwrap();
 
     // 2. Plan & apply surgical cleanup with `preserve_release_binaries = true`
     let mut policy = base_policy(tmp.path(), Mode::Enforce);
@@ -1405,23 +1423,33 @@ helper = { path = "helper" }
 
     let plan = build_plan(&policy).unwrap();
     assert!(
-        plan.candidates.iter().any(|c| c.path == rel_deps && c.eligible),
-        "expected release/deps candidate, got {:?}",
+        plan.candidates
+            .iter()
+            .any(|c| &c.path == primary_intermediate && c.eligible),
+        "expected primary intermediate candidate {}, got {:?}",
+        primary_intermediate.display(),
         plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
     );
-    assert!(
-        plan.candidates.iter().any(|c| c.path == rel_fp && c.eligible),
-        "expected paired release/.fingerprint candidate (<16 MiB), got {:?}",
-        plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
-    );
+    if classic_layout {
+        assert!(
+            plan.candidates.iter().any(|c| c.path == rel_fp && c.eligible),
+            "expected paired release/.fingerprint candidate (<16 MiB), got {:?}",
+            plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+    }
 
     let report = apply_plan(&policy, &plan).unwrap();
-    assert!(report.applied_count >= 2);
-    assert!(!rel_deps.exists(), "release/deps should be pruned");
+    assert!(report.applied_count >= if classic_layout { 2 } else { 1 });
     assert!(
-        !rel_fp.exists(),
-        "release/.fingerprint should be pruned alongside release/deps"
+        !primary_intermediate.exists(),
+        "primary intermediate dir should be pruned"
     );
+    if classic_layout {
+        assert!(
+            !rel_fp.exists(),
+            "release/.fingerprint should be pruned alongside release/deps"
+        );
+    }
 
     // 3. Pre-existing release binary MUST survive AND execute cleanly!
     assert!(bin_path.is_file(), "release binary must survive surgical prune");
