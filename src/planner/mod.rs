@@ -1925,9 +1925,11 @@ fn find_held_enclosing_cargo_lock(target_path: &Path, parent_project: &Path) -> 
 
     let mut cur: Option<&Path> = Some(canon_target.as_path());
     while let Some(dir) = cur {
-        let lock_path = dir.join(".cargo-lock");
-        if lock_path.is_file() && is_file_flocked(&lock_path) {
-            return Some(lock_path);
+        for lock_name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+            let lock_path = dir.join(lock_name);
+            if lock_path.is_file() && is_file_flocked(&lock_path) {
+                return Some(lock_path);
+            }
         }
         if dir == canon_parent || !dir.starts_with(&canon_parent) {
             break;

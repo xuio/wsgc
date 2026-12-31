@@ -1361,12 +1361,16 @@ helper = { path = "helper" }
     )
     .unwrap();
 
-    // 1. Initial `cargo build --release` (override inherited Nix CARGO_TARGET_DIR / CARGO_BUILD_TARGET)
+    // 1. Initial `cargo build --release` (isolate from any inherited Nix CARGO_* / .cargo/config.toml)
+    let isolated_cargo_home = tmp.path().join("cargo-home");
+    std::fs::create_dir_all(&isolated_cargo_home).unwrap();
     let build1 = Command::new("cargo")
         .args(["build", "--release", "--offline"])
         .current_dir(&proj)
+        .env("CARGO_HOME", &isolated_cargo_home)
         .env("CARGO_TARGET_DIR", proj.join("target"))
         .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .unwrap();
@@ -1434,8 +1438,10 @@ helper = { path = "helper" }
     let build2 = Command::new("cargo")
         .args(["build", "--release", "--offline"])
         .current_dir(&proj)
+        .env("CARGO_HOME", &isolated_cargo_home)
         .env("CARGO_TARGET_DIR", proj.join("target"))
         .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .unwrap();
