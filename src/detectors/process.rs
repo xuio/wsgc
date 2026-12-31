@@ -1490,9 +1490,10 @@ mod tests {
             "open file inside tempdir must block check_path"
         );
         assert_eq!(has_open_files_now(tmp.path()), Ok(true));
+        assert_eq!(has_open_files_now(&open_file_path), Ok(true));
 
         drop(held);
-        assert_eq!(has_open_files_now(tmp.path()), Ok(false));
+        assert_eq!(has_open_files_now(&open_file_path), Ok(false));
 
         // Native running_comms must see PID 1 (`launchd`) without calling /bin/ps.
         let comms = collect_macos_running_comms().expect("native macOS running_comms must succeed");

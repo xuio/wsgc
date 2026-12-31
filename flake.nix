@@ -27,7 +27,7 @@
         {
           wsgc = pkgs.rustPlatform.buildRustPackage {
             pname = "wsgc";
-            version = "0.16.2";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 

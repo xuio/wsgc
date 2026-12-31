@@ -2049,7 +2049,9 @@ pub(crate) fn validate_user_nix_gcroot_symlink(
             symlink_path.display()
         ));
     }
-    if is_excluded_auto_gcroot_target(symlink_path) || symlink_path.starts_with("/nix/") {
+    if is_excluded_auto_gcroot_target(symlink_path)
+        || crate::fs::is_hard_denied_root(symlink_path)
+    {
         return Err(format!(
             "refusing protected Nix/system/profile path '{}'",
             symlink_path.display()
