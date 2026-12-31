@@ -2394,7 +2394,9 @@ pub(crate) fn find_cargo_intermediate_subdirs(target_dir: &Path, expected_dev: u
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if ft.is_file() {
-                if matches!(name.as_str(), ".rustc_info.json" | ".cargo-lock")
+                // NOTE: Cargo places `.cargo-lock` inside profile dirs (`target/debug/.cargo-lock`,
+                // `target/release/.cargo-lock`), so NEVER treat `.cargo-lock` as a target-root marker!
+                if name == ".rustc_info.json"
                     || (name == "CACHEDIR.TAG" && has_valid_cachedir_tag(&dir))
                 {
                     has_target_root_file = true;
@@ -4553,6 +4555,10 @@ mod tests {
         }
         let custom_bin = target.join("custom-opt/custom-bin");
         std::fs::write(&custom_bin, b"ELF-custom").unwrap();
+        // Cargo places `.cargo-lock` inside profile dirs (`target/debug/.cargo-lock`,
+        // `target/release/.cargo-lock`): this MUST NOT cause profile dirs to be misclassified as target roots!
+        std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(target.join("release/.cargo-lock"), b"").unwrap();
 
         // 5. Symlinked intermediate dir MUST NEVER be followed or matched!
         let outside_real = tmp.path().join("outside-real-deps");

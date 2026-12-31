@@ -663,10 +663,12 @@ fn build_remote_fsq_state_cmd(
     // Pure zero-Python POSIX `sh` reader wrapped in `sh -c` so remote zsh `NOMATCH`
     // cannot fail when 0 `*.json` files exist. Missing `jobs_dir` exits non-zero (fail-closed);
     // missing `done_dir` or 0 matching done files still exits 0 cleanly.
+    // NOTE: quote `"~/"` inside `${jd#"~/"}` because macOS `/bin/sh` (bash 3.2 POSIX mode)
+    // otherwise tilde-expands unquoted `~/` inside `${var#pattern}`!
     Ok(format!(
         "sh -c 'jd=$1; dd=$2; days=$3; \
-         case \"$jd\" in \"~/\"*) jd=\"$HOME/${{jd#~/}}\" ;; \"~\") jd=\"$HOME\" ;; esac; \
-         case \"$dd\" in \"~/\"*) dd=\"$HOME/${{dd#~/}}\" ;; \"~\") dd=\"$HOME\" ;; esac; \
+         case \"$jd\" in \"~/\"*) jd=\"$HOME/${{jd#\"~/\"}}\" ;; \"~\") jd=\"$HOME\" ;; esac; \
+         case \"$dd\" in \"~/\"*) dd=\"$HOME/${{dd#\"~/\"}}\" ;; \"~\") dd=\"$HOME\" ;; esac; \
          if [ ! -d \"$jd\" ]; then echo \"missing remote fsq jobs_dir: $jd\" >&2; exit 2; fi; \
          for f in \"$jd\"/*.json; do if [ -f \"$f\" ]; then cat \"$f\" && printf \"\\n\"; fi; done; \
          printf \"\\n{sentinel}\\n\"; \
@@ -2132,5 +2134,47 @@ timing (mmm): open until 08:00; share 12/60 min; lease held by job 22199 (remain
         for pair in files.windows(2) {
             assert!(pair[0].0 >= pair[1].0);
         }
+    }
+
+    #[test]
+    fn remote_fsq_state_cmd_expands_tilde_under_posix_sh() {
+        let tmp = TempDir::new().unwrap();
+        let jobs = tmp.path().join(".fsq/jobs");
+        let done = tmp.path().join(".fsq/done");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::write(
+            jobs.join("1.json"),
+            r#"{"id": 1, "host": "m6", "rdir": "dev/projects/spice-work.noindex/fs-tilde1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            done.join("2.json"),
+            r#"{"id": 2, "host": "m6", "rdir": "dev/projects/spice-work.noindex/fs-tilde2", "ended": 1798706700.0, "no_sync": true}"#,
+        )
+        .unwrap();
+
+        let cmd = build_remote_fsq_state_cmd("~/.fsq/jobs", "~/.fsq/done", 7).unwrap();
+        let out = Command::new("/bin/sh")
+            .args(["-c", &cmd])
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remote tilde cmd failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ctx = ParseCtx {
+            host_alias: "m6",
+            include_cwd: false,
+            now_ts: 1_798_707_000,
+            no_sync_idle_hours: 168,
+            home_override: Some(tmp.path()),
+        };
+        let (active, recent_done) =
+            parse_remote_fsq_state_stream_with_ctx(&out.stdout, &ctx).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(recent_done.len(), 1);
     }
 }
