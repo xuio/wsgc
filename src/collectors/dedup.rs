@@ -1638,8 +1638,15 @@ pub fn collect_with_index(
         if group.len() < 2 {
             continue;
         }
-        // Sort oldest mtime first -> treat oldest copy as the canonical master.
-        group.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+        // Prefer any hardlinked (`nlink > 1`) file as the untouched canonical master,
+        // then oldest mtime first. Never put `nlink > 1` files into `duplicates` because
+        // atomic rename of a CoW clone over a hardlinked path would sever its hardlink.
+        group.sort_by(|a, b| {
+            (b.nlink > 1)
+                .cmp(&(a.nlink > 1))
+                .then_with(|| a.mtime.cmp(&b.mtime))
+                .then_with(|| a.path.cmp(&b.path))
+        });
 
         // Deduplicate files that ALREADY share the same physical disk extent (APFS clone / btrfs reflink).
         let mut unique_physical: Vec<FileCand> = Vec::new();
@@ -1659,16 +1666,25 @@ pub fn collect_with_index(
             continue;
         }
 
-        let file_size = unique_physical[0].size;
-        let copies = unique_physical.len() as u64;
+        let canonical_cand = &unique_physical[0];
+        let dup_cands: Vec<&FileCand> = unique_physical[1..]
+            .iter()
+            .filter(|c| c.nlink <= 1)
+            .collect();
+        if dup_cands.is_empty() {
+            continue;
+        }
+
+        let file_size = canonical_cand.size;
+        let copies = (dup_cands.len() + 1) as u64;
         let total_bytes = file_size.saturating_mul(copies);
         let reclaimable_bytes = file_size.saturating_mul(copies - 1);
 
-        let canonical = unique_physical[0].path.clone();
-        let duplicates: Vec<PathBuf> = unique_physical[1..].iter().map(|c| c.path.clone()).collect();
+        let canonical = canonical_cand.path.clone();
+        let duplicates: Vec<PathBuf> = dup_cands.iter().map(|c| c.path.clone()).collect();
 
         let mut blocks = Vec::new();
-        for c in &unique_physical {
+        for c in std::iter::once(canonical_cand).chain(dup_cands.iter().copied()) {
             let pv = proc_snap.check_path(&c.path);
             if pv.state != ActivityState::Idle {
                 blocks.push(format!("os_process: {} ({})", pv.reason, sanitize_basename(&c.path)));
@@ -1843,7 +1859,12 @@ pub fn cow_deduplicate_group(
         let Ok(dm) = std::fs::symlink_metadata(dup) else {
             continue;
         };
-        if !dm.is_file() || dm.file_type().is_symlink() || dm.dev() != expected_dev || dm.len() != canon_meta.len() {
+        if !dm.is_file()
+            || dm.file_type().is_symlink()
+            || dm.dev() != expected_dev
+            || dm.len() != canon_meta.len()
+            || dm.nlink() > 1
+        {
             continue;
         }
         if is_btrfs_nocow(dup) {
@@ -2528,5 +2549,66 @@ mod tests {
             rep2.items
         );
         assert_eq!(rep2.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn dedup_never_replaces_hardlinked_files_and_keeps_hardlink_intact() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("hl");
+        std::fs::create_dir_all(&root).unwrap();
+        let payload: Vec<u8> = (0..(1_200 * 1024))
+            .map(|i| ((i * 13 + 3) % 251) as u8)
+            .collect();
+        let a = root.join("a.bin");
+        let a_hl = root.join("a_hardlink.bin");
+        let b = root.join("b.bin");
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::hard_link(&a, &a_hl).unwrap();
+        std::fs::write(&b, &payload).unwrap();
+
+        let dev = std::fs::symlink_metadata(&a).unwrap().dev();
+        let a_ino_before = std::fs::symlink_metadata(&a).unwrap().ino();
+        let hl_ino_before = std::fs::symlink_metadata(&a_hl).unwrap().ino();
+        assert_eq!(a_ino_before, hl_ino_before);
+
+        // cow_deduplicate_group MUST refuse to overwrite hardlinked path `a_hl` even if passed as duplicate!
+        let _ = cow_deduplicate_group(&b, std::slice::from_ref(&a_hl), dev).unwrap();
+        let hl_meta_after = std::fs::symlink_metadata(&a_hl).unwrap();
+        assert_eq!(
+            hl_meta_after.ino(),
+            a_ino_before,
+            "hardlinked file inode must NOT be severed by cow_deduplicate_group"
+        );
+        assert_eq!(hl_meta_after.nlink(), 2);
+
+        // And collect_with_delta chooses the hardlinked copy as canonical, only targeting unlinked `b.bin`!
+        let state_dir = tmp.path().join("state");
+        let cfg = DedupCollectorConfig {
+            enabled: true,
+            action: crate::config::CollectorAction::Prune,
+            dirs: vec![root],
+            min_file_mib: 1,
+            max_depth: 3,
+            max_files_hashed: 100,
+            exclude: Vec::new(),
+        };
+        let proc_snap = ProcessSnapshot {
+            healthy: true,
+            detail: "test".into(),
+            tmux_paths: Vec::new(),
+            docker_mounts: Vec::new(),
+            proc_active_paths: Vec::new(),
+            proc_path_comms: Vec::new(),
+            running_comms: HashSet::new(),
+        };
+        let mut id = 1usize;
+        let rep = collect_with_delta(&cfg, &state_dir, &proc_snap, &[], None, &mut id);
+        assert_eq!(rep.items.len(), 1);
+        match &rep.items[0].prune_op {
+            CollectorPruneOp::CowDeduplicate { duplicates, .. } => {
+                assert_eq!(duplicates, &[b]);
+            }
+            other => panic!("expected CowDeduplicate, got {:?}", other),
+        }
     }
 }

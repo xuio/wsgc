@@ -633,8 +633,15 @@ pub fn execute_collectors(
             if matches!(item.prune_op, CollectorPruneOp::None) {
                 continue;
             }
-            if bytes_this_run.saturating_add(item.reclaimable_bytes)
-                > policy.quarantine.max_bytes_per_run
+            // Lossless CoW reflink dedup deletes zero data so it is never capped by the
+            // destructive per-run byte ceiling. For destructive collector ops, still allow
+            // a single oversized eligible item when `bytes_this_run == 0` so items larger
+            // than `max_bytes_per_run` (e.g. 49 GiB unavailable Xcode sims) do not starve.
+            let is_lossless_cow = matches!(item.prune_op, CollectorPruneOp::CowDeduplicate { .. });
+            if !is_lossless_cow
+                && bytes_this_run > 0
+                && bytes_this_run.saturating_add(item.reclaimable_bytes)
+                    > policy.quarantine.max_bytes_per_run
             {
                 skipped += 1;
                 continue;
@@ -649,7 +656,9 @@ pub fn execute_collectors(
                 Ok(PruneResult::Ok(detail)) => {
                     applied += 1;
                     deleted_bytes = deleted_bytes.saturating_add(item.reclaimable_bytes);
-                    bytes_this_run = bytes_this_run.saturating_add(item.reclaimable_bytes);
+                    if !is_lossless_cow {
+                        bytes_this_run = bytes_this_run.saturating_add(item.reclaimable_bytes);
+                    }
                     entries.push(JournalEntry {
                         timestamp: Utc::now(),
                         plan_id: plan.plan_id.clone(),

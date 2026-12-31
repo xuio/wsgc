@@ -66,6 +66,7 @@ fn make_base_policy(tmp: &Path) -> Policy {
         VolumeConfig {
             mount_point: tmp.to_path_buf(),
             uuid: None,
+                quarantine_dir: None,
             optional: false,
             warn_free_percent: 15.0,
             warn_free_gib: 1,
@@ -83,6 +84,7 @@ fn make_base_policy(tmp: &Path) -> Policy {
             volume: "testvol".into(),
             path: tmp.join("projects"),
             kind: RootKind::Projects,
+                quarantine_dir: None,
             allow_project_config: true,
             budget_gib: None,
             require_lease: false,
@@ -97,6 +99,7 @@ fn make_base_policy(tmp: &Path) -> Policy {
             volume: "testvol".into(),
             path: tmp.join("t3-worktrees"),
             kind: RootKind::Worktrees,
+                quarantine_dir: None,
             allow_project_config: true,
             budget_gib: None,
             require_lease: false,

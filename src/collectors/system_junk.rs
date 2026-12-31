@@ -719,7 +719,8 @@ fn collect_trash_entries(
         let qualified_by_pattern = matched_pattern
             && idle_hours >= cfg.trash_pattern_idle_hours as f64
             && size_bytes >= TRASH_PATTERN_ENTRY_MIN_BYTES;
-        let qualified_by_age = idle_hours >= cfg.trash_idle_hours as f64
+        let qualified_by_age = cfg.trash_prune_general
+            && idle_hours >= cfg.trash_idle_hours as f64
             && size_bytes >= TRASH_AGED_ENTRY_MIN_BYTES;
 
         if qualified_by_pattern || qualified_by_age {
@@ -1674,5 +1675,29 @@ mod tests {
         assert!(rep_dry.items.iter().any(|i| i.kind == "trash_ci_entry"));
         assert!(rep_dry.items.iter().all(|i| !i.eligible));
         assert_eq!(rep_dry.reclaimable_bytes, 0);
+
+        // With `trash_prune_general = false`, ONLY pattern matches become eligible while old general Trash stays report-only!
+        cfg.trash_action = CollectorAction::Prune;
+        cfg.trash_prune_general = false;
+        let mut id4 = 1usize;
+        let rep_pat_only = collect_with_delta_in_home_and_procs(
+            &cfg,
+            Some(&home),
+            Some(&state_dir),
+            now,
+            Some(&proc_snap),
+            None,
+            None,
+            &mut id4,
+        );
+        assert!(rep_pat_only
+            .items
+            .iter()
+            .any(|i| i.kind == "trash_ci_entry" && i.eligible));
+        assert!(
+            !rep_pat_only.items.iter().any(|i| i.kind == "trash_aged_entry"),
+            "trash_prune_general=false must never emit trash_aged_entry"
+        );
+        assert_eq!(rep_pat_only.reclaimable_bytes, ci_item.reclaimable_bytes);
     }
 }

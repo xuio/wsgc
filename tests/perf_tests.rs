@@ -41,6 +41,7 @@ fn minimal_policy(tmp: &Path) -> Policy {
         VolumeConfig {
             mount_point: tmp.to_path_buf(),
             uuid: None,
+                quarantine_dir: None,
             optional: false,
             warn_free_percent: 15.0,
             warn_free_gib: 1,
@@ -1208,6 +1209,7 @@ fn parallel_scan_root_deterministic_ids_and_no_double_walk_on_cold_worktrees() {
             volume: "testvol".into(),
             path: projects_root.clone(),
             kind: RootKind::Projects,
+                quarantine_dir: None,
             budget_gib: None,
             allow_project_config: false,
             require_lease: false,

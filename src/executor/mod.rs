@@ -88,8 +88,9 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
         if !cand.eligible || cand.intended_action == ClassAction::Report {
             continue;
         }
-        if bytes_this_run.saturating_add(cand.stats.total_bytes)
-            > policy.quarantine.max_bytes_per_run
+        if bytes_this_run > 0
+            && bytes_this_run.saturating_add(cand.stats.total_bytes)
+                > policy.quarantine.max_bytes_per_run
         {
             report.skipped_count += 1;
             continue;
@@ -129,8 +130,7 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
 
         match effective_action {
             ClassAction::Quarantine => {
-                let vol = &policy.volumes[&cand.volume];
-                let q_root = vol.mount_point.join(&policy.quarantine.dir_name);
+                let q_root = resolve_quarantine_root(policy, &cand.root, &cand.volume);
                 match quarantine_candidate(policy, &plan.plan_id, cand, &q_root) {
                     Ok(QuarantineOutcome::Quarantined(manifest)) => {
                         bytes_this_run = bytes_this_run.saturating_add(cand.stats.total_bytes);
@@ -171,8 +171,7 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
                 // Only regenerable caches can ever reach direct delete, and we still
                 // atomically rename aside on the same volume first, recheck open FDs,
                 // then unlink the renamed copy.
-                let vol = &policy.volumes[&cand.volume];
-                let q_root = vol.mount_point.join(&policy.quarantine.dir_name);
+                let q_root = resolve_quarantine_root(policy, &cand.root, &cand.volume);
                 match quarantine_candidate(policy, &plan.plan_id, cand, &q_root)? {
                     QuarantineOutcome::Quarantined(manifest) => {
                         let entry_dir = manifest
@@ -242,16 +241,81 @@ enum QuarantineOutcome {
     RaceRestored(String),
 }
 
+/// Resolve a writable, same-filesystem quarantine root for a candidate.
+///
+/// Priority:
+/// 1. Explicit `roots.<name>.quarantine_dir` (needed when a root sits on its own subvolume/mount)
+/// 2. Explicit `volumes.<name>.quarantine_dir`
+/// 3. For `mount_point == "/"` (read-only on macOS, root-owned on Linux): `<state_dir>/quarantine`
+/// 4. Otherwise `<mount_point>/<quarantine.dir_name>` (e.g. `/Volumes/Dev/.wsgc-quarantine`)
+pub fn resolve_quarantine_root(policy: &Policy, root_name: &str, vol_name: &str) -> PathBuf {
+    if let Some(q) = policy
+        .roots
+        .get(root_name)
+        .and_then(|r| r.quarantine_dir.as_ref())
+    {
+        return q.clone();
+    }
+    if let Some(vol) = policy.volumes.get(vol_name) {
+        if let Some(ref q) = vol.quarantine_dir {
+            return q.clone();
+        }
+        if vol.mount_point == Path::new("/") {
+            return policy.state_dir.join("quarantine");
+        }
+        return vol.mount_point.join(&policy.quarantine.dir_name);
+    }
+    policy.state_dir.join("quarantine")
+}
+
+/// Enumerate all unique configured/fallback quarantine roots across volumes and roots.
+pub fn all_quarantine_roots(policy: &Policy) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.iter().any(|x| x == &p) {
+            roots.push(p);
+        }
+    };
+    for (rname, rcfg) in &policy.roots {
+        push_unique(resolve_quarantine_root(policy, rname, &rcfg.volume));
+    }
+    for (vname, vol) in &policy.volumes {
+        if let Some(ref q) = vol.quarantine_dir {
+            push_unique(q.clone());
+        } else if vol.mount_point == Path::new("/") {
+            push_unique(policy.state_dir.join("quarantine"));
+        } else {
+            push_unique(vol.mount_point.join(&policy.quarantine.dir_name));
+        }
+        let _ = vname;
+    }
+    roots
+}
+
 fn quarantine_candidate(
     policy: &Policy,
     plan_id: &str,
     cand: &Candidate,
     q_root: &Path,
 ) -> Result<QuarantineOutcome> {
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(q_root).map_err(|source| WsgcError::Io {
         path: q_root.to_path_buf(),
         source,
     })?;
+    let q_meta = std::fs::symlink_metadata(q_root).map_err(|source| WsgcError::Io {
+        path: q_root.to_path_buf(),
+        source,
+    })?;
+    if q_meta.dev() != cand.identity.dev {
+        return Err(WsgcError::SafetyViolation(format!(
+            "quarantine_dir {} (dev {}) is on a different filesystem than {} (dev {}); set a same-device quarantine_dir on the root or volume",
+            q_root.display(),
+            q_meta.dev(),
+            cand.path.display(),
+            cand.identity.dev
+        )));
+    }
 
     let now = Utc::now();
     let qid = format!("{}_{}", now.format("%Y%m%dT%H%M%SZ"), cand.id);
@@ -339,8 +403,7 @@ fn revalidate_candidate(cand: &Candidate) -> std::result::Result<(), String> {
 
 pub fn list_quarantine(policy: &Policy) -> Result<Vec<QuarantineManifest>> {
     let mut manifests = Vec::new();
-    for vol in policy.volumes.values() {
-        let q_root = vol.mount_point.join(&policy.quarantine.dir_name);
+    for q_root in all_quarantine_roots(policy) {
         let Ok(entries) = std::fs::read_dir(&q_root) else {
             continue;
         };
@@ -729,6 +792,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -778,5 +842,114 @@ mod tests {
         // Branches MUST be 100% preserved!
         run_git(&repo, &["rev-parse", "--verify", "refs/heads/feature/keep-local"]);
         run_git(&repo, &["rev-parse", "--verify", "refs/heads/feature/keep-ext"]);
+    }
+
+    #[test]
+    fn resolve_quarantine_root_avoids_slash_and_allows_single_oversized_candidate() {
+        use crate::config::VolumeConfig;
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let custom_vol_q = tmp.path().join("vol-q");
+        let custom_root_q = tmp.path().join("root-q");
+        let root_path = tmp.path().join("proj-root");
+        let target = root_path.join("big-cache");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("blob.bin"), vec![1u8; 4096]).unwrap();
+
+        let mut policy = Policy::parse_str("version = 1\nmode = \"quarantine\"\n").unwrap();
+        policy.state_dir = state_dir.clone();
+        policy.quarantine.max_bytes_per_run = 1024; // smaller than candidate!
+        policy.volumes.insert(
+            "slash".into(),
+            VolumeConfig {
+                mount_point: PathBuf::from("/"),
+                uuid: None,
+                quarantine_dir: None,
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        // Fallback for `/` must use state_dir/quarantine, NEVER `/.wsgc-quarantine`!
+        assert_eq!(
+            resolve_quarantine_root(&policy, "missing", "slash"),
+            state_dir.join("quarantine")
+        );
+
+        // Explicit volume quarantine_dir overrides fallback, and root quarantine_dir overrides volume!
+        policy.volumes.get_mut("slash").unwrap().quarantine_dir = Some(custom_vol_q.clone());
+        assert_eq!(
+            resolve_quarantine_root(&policy, "missing", "slash"),
+            custom_vol_q
+        );
+        policy.roots.insert(
+            "r1".into(),
+            crate::config::RootConfig {
+                volume: "slash".into(),
+                path: root_path.clone(),
+                kind: crate::config::RootKind::Projects,
+                quarantine_dir: Some(custom_root_q.clone()),
+                allow_project_config: false,
+                budget_gib: None,
+                require_lease: false,
+                protect: Vec::new(),
+                opt_in_subdirs: Vec::new(),
+                classes: BTreeMap::new(),
+            },
+        );
+        assert_eq!(resolve_quarantine_root(&policy, "r1", "slash"), custom_root_q);
+
+        // A single eligible candidate larger than max_bytes_per_run must NOT starve forever!
+        let identity = FileIdentity::capture(&target).unwrap();
+        let plan = Plan {
+            schema: 1,
+            plan_id: "plan-oversized".into(),
+            created_at: Utc::now(),
+            mode: Mode::Quarantine,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: vec![Candidate {
+                id: "cand_0001".into(),
+                root: "r1".into(),
+                volume: "slash".into(),
+                path: target.clone(),
+                sanitized_name: "big-cache".into(),
+                class: ArtifactClass::BuildCache,
+                identity,
+                stats: DirStats {
+                    total_bytes: 4096,
+                    file_count: 1,
+                    newest_mtime_secs: 0,
+                    extension_bytes: BTreeMap::new(),
+                    markers: Vec::new(),
+                },
+                idle_hours: 100.0,
+                required_idle_hours: 48,
+                intended_action: ClassAction::Quarantine,
+                eligible: true,
+                verdicts: Vec::new(),
+                block_reasons: Vec::new(),
+            }],
+            collectors: Vec::new(),
+            radar: Default::default(),
+            provenance: Default::default(),
+        };
+
+        let report = apply_plan(&policy, &plan).unwrap();
+        assert_eq!(report.applied_count, 1);
+        assert_eq!(report.quarantined_bytes, 4096);
+        assert!(!target.exists());
+        let manifests = list_quarantine(&policy).unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert!(manifests[0].payload_path.starts_with(&custom_root_q));
     }
 }

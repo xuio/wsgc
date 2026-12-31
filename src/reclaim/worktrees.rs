@@ -1617,6 +1617,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -1633,6 +1634,7 @@ mod tests {
                 volume: "v".into(),
                 path: tmp.path().join("projects"),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: true,
                 budget_gib: None,
                 require_lease: false,
@@ -1702,6 +1704,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -1718,6 +1721,7 @@ mod tests {
                 volume: "v".into(),
                 path: tmp.path().join("projects"),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: true,
                 budget_gib: None,
                 require_lease: false,
@@ -1924,6 +1928,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -1940,6 +1945,7 @@ mod tests {
                 volume: "v".into(),
                 path: tmp.path().join("projects"),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,

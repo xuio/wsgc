@@ -501,6 +501,10 @@ pub struct SystemJunkCollectorConfig {
     /// Opt-in action for aged/pattern-matched user Trash entries (defaults to strictly `report`).
     #[serde(default)]
     pub trash_action: CollectorAction,
+    /// When `trash_action = "prune"`, allow pruning general Trash entries older than
+    /// `trash_idle_hours` (set `false` to prune ONLY entries matching `trash_prune_patterns`).
+    #[serde(default = "default_true")]
+    pub trash_prune_general: bool,
     /// Minimum idle hours before general user Trash entries are eligible when `trash_action = "prune"`.
     #[serde(default = "default_trash_idle_hours")]
     pub trash_idle_hours: u64,
@@ -530,6 +534,7 @@ impl Default for SystemJunkCollectorConfig {
             scan_large_stale_logs: true,
             min_size_mib: default_system_junk_min_mib(),
             trash_action: CollectorAction::Report,
+            trash_prune_general: true,
             trash_idle_hours: default_trash_idle_hours(),
             trash_prune_patterns: Vec::new(),
             trash_pattern_idle_hours: default_trash_pattern_idle_hours(),
@@ -1124,6 +1129,10 @@ pub struct VolumeConfig {
     pub mount_point: PathBuf,
     #[serde(default)]
     pub uuid: Option<String>,
+    /// Optional explicit writable same-device quarantine directory for this volume
+    /// (required when `mount_point = "/"` on read-only/unprivileged roots).
+    #[serde(default)]
+    pub quarantine_dir: Option<PathBuf>,
     #[serde(default)]
     pub optional: bool,
     #[serde(default = "default_warn_pct")]
@@ -1165,6 +1174,10 @@ pub struct RootConfig {
     pub path: PathBuf,
     #[serde(default)]
     pub kind: RootKind,
+    /// Optional explicit writable same-device quarantine directory for this root
+    /// (overrides volume quarantine dir; essential for separate subvolume mounts like `/srv/share`).
+    #[serde(default)]
+    pub quarantine_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub allow_project_config: bool,
     #[serde(default)]
@@ -1279,9 +1292,15 @@ impl Policy {
         }
         for v in self.volumes.values_mut() {
             v.mount_point = expand_tilde(&v.mount_point);
+            if let Some(ref mut q) = v.quarantine_dir {
+                *q = expand_tilde(q);
+            }
         }
         for r in self.roots.values_mut() {
             r.path = expand_tilde(&r.path);
+            if let Some(ref mut q) = r.quarantine_dir {
+                *q = expand_tilde(q);
+            }
         }
         for q in self.external_queues.values_mut() {
             if let Some(ref mut d) = q.jobs_dir {
@@ -1347,7 +1366,41 @@ impl Policy {
                 "quarantine.dir_name must be a single directory name".into(),
             ));
         }
+        for (vname, vol) in &self.volumes {
+            if let Some(ref qdir) = vol.quarantine_dir {
+                if !qdir.is_absolute() {
+                    return Err(WsgcError::Config(format!(
+                        "volume '{}' quarantine_dir must be absolute: {}",
+                        vname,
+                        qdir.display()
+                    )));
+                }
+                if qdir == Path::new("/") || crate::fs::is_hard_denied_root(qdir) {
+                    return Err(WsgcError::SafetyViolation(format!(
+                        "volume '{}' quarantine_dir points to hard-denied path: {}",
+                        vname,
+                        qdir.display()
+                    )));
+                }
+            }
+        }
         for (name, root) in &self.roots {
+            if let Some(ref qdir) = root.quarantine_dir {
+                if !qdir.is_absolute() {
+                    return Err(WsgcError::Config(format!(
+                        "root '{}' quarantine_dir must be absolute: {}",
+                        name,
+                        qdir.display()
+                    )));
+                }
+                if qdir == Path::new("/") || crate::fs::is_hard_denied_root(qdir) {
+                    return Err(WsgcError::SafetyViolation(format!(
+                        "root '{}' quarantine_dir points to hard-denied path: {}",
+                        name,
+                        qdir.display()
+                    )));
+                }
+            }
             if !self.volumes.contains_key(&root.volume) {
                 return Err(WsgcError::Config(format!(
                     "root '{}' references unknown volume '{}'",

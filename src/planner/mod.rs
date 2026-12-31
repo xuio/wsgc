@@ -3799,6 +3799,7 @@ mod tests {
             VolumeConfig {
                 mount_point: PathBuf::from("/"),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 50,
@@ -3815,6 +3816,7 @@ mod tests {
                 volume: "root".into(),
                 path: proj_root.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: true,
                 budget_gib: None,
                 require_lease: false,
@@ -4117,6 +4119,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -4133,6 +4136,7 @@ mod tests {
                 volume: "v".into(),
                 path: projects.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,
@@ -4338,6 +4342,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -4369,6 +4374,7 @@ mod tests {
                 volume: "v".into(),
                 path: projects.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,
@@ -4599,6 +4605,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -4645,6 +4652,7 @@ mod tests {
                 volume: "v".into(),
                 path: projects_root.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,
@@ -4659,6 +4667,7 @@ mod tests {
                 volume: "v".into(),
                 path: spice_root.clone(),
                 kind: RootKind::WorkerPool,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,
@@ -4974,6 +4983,7 @@ mod tests {
         let hit_nested = find_held_enclosing_cargo_lock(&proto_deps, &proj)
             .expect("expected held enclosing target/.cargo-lock from proto-target/release/deps");
         assert_eq!(hit_nested, crate::detectors::canonical_or_raw(&root_lock));
+        unsafe { libc::flock(f_root.as_raw_fd(), libc::LOCK_UN) };
         drop(f_root);
 
         // Hold exclusive flock ONLY on `target/proto-target/.cargo-lock`:
@@ -4991,6 +5001,7 @@ mod tests {
         let hit_proto = find_held_enclosing_cargo_lock(&proto_deps, &proj)
             .expect("expected held proto-target/.cargo-lock");
         assert_eq!(hit_proto, crate::detectors::canonical_or_raw(&proto_lock));
+        unsafe { libc::flock(f_proto.as_raw_fd(), libc::LOCK_UN) };
         drop(f_proto);
 
         assert!(find_held_enclosing_cargo_lock(&proto_deps, &proj).is_none());
@@ -5180,6 +5191,7 @@ mod tests {
             VolumeConfig {
                 mount_point: tmp.path().to_path_buf(),
                 uuid: None,
+                quarantine_dir: None,
                 optional: false,
                 warn_free_percent: 15.0,
                 warn_free_gib: 1,
@@ -5225,6 +5237,7 @@ mod tests {
                 volume: "v".into(),
                 path: exp_root.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: false,
                 budget_gib: None,
                 require_lease: false,

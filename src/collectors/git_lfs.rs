@@ -591,6 +591,7 @@ mod tests {
                 volume: "root".into(),
                 path: projects_root.clone(),
                 kind: RootKind::Projects,
+                quarantine_dir: None,
                 allow_project_config: true,
                 budget_gib: None,
                 require_lease: false,
