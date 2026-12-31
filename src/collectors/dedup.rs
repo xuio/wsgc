@@ -1176,9 +1176,9 @@ pub fn collect_with_index(
     {
         let mut items = Vec::with_capacity(cached_groups.len());
         let cow_hint = if cfg!(target_os = "macos") {
-            "APFS clonefile (cp -c) or remove redundant copy"
+            "lossless APFS CoW clonefile (cp -c; keeps all paths & checksums)"
         } else {
-            "btrfs/xfs reflink (cp --reflink=always) or remove redundant copy"
+            "lossless btrfs/xfs reflink (cp --reflink=always; keeps all paths & checksums)"
         };
         for g in cached_groups {
             if is_hard_denied_path(&g.canonical)
@@ -1680,9 +1680,9 @@ pub fn collect_with_index(
         // store the canonical path in `path` and duplicate count in `label`, and list
         // duplicate copy paths in `prune_op` (visible in `wsgc explain col_XXXX` & JSON!).
         let cow_hint = if cfg!(target_os = "macos") {
-            "APFS clonefile (cp -c) or remove redundant copy"
+            "lossless APFS CoW clonefile (cp -c; keeps all paths & checksums)"
         } else {
-            "btrfs/xfs reflink (cp --reflink=always) or remove redundant copy"
+            "lossless btrfs/xfs reflink (cp --reflink=always; keeps all paths & checksums)"
         };
         let label = format!(
             "{}x {} identical: {} (+{} copy; {})",

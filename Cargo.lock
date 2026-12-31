@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "wsgc"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "blake3",
  "chrono",

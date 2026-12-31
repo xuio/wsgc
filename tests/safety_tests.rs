@@ -1063,10 +1063,12 @@ fn surgical_cargo_intermediate_pruning_deletes_deps_and_preserves_release_binari
     let target = proj.join("target");
     let rel_deps = target.join("release/deps");
     let rel_fp = target.join("release/.fingerprint");
+    let dbg_fp = target.join("debug/.fingerprint");
     let proto_target = target.join("proto-target");
     let proto_deps = proto_target.join("release/deps");
     std::fs::create_dir_all(&rel_deps).unwrap();
     std::fs::create_dir_all(&rel_fp).unwrap();
+    std::fs::create_dir_all(&dbg_fp).unwrap();
     std::fs::create_dir_all(&proto_deps).unwrap();
 
     std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"fastspice\"\n").unwrap();
@@ -1084,8 +1086,11 @@ fn surgical_cargo_intermediate_pruning_deletes_deps_and_preserves_release_binari
     // 17 MiB real non-zero payloads in both `deps/` directories (above 16 MiB surgical threshold).
     std::fs::write(rel_deps.join("libfoo.rlib"), vec![0xABu8; 17 * 1024 * 1024]).unwrap();
     std::fs::write(proto_deps.join("libbar.rlib"), vec![0xCDu8; 17 * 1024 * 1024]).unwrap();
-    // Small `.fingerprint` (< 16 MiB) must NOT be emitted as noisy spam.
+    // Small `release/.fingerprint` (< 16 MiB) MUST be paired with `release/deps` so Cargo rebuilds
+    // cleanly afterwards, whereas an unpaired tiny `debug/.fingerprint` (no >=16 MiB `debug/deps`)
+    // must NOT be emitted as noisy spam.
     std::fs::write(rel_fp.join("tiny.json"), b"{}").unwrap();
+    std::fs::write(dbg_fp.join("tiny.json"), b"{}").unwrap();
 
     // Compiled release binaries sitting directly under profile dirs — MUST survive byte-for-byte!
     let compare_bin = target.join("release/my-compare-bin");
@@ -1150,22 +1155,31 @@ fn surgical_cargo_intermediate_pruning_deletes_deps_and_preserves_release_binari
     );
     drop(lock_file);
 
-    // 2. Unlocked plan + Mode::Enforce Delete: deletes ONLY both `deps/` dirs!
+    // 2. Unlocked plan + Mode::Enforce Delete: deletes both `deps/` dirs AND paired `release/.fingerprint`,
+    //    while leaving unpaired tiny `debug/.fingerprint` untouched!
     let plan = build_plan(&policy).unwrap();
     let mut paths: Vec<PathBuf> = plan.candidates.iter().map(|c| c.path.clone()).collect();
     paths.sort();
-    let mut expected = vec![rel_deps.clone(), proto_deps.clone()];
+    let mut expected = vec![rel_fp.clone(), rel_deps.clone(), proto_deps.clone()];
     expected.sort();
     assert_eq!(
         paths, expected,
-        "expected ONLY the two >=16 MiB deps/ subdirs, got {:?}",
+        "expected the two >=16 MiB deps/ subdirs plus paired release/.fingerprint, got {:?}",
         paths
     );
     assert!(plan.candidates.iter().all(|c| c.eligible));
 
     let report = apply_plan(&policy, &plan).unwrap();
-    assert_eq!(report.applied_count, 2);
+    assert_eq!(report.applied_count, 3);
     assert!(!rel_deps.exists(), "target/release/deps should be deleted");
+    assert!(
+        !rel_fp.exists(),
+        "paired target/release/.fingerprint should be deleted alongside release/deps"
+    );
+    assert!(
+        dbg_fp.exists(),
+        "unpaired tiny debug/.fingerprint should remain untouched"
+    );
     assert!(
         !proto_deps.exists(),
         "target/proto-target/release/deps should be deleted"
@@ -1301,4 +1315,130 @@ fn wsgc_keep_marker_blocks_project_target_in_plan() {
     let report = apply_plan(&policy, &plan).unwrap();
     assert_eq!(report.applied_count, 0);
     assert!(target.join("artifact.bin").is_file());
+}
+
+#[test]
+fn cargo_build_rebuilds_cleanly_after_surgical_deps_and_fingerprint_prune() {
+    use std::process::Command;
+
+    // Skip cleanly only if `cargo` is unavailable in a minimal test environment.
+    if Command::new("cargo").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("projects/surgical-probe");
+    let lib_crate = proj.join("helper");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(lib_crate.join("src")).unwrap();
+
+    // Pure-std offline workspace (bin + local path lib crate) so it works offline in Nix sandbox too!
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        r#"[package]
+name = "surgical_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+helper = { path = "helper" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/main.rs"),
+        "fn main() { println!(\"ok:{}\", helper::answer()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lib_crate.join("Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lib_crate.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+
+    // 1. Initial `cargo build --release`
+    let build1 = Command::new("cargo")
+        .args(["build", "--release", "--offline"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        build1.status.success(),
+        "initial cargo build failed: {}",
+        String::from_utf8_lossy(&build1.stderr)
+    );
+
+    let bin_path = proj.join("target/release/surgical_probe");
+    let rel_deps = proj.join("target/release/deps");
+    let rel_fp = proj.join("target/release/.fingerprint");
+    assert!(bin_path.is_file());
+    assert!(rel_deps.is_dir());
+    assert!(rel_fp.is_dir());
+
+    // Pad `deps/` past the 16 MiB surgical threshold while leaving real `.fingerprint/` tiny (< 1 MiB).
+    std::fs::write(rel_deps.join("dummy-pad.rlib"), vec![0x5Au8; 17 * 1024 * 1024]).unwrap();
+
+    // 2. Plan & apply surgical cleanup with `preserve_release_binaries = true`
+    let mut policy = base_policy(tmp.path(), Mode::Enforce);
+    let bc = policy
+        .roots
+        .get_mut("projects")
+        .unwrap()
+        .classes
+        .get_mut(&ArtifactClass::BuildCache)
+        .unwrap();
+    bc.action = ClassAction::Delete;
+    bc.idle_hours = 0;
+    bc.preserve_release_binaries = true;
+
+    let plan = build_plan(&policy).unwrap();
+    assert!(
+        plan.candidates.iter().any(|c| c.path == rel_deps && c.eligible),
+        "expected release/deps candidate, got {:?}",
+        plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
+    );
+    assert!(
+        plan.candidates.iter().any(|c| c.path == rel_fp && c.eligible),
+        "expected paired release/.fingerprint candidate (<16 MiB), got {:?}",
+        plan.candidates.iter().map(|c| &c.path).collect::<Vec<_>>()
+    );
+
+    let report = apply_plan(&policy, &plan).unwrap();
+    assert!(report.applied_count >= 2);
+    assert!(!rel_deps.exists(), "release/deps should be pruned");
+    assert!(
+        !rel_fp.exists(),
+        "release/.fingerprint should be pruned alongside release/deps"
+    );
+
+    // 3. Pre-existing release binary MUST survive AND execute cleanly!
+    assert!(bin_path.is_file(), "release binary must survive surgical prune");
+    let run_before = Command::new(&bin_path).output().unwrap();
+    assert!(run_before.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_before.stdout).trim(), "ok:42");
+
+    // 4. Subsequent `cargo build --release` (even after editing helper) MUST rebuild 100% cleanly!
+    std::fs::write(
+        lib_crate.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 43 }\n",
+    )
+    .unwrap();
+    let build2 = Command::new("cargo")
+        .args(["build", "--release", "--offline"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        build2.status.success(),
+        "cargo rebuild after surgical deps+.fingerprint prune failed: {}",
+        String::from_utf8_lossy(&build2.stderr)
+    );
+    let run_after = Command::new(&bin_path).output().unwrap();
+    assert!(run_after.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_after.stdout).trim(), "ok:43");
 }

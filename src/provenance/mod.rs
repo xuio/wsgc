@@ -1171,9 +1171,14 @@ fn collect_dir_nudge_candidates<'a>(
             .map(|h| h <= cfg.exhaustion_alert_hours)
             .unwrap_or(false);
 
+    let now_pin = Utc::now();
     let mut best_by_key: BTreeMap<String, (&'a ProvenanceRecord, &'static str)> = BTreeMap::new();
     for r in records {
         if r.agent_tagged_disposable {
+            continue;
+        }
+        // Suppress advisory nudges (including `file_count_storm`) for explicitly pinned `.wsgc-keep` dirs.
+        if crate::detectors::keep_marker::find_active_keep_pin(&r.path, None, now_pin).is_some() {
             continue;
         }
         let is_ai = r.origin == ArtifactOrigin::AiAgent;

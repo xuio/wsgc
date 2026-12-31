@@ -1061,45 +1061,33 @@ fn scan_root(
             if preserve_release_binaries && is_verified_cargo_target_dir(cache_path, proj_dir) {
                 // Surgical mode: target ONLY intermediate Cargo subdirs (`deps/`, `incremental/`,
                 // `build/`, `.fingerprint/`, `examples/`, `doc/`, `tmp/`, `flycheck*`, etc.)
-                // >= 16 MiB so compiled binaries in `target/<profile>/<bin>` stay 100% intact.
+                // >= 16 MiB so compiled binaries in `target/<profile>/<bin>` stay 100% intact,
+                // AND always pair `.fingerprint/` of any profile whose `deps/` or `build/` is
+                // pruned (even if `.fingerprint/` is < 16 MiB) so `cargo build` rebuilds cleanly.
                 // Never fall back to deleting the whole `target/` if 0 intermediate subdirs qualify.
-                for sub_path in find_cargo_intermediate_subdirs(cache_path, expected_dev) {
-                    let sub_rel = sub_path
-                        .strip_prefix(proj_dir)
-                        .unwrap_or(&sub_path)
-                        .to_string_lossy();
-                    if eff.protect_globs.is_match(sub_rel.as_ref())
-                        || is_hard_denied_path(&sub_path)
-                    {
-                        continue;
-                    }
-                    if let Ok(Some(cand)) = evaluate_candidate(
-                        root_name,
-                        &rcfg.volume,
-                        &rcfg.path,
-                        &sub_path,
-                        proj_dir,
-                        cache_class,
-                        expected_dev,
-                        now,
-                        req_idle,
-                        action,
-                        enabled,
-                        false,
-                        rcfg.require_lease,
-                        false,
-                        t3_snap,
-                        proc_snap,
-                        lease_store,
-                        ext_queues,
-                        dir_cache,
-                        delta,
-                        None,
-                        Some(MIN_CARGO_INTERMEDIATE_BYTES),
-                    ) {
-                        out.push(cand);
-                    }
-                }
+                let surgical_cands = evaluate_cargo_intermediates_surgical(
+                    root_name,
+                    &rcfg.volume,
+                    &rcfg.path,
+                    cache_path,
+                    proj_dir,
+                    proj_dir,
+                    cache_class,
+                    expected_dev,
+                    now,
+                    req_idle,
+                    action,
+                    enabled,
+                    rcfg.require_lease,
+                    &eff.protect_globs,
+                    t3_snap,
+                    proc_snap,
+                    lease_store,
+                    ext_queues,
+                    dir_cache,
+                    delta,
+                );
+                out.extend(surgical_cands);
             } else if let Ok(Some(cand)) = evaluate_candidate(
                 root_name,
                 &rcfg.volume,
@@ -1230,47 +1218,33 @@ fn scan_root(
                         if preserve_release_binaries
                             && is_verified_cargo_target_dir(wt_cache, wt_dir)
                         {
-                            for sub_path in find_cargo_intermediate_subdirs(wt_cache, expected_dev)
-                            {
-                                let sub_rel = sub_path
-                                    .strip_prefix(proj_dir)
-                                    .unwrap_or(&sub_path)
-                                    .to_string_lossy();
-                                if eff.protect_globs.is_match(sub_rel.as_ref())
-                                    || is_hard_denied_path(&sub_path)
-                                {
-                                    continue;
-                                }
-                                if let Ok(Some(cand)) = evaluate_candidate(
-                                    root_name,
-                                    &rcfg.volume,
-                                    &rcfg.path,
-                                    &sub_path,
-                                    wt_dir,
-                                    ArtifactClass::WorktreeDehydrate,
-                                    expected_dev,
-                                    now,
-                                    req_idle,
-                                    action,
-                                    enabled,
-                                    false,
-                                    rcfg.require_lease,
-                                    false,
-                                    t3_snap,
-                                    proc_snap,
-                                    lease_store,
-                                    ext_queues,
-                                    dir_cache,
-                                    delta,
-                                    None,
-                                    Some(MIN_CARGO_INTERMEDIATE_BYTES),
-                                ) {
-                                    wt_cache_bytes =
-                                        wt_cache_bytes.saturating_add(cand.stats.total_bytes);
-                                    local_captured =
-                                        local_captured.saturating_add(cand.stats.total_bytes);
-                                    local_cands.push(cand);
-                                }
+                            for cand in evaluate_cargo_intermediates_surgical(
+                                root_name,
+                                &rcfg.volume,
+                                &rcfg.path,
+                                wt_cache,
+                                wt_dir,
+                                proj_dir,
+                                ArtifactClass::WorktreeDehydrate,
+                                expected_dev,
+                                now,
+                                req_idle,
+                                action,
+                                enabled,
+                                rcfg.require_lease,
+                                &eff.protect_globs,
+                                t3_snap,
+                                proc_snap,
+                                lease_store,
+                                ext_queues,
+                                dir_cache,
+                                delta,
+                            ) {
+                                wt_cache_bytes =
+                                    wt_cache_bytes.saturating_add(cand.stats.total_bytes);
+                                local_captured =
+                                    local_captured.saturating_add(cand.stats.total_bytes);
+                                local_cands.push(cand);
                             }
                         } else if let Ok(Some(cand)) = evaluate_candidate(
                             root_name,
@@ -1961,6 +1935,130 @@ fn find_held_enclosing_cargo_lock(target_path: &Path, parent_project: &Path) -> 
         cur = dir.parent();
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cargo_intermediates_surgical(
+    root_name: &str,
+    volume_name: &str,
+    root_path: &Path,
+    target_dir: &Path,
+    parent_project: &Path,
+    protect_base: &Path,
+    cache_class: ArtifactClass,
+    expected_dev: u64,
+    now: DateTime<Utc>,
+    req_idle: u64,
+    action: ClassAction,
+    enabled: bool,
+    require_lease: bool,
+    protect_globs: &globset::GlobSet,
+    t3_snap: &T3Snapshot,
+    proc_snap: &ProcessSnapshot,
+    lease_store: &LeaseStore,
+    ext_queues: &ExternalQueuesSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+) -> Vec<Candidate> {
+    let subdirs = find_cargo_intermediate_subdirs(target_dir, expected_dev);
+    let mut non_fp: Vec<PathBuf> = Vec::new();
+    let mut fingerprints: Vec<PathBuf> = Vec::new();
+
+    for sub_path in subdirs {
+        let sub_rel = sub_path
+            .strip_prefix(protect_base)
+            .unwrap_or(&sub_path)
+            .to_string_lossy();
+        if protect_globs.is_match(sub_rel.as_ref()) || is_hard_denied_path(&sub_path) {
+            continue;
+        }
+        if sub_path.file_name().and_then(|s| s.to_str()) == Some(".fingerprint") {
+            fingerprints.push(sub_path);
+        } else {
+            non_fp.push(sub_path);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut profiles_with_deps_or_build: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+
+    for sub_path in non_fp {
+        if let Ok(Some(cand)) = evaluate_candidate(
+            root_name,
+            volume_name,
+            root_path,
+            &sub_path,
+            parent_project,
+            cache_class,
+            expected_dev,
+            now,
+            req_idle,
+            action,
+            enabled,
+            false,
+            require_lease,
+            false,
+            t3_snap,
+            proc_snap,
+            lease_store,
+            ext_queues,
+            dir_cache,
+            delta,
+            None,
+            Some(MIN_CARGO_INTERMEDIATE_BYTES),
+        ) {
+            let name = sub_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(name, "deps" | "build")
+                && let Some(profile_dir) = sub_path.parent()
+            {
+                profiles_with_deps_or_build.insert(profile_dir.to_path_buf());
+            }
+            out.push(cand);
+        }
+    }
+
+    // Always pair `.fingerprint/` with sibling `deps/` or `build/` in the SAME profile
+    // (even when `.fingerprint/` is below 16 MiB) so Cargo never sees stale fingerprints
+    // pointing to deleted `.rlib`s on the next `cargo build`.
+    for fp_path in fingerprints {
+        let paired_with_deps = fp_path
+            .parent()
+            .is_some_and(|p| profiles_with_deps_or_build.contains(p));
+        let min_bytes = if paired_with_deps {
+            None
+        } else {
+            Some(MIN_CARGO_INTERMEDIATE_BYTES)
+        };
+        if let Ok(Some(cand)) = evaluate_candidate(
+            root_name,
+            volume_name,
+            root_path,
+            &fp_path,
+            parent_project,
+            cache_class,
+            expected_dev,
+            now,
+            req_idle,
+            action,
+            enabled,
+            false,
+            require_lease,
+            false,
+            t3_snap,
+            proc_snap,
+            lease_store,
+            ext_queues,
+            dir_cache,
+            delta,
+            None,
+            min_bytes,
+        ) {
+            out.push(cand);
+        }
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
