@@ -9,10 +9,143 @@ use crate::fs::{
 };
 use chrono::{DateTime, Utc};
 use jwalk::rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+/// Minimum bytes a native self-pruning cache command (`brew cleanup`, `uv cache prune`,
+/// `pnpm store prune`, `go clean -cache`) must actually free to be counted as a real
+/// reclamation. Reclaiming less than this arms a 24h no-op cooldown so scheduled runs
+/// do not spin repeatedly on caches whose retained contents are newer than the tool's
+/// internal prune window (e.g. `brew cleanup --prune=7`).
+pub const NATIVE_PRUNE_NOOP_MIN_BYTES: u64 = 1024 * 1024;
+
+/// Cooldown window (24h) after a native cache prune reclaims `< NATIVE_PRUNE_NOOP_MIN_BYTES`.
+pub const NATIVE_PRUNE_COOLDOWN_SECS: i64 = 24 * 3600;
+
+/// If a cooled-down cache grows by at least this much (`64 MiB`), invalidate the cooldown
+/// early so newly accumulated bloat can be pruned promptly.
+pub const NATIVE_PRUNE_GROWTH_RESET_BYTES: u64 = 64 * 1024 * 1024;
+
+const CACHE_PRUNE_COOLDOWNS_FILE: &str = "cache_prune_cooldowns.json";
+const COOLDOWN_RETENTION_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachePruneCooldownEntry {
+    pub last_noop_unix: i64,
+    pub observed_bytes: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachePruneCooldowns {
+    #[serde(default)]
+    pub entries: BTreeMap<String, CachePruneCooldownEntry>,
+}
+
+/// Returns `true` for collector operations backed by a tool-native cache pruner whose
+/// actual space savings may be smaller than the directory's total size.
+pub fn is_native_cache_prune_op(op: &CollectorPruneOp) -> bool {
+    matches!(
+        op,
+        CollectorPruneOp::UvCachePrune
+            | CollectorPruneOp::BrewCleanup { .. }
+            | CollectorPruneOp::PnpmStorePrune
+            | CollectorPruneOp::GoCleanCache
+    )
+}
+
+fn cooldown_key(path: &Path) -> String {
+    canonical_or_raw(path).to_string_lossy().into_owned()
+}
+
+pub fn load_prune_cooldowns(state_dir: &Path) -> CachePruneCooldowns {
+    let path = state_dir.join(CACHE_PRUNE_COOLDOWNS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return CachePruneCooldowns::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_prune_cooldowns(state_dir: &Path, cooldowns: &CachePruneCooldowns) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let path = state_dir.join(CACHE_PRUNE_COOLDOWNS_FILE);
+    let tmp = state_dir.join(format!(
+        ".{}.tmp.{}",
+        CACHE_PRUNE_COOLDOWNS_FILE,
+        std::process::id()
+    ));
+    let Ok(raw) = serde_json::to_string_pretty(cooldowns) else {
+        return;
+    };
+    if std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn record_prune_noop(
+    state_dir: &Path,
+    path: &Path,
+    now_unix: i64,
+    observed_bytes: u64,
+    reclaimed_bytes: u64,
+) {
+    let mut cooldowns = load_prune_cooldowns(state_dir);
+    cooldowns
+        .entries
+        .retain(|_, e| now_unix.saturating_sub(e.last_noop_unix) <= COOLDOWN_RETENTION_SECS);
+    cooldowns.entries.insert(
+        cooldown_key(path),
+        CachePruneCooldownEntry {
+            last_noop_unix: now_unix,
+            observed_bytes,
+            reclaimed_bytes,
+        },
+    );
+    save_prune_cooldowns(state_dir, &cooldowns);
+}
+
+pub fn clear_prune_cooldown(state_dir: &Path, path: &Path) {
+    let mut cooldowns = load_prune_cooldowns(state_dir);
+    let k1 = cooldown_key(path);
+    let k2 = path.to_string_lossy().into_owned();
+    let removed = cooldowns.entries.remove(&k1).is_some()
+        || (k2 != k1 && cooldowns.entries.remove(&k2).is_some());
+    if removed {
+        save_prune_cooldowns(state_dir, &cooldowns);
+    }
+}
+
+impl CachePruneCooldowns {
+    pub fn active_block(&self, path: &Path, current_bytes: u64, now_unix: i64) -> Option<String> {
+        let k1 = cooldown_key(path);
+        let entry = self
+            .entries
+            .get(&k1)
+            .or_else(|| self.entries.get(path.to_string_lossy().as_ref()))?;
+        let elapsed = now_unix.saturating_sub(entry.last_noop_unix);
+        if !(0..NATIVE_PRUNE_COOLDOWN_SECS).contains(&elapsed) {
+            return None;
+        }
+        if current_bytes
+            >= entry
+                .observed_bytes
+                .saturating_add(NATIVE_PRUNE_GROWTH_RESET_BYTES)
+        {
+            return None;
+        }
+        let remaining_hours = ((NATIVE_PRUNE_COOLDOWN_SECS - elapsed) as f64) / 3600.0;
+        Some(format!(
+            "recent native prune reclaimed {} (24h cooldown, {:.1}h remaining)",
+            crate::planner::explain::format_bytes(entry.reclaimed_bytes),
+            remaining_hours
+        ))
+    }
+}
 
 /// Stat-stability tier (10 minutes) for package cache directory measurements.
 /// Any write still invalidates immediately via `(dev, top_mtime, top_ctime)`, and
@@ -67,6 +200,21 @@ pub fn collect_with_delta(
     delta: Option<&FsChangeDelta>,
     next_id: &mut usize,
 ) -> CollectorReport {
+    collect_with_state_dir(cfg, None, now, proc_snap, dir_cache, delta, next_id)
+}
+
+/// Full collector entry point that also honors persisted 24h no-op cooldowns in `state_dir`
+/// for native cache pruners (`brew cleanup`, `uv cache prune`, `pnpm store prune`, `go clean`).
+pub fn collect_with_state_dir(
+    cfg: &PackageCachesCollectorConfig,
+    state_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_snap: &ProcessSnapshot,
+    dir_cache: Option<&DirSizeCache>,
+    delta: Option<&FsChangeDelta>,
+    next_id: &mut usize,
+) -> CollectorReport {
+    let cooldowns = state_dir.map(load_prune_cooldowns);
     collect_inner(
         cfg,
         None,
@@ -77,6 +225,7 @@ pub fn collect_with_delta(
             delta,
         },
         None,
+        cooldowns.as_ref(),
         next_id,
     )
 }
@@ -101,6 +250,7 @@ pub fn collect_with_cache_in_home(
             delta: None,
         },
         None,
+        None,
         next_id,
     )
 }
@@ -113,6 +263,7 @@ fn collect_inner(
     proc_snap: &ProcessSnapshot,
     dir_cache: DirCacheView<'_>,
     uv_mutator_override: Option<bool>,
+    cooldowns: Option<&CachePruneCooldowns>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let min_bytes = cfg.min_size_mib * 1024 * 1024;
@@ -152,6 +303,7 @@ fn collect_inner(
                         proc_snap,
                         dir_cache,
                         uv_mutator_active,
+                        cooldowns,
                         &mut local_items,
                     ) {
                         local_matched += 1;
@@ -175,6 +327,7 @@ fn collect_inner(
                     proc_snap,
                     dir_cache,
                     uv_mutator_active,
+                    cooldowns,
                     &mut local_items,
                 ) {
                     local_matched += 1;
@@ -242,6 +395,7 @@ fn collect_inner(
                         proc_snap,
                         dir_cache,
                         uv_mutator_active,
+                        cooldowns,
                         &mut local_items,
                     ) {
                         local_matched += 1;
@@ -264,6 +418,7 @@ fn collect_inner(
                         proc_snap,
                         dir_cache,
                         uv_mutator_active,
+                        cooldowns,
                         &mut local_items,
                     ) {
                         local_matched += 1;
@@ -1483,6 +1638,7 @@ fn inspect_removable_cache_dir(
         proc_snap,
         dir_cache,
         false,
+        None,
         out,
     )
 }
@@ -1501,6 +1657,7 @@ fn inspect_cache_dir(
     proc_snap: &ProcessSnapshot,
     dir_cache: DirCacheView<'_>,
     uv_mutator_active: bool,
+    cooldowns: Option<&CachePruneCooldowns>,
     out: &mut Vec<CollectorItem>,
 ) -> bool {
     let Some(path) = resolve_cache_path(raw_path, home_override) else {
@@ -1577,6 +1734,13 @@ fn inspect_cache_dir(
         if pv.state != ActivityState::Idle {
             blocks.push(format!("os_process: {}", pv.reason));
         }
+    }
+
+    if is_native_cache_prune_op(&prune_op)
+        && let Some(cd) = cooldowns
+        && let Some(reason) = cd.active_block(&path, stats.total_bytes, now.timestamp())
+    {
+        blocks.push(reason);
     }
 
     let eligible = blocks.is_empty();
@@ -4454,6 +4618,7 @@ mod tests {
             &proc_snap,
             empty_cache,
             Some(false),
+            None,
             &mut next_id,
         );
         assert_eq!(rep.items.len(), 1);
@@ -4472,6 +4637,7 @@ mod tests {
             &proc_snap,
             empty_cache,
             Some(true),
+            None,
             &mut next_id,
         );
         assert!(!rep_mut.items[0].eligible);
@@ -4502,6 +4668,7 @@ mod tests {
             &proc_snap,
             empty_cache,
             Some(false),
+            None,
             &mut next_id,
         );
         assert!(!rep_lock.items[0].eligible);
@@ -4529,6 +4696,7 @@ mod tests {
             &proc_snap,
             empty_cache,
             Some(false),
+            None,
             &mut next_id,
         );
         assert!(!rep_wheel.items[0].eligible);
@@ -5408,6 +5576,7 @@ mod tests {
                 delta: Some(&clean_delta),
             },
             None,
+            None,
             &mut next_id,
         );
         assert_eq!(rep_warm.items.len(), rep.items.len());
@@ -5573,5 +5742,114 @@ mod tests {
             "all 4 dirs idle 15m (>= 10m PKG_SCAN_STABLE_SECS) must hit DirSizeCache without delta"
         );
         assert_eq!(misses_after, misses_before);
+    }
+
+    #[test]
+    fn native_cache_noop_cooldown_blocks_within_24h_and_resets_on_expiry_or_growth() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let state_dir = tmp.path().join("state");
+        let brew_dir = home.join("Library/Caches/Homebrew");
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        let f = std::fs::File::create(brew_dir.join("pkg.bottle.tar.gz")).unwrap();
+        let initial_bytes = 5 * 1024 * 1024;
+        f.set_len(initial_bytes).unwrap();
+
+        let now = Utc::now();
+        let cold_ts = (now - chrono::Duration::hours(48)).timestamp();
+        set_mtime_secs(&brew_dir.join("pkg.bottle.tar.gz"), cold_ts);
+        set_mtime_secs(&brew_dir, cold_ts);
+
+        let cfg = PackageCachesCollectorConfig {
+            enabled: true,
+            action: CollectorAction::Prune,
+            idle_hours: 168,
+            native_prune_cooldown_hours: 1,
+            min_size_mib: 1,
+            targets: vec!["homebrew".into()],
+        };
+
+        // 1. Before any cooldown: eligible and reclaimable.
+        let mut next_id = 1;
+        let rep_before = collect_inner(
+            &cfg,
+            Some(home),
+            now,
+            &idle_proc_snap(),
+            DirCacheView {
+                cache: None,
+                delta: None,
+            },
+            None,
+            None,
+            &mut next_id,
+        );
+        assert_eq!(rep_before.items.len(), 1);
+        assert!(rep_before.items[0].eligible);
+        assert!(rep_before.reclaimable_bytes >= initial_bytes);
+
+        // 2. Arm 24h cooldown after a 0-byte no-op prune: MUST block 1h later and report 0 reclaimable!
+        record_prune_noop(&state_dir, &brew_dir, now.timestamp(), initial_bytes, 0);
+        let loaded = load_prune_cooldowns(&state_dir);
+        let mut next_id = 1;
+        let rep_cooled = collect_inner(
+            &cfg,
+            Some(home),
+            now + chrono::Duration::hours(1),
+            &idle_proc_snap(),
+            DirCacheView {
+                cache: None,
+                delta: None,
+            },
+            None,
+            Some(&loaded),
+            &mut next_id,
+        );
+        assert_eq!(rep_cooled.items.len(), 1);
+        assert!(!rep_cooled.items[0].eligible);
+        assert_eq!(rep_cooled.reclaimable_bytes, 0);
+        assert!(
+            rep_cooled.items[0]
+                .block_reasons
+                .iter()
+                .any(|b| b.contains("24h cooldown"))
+        );
+
+        // 3. After 24h expiry: becomes eligible again.
+        let mut next_id = 1;
+        let rep_expired = collect_inner(
+            &cfg,
+            Some(home),
+            now + chrono::Duration::hours(25),
+            &idle_proc_snap(),
+            DirCacheView {
+                cache: None,
+                delta: None,
+            },
+            None,
+            Some(&loaded),
+            &mut next_id,
+        );
+        assert!(rep_expired.items[0].eligible);
+
+        // 4. Growth >= 64 MiB invalidates cooldown early!
+        assert!(
+            loaded
+                .active_block(
+                    &brew_dir,
+                    initial_bytes + NATIVE_PRUNE_GROWTH_RESET_BYTES,
+                    (now + chrono::Duration::hours(1)).timestamp()
+                )
+                .is_none()
+        );
+
+        // 5. Explicit clear removes cooldown immediately.
+        clear_prune_cooldown(&state_dir, &brew_dir);
+        let cleared = load_prune_cooldowns(&state_dir);
+        assert!(
+            cleared
+                .active_block(&brew_dir, initial_bytes, (now + chrono::Duration::hours(1)).timestamp())
+                .is_none()
+        );
     }
 }

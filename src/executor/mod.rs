@@ -42,6 +42,10 @@ pub struct ApplyReport {
     pub applied_count: usize,
     pub quarantined_bytes: u64,
     pub deleted_bytes: u64,
+    #[serde(default)]
+    pub purged_quarantine_count: usize,
+    #[serde(default)]
+    pub purged_quarantine_bytes: u64,
     pub skipped_count: usize,
     pub race_aborted_count: usize,
     pub entries: Vec<JournalEntry>,
@@ -56,6 +60,8 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
         applied_count: 0,
         quarantined_bytes: 0,
         deleted_bytes: 0,
+        purged_quarantine_count: 0,
+        purged_quarantine_bytes: 0,
         skipped_count: 0,
         race_aborted_count: 0,
         entries: Vec::new(),
@@ -219,7 +225,8 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
         }
     }
 
-    // System collectors execute ONLY in Mode::Enforce (never in Report or Quarantine).
+    // System collectors and expired-quarantine purges execute ONLY in Mode::Enforce
+    // (never in Report or Quarantine).
     if policy.mode == Mode::Enforce {
         let (col_applied, col_deleted, col_skipped, col_race, col_entries) =
             crate::collectors::execute_collectors(policy, plan)?;
@@ -231,6 +238,10 @@ pub fn apply_plan(policy: &Policy, plan: &Plan) -> Result<ApplyReport> {
             append_journal(&policy.state_dir, &entry)?;
             report.entries.push(entry);
         }
+
+        let (purged_count, purged_bytes) = purge_expired_quarantine(policy)?;
+        report.purged_quarantine_count = purged_count;
+        report.purged_quarantine_bytes = purged_bytes;
     }
 
     Ok(report)
@@ -951,5 +962,123 @@ mod tests {
         let manifests = list_quarantine(&policy).unwrap();
         assert_eq!(manifests.len(), 1);
         assert!(manifests[0].payload_path.starts_with(&custom_root_q));
+    }
+
+    #[test]
+    fn apply_plan_auto_purges_expired_quarantine_only_in_enforce_mode() {
+        use crate::config::{ArtifactClass, QuarantineConfig, T3Config, VolumeConfig};
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let q_root = tmp.path().join("vol-q");
+        let expired_slot = q_root.join("qid_expired");
+        let fresh_slot = q_root.join("qid_fresh");
+        std::fs::create_dir_all(expired_slot.join("payload")).unwrap();
+        std::fs::create_dir_all(fresh_slot.join("payload")).unwrap();
+        std::fs::write(expired_slot.join("payload/a.bin"), vec![1u8; 2048]).unwrap();
+        std::fs::write(fresh_slot.join("payload/b.bin"), vec![2u8; 4096]).unwrap();
+
+        let now = Utc::now();
+        let expired_m = QuarantineManifest {
+            schema: 1,
+            quarantine_id: "qid_expired".into(),
+            plan_id: "plan-old".into(),
+            candidate_id: "cand_0001".into(),
+            original_path: tmp.path().join("old-item"),
+            payload_path: expired_slot.join("payload"),
+            class: ArtifactClass::BuildCache,
+            size_bytes: 2048,
+            quarantined_at: now - Duration::hours(200),
+            purge_after: now - Duration::hours(1),
+        };
+        let fresh_m = QuarantineManifest {
+            schema: 1,
+            quarantine_id: "qid_fresh".into(),
+            plan_id: "plan-new".into(),
+            candidate_id: "cand_0002".into(),
+            original_path: tmp.path().join("new-item"),
+            payload_path: fresh_slot.join("payload"),
+            class: ArtifactClass::BuildCache,
+            size_bytes: 4096,
+            quarantined_at: now - Duration::hours(1),
+            purge_after: now + Duration::hours(167),
+        };
+        std::fs::write(
+            expired_slot.join("manifest.json"),
+            serde_json::to_string_pretty(&expired_m).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            fresh_slot.join("manifest.json"),
+            serde_json::to_string_pretty(&fresh_m).unwrap(),
+        )
+        .unwrap();
+
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            "v".into(),
+            VolumeConfig {
+                mount_point: tmp.path().to_path_buf(),
+                uuid: None,
+                quarantine_dir: Some(q_root.clone()),
+                optional: false,
+                warn_free_percent: 15.0,
+                warn_free_gib: 1,
+                pressure_free_percent: 10.0,
+                pressure_free_gib: 1,
+                critical_free_percent: 5.0,
+                critical_free_gib: 1,
+            },
+        );
+        let mut policy = Policy {
+            version: 1,
+            mode: Mode::Quarantine,
+            ups_sentinels: Vec::new(),
+            state_dir: tmp.path().join("state"),
+            t3: T3Config {
+                enabled: false,
+                ..Default::default()
+            },
+            quarantine: QuarantineConfig::default(),
+            volumes,
+            roots: BTreeMap::new(),
+            external_queues: BTreeMap::new(),
+            collectors: Default::default(),
+            radar: Default::default(),
+            provenance: Default::default(),
+            unknown_large_mib: 512,
+        };
+        let empty_plan = Plan {
+            schema: 1,
+            plan_id: "plan-auto-purge".into(),
+            created_at: now,
+            mode: Mode::Quarantine,
+            ups_blocked: false,
+            timing_lease_veto: None,
+            detectors: Vec::new(),
+            volumes: BTreeMap::new(),
+            roots: Vec::new(),
+            candidates: Vec::new(),
+            collectors: Vec::new(),
+            radar: Default::default(),
+            provenance: Default::default(),
+        };
+
+        // 1. In Mode::Quarantine: expired quarantine slot MUST NOT be auto-purged!
+        let q_rep = apply_plan(&policy, &empty_plan).unwrap();
+        assert_eq!(q_rep.purged_quarantine_count, 0);
+        assert_eq!(q_rep.purged_quarantine_bytes, 0);
+        assert!(expired_slot.exists());
+        assert!(fresh_slot.exists());
+
+        // 2. In Mode::Enforce: expired slot IS auto-purged, fresh slot stays untouched!
+        policy.mode = Mode::Enforce;
+        let mut enforce_plan = empty_plan;
+        enforce_plan.mode = Mode::Enforce;
+        let e_rep = apply_plan(&policy, &enforce_plan).unwrap();
+        assert_eq!(e_rep.purged_quarantine_count, 1);
+        assert_eq!(e_rep.purged_quarantine_bytes, 2048);
+        assert!(!expired_slot.exists());
+        assert!(fresh_slot.exists());
     }
 }

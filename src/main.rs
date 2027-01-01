@@ -714,11 +714,13 @@ fn dispatch(cli: Cli) -> wsgc::error::Result<ExitCode> {
                     } else {
                         print!("{}", explain::render_plan_summary(&plan));
                         println!(
-                            "\nApply summary (mode={:?}): applied={}, quarantined={}, deleted={}, skipped={}, race_aborted={}",
+                            "\nApply summary (mode={:?}): applied={}, quarantined={}, deleted={}, purged_expired={} ({}), skipped={}, race_aborted={}",
                             report.mode,
                             report.applied_count,
                             explain::format_bytes(report.quarantined_bytes),
                             explain::format_bytes(report.deleted_bytes),
+                            report.purged_quarantine_count,
+                            explain::format_bytes(report.purged_quarantine_bytes),
                             report.skipped_count,
                             report.race_aborted_count,
                         );

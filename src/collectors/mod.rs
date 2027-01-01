@@ -229,8 +229,9 @@ pub fn collect_all_with_profile_delta_and_timings(
                 s.spawn(|| {
                     let started = Instant::now();
                     let mut local_id = 1usize;
-                    let rep = package_caches::collect_with_delta(
+                    let rep = package_caches::collect_with_state_dir(
                         &policy.collectors.package_caches,
+                        Some(&policy.state_dir),
                         now,
                         proc_snap,
                         effective_dir_cache,
@@ -652,23 +653,66 @@ pub fn execute_collectors(
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(format!("collector://{}/{}", item.collector, item.kind)));
 
+            let is_native_cache = package_caches::is_native_cache_prune_op(&item.prune_op);
+            let native_before_bytes = if is_native_cache {
+                item.path
+                    .as_deref()
+                    .and_then(measure_dir_bytes_live)
+                    .unwrap_or(item.size_bytes)
+            } else {
+                0
+            };
+
             match run_prune_op(&item.prune_op) {
                 Ok(PruneResult::Ok(detail)) => {
-                    applied += 1;
-                    deleted_bytes = deleted_bytes.saturating_add(item.reclaimable_bytes);
-                    if !is_lossless_cow {
-                        bytes_this_run = bytes_this_run.saturating_add(item.reclaimable_bytes);
+                    if is_native_cache && let Some(ref cache_path) = item.path {
+                        let after_bytes = if !cache_path.exists() {
+                            0
+                        } else {
+                            measure_dir_bytes_live(cache_path).unwrap_or(native_before_bytes)
+                        };
+                        let outcome = finalize_native_cache_prune(
+                            &policy.state_dir,
+                            cache_path,
+                            native_before_bytes,
+                            after_bytes,
+                            &detail,
+                            Utc::now().timestamp(),
+                        );
+                        deleted_bytes = deleted_bytes.saturating_add(outcome.reclaimed_bytes);
+                        bytes_this_run = bytes_this_run.saturating_add(outcome.reclaimed_bytes);
+                        if outcome.is_noop {
+                            skipped += 1;
+                        } else {
+                            applied += 1;
+                        }
+                        entries.push(JournalEntry {
+                            timestamp: Utc::now(),
+                            plan_id: plan.plan_id.clone(),
+                            candidate_id: item.id.clone(),
+                            path: path_for_journal,
+                            action: format!("collector_prune:{}", item.collector),
+                            outcome: if outcome.is_noop { "noop" } else { "ok" }.into(),
+                            bytes: outcome.reclaimed_bytes,
+                            detail: outcome.detail,
+                        });
+                    } else {
+                        applied += 1;
+                        deleted_bytes = deleted_bytes.saturating_add(item.reclaimable_bytes);
+                        if !is_lossless_cow {
+                            bytes_this_run = bytes_this_run.saturating_add(item.reclaimable_bytes);
+                        }
+                        entries.push(JournalEntry {
+                            timestamp: Utc::now(),
+                            plan_id: plan.plan_id.clone(),
+                            candidate_id: item.id.clone(),
+                            path: path_for_journal,
+                            action: format!("collector_prune:{}", item.collector),
+                            outcome: "ok".into(),
+                            bytes: item.reclaimable_bytes,
+                            detail,
+                        });
                     }
-                    entries.push(JournalEntry {
-                        timestamp: Utc::now(),
-                        plan_id: plan.plan_id.clone(),
-                        candidate_id: item.id.clone(),
-                        path: path_for_journal,
-                        action: format!("collector_prune:{}", item.collector),
-                        outcome: "ok".into(),
-                        bytes: item.reclaimable_bytes,
-                        detail,
-                    });
                 }
                 Ok(PruneResult::RaceRestored(detail)) => {
                     race_aborted += 1;
@@ -706,6 +750,68 @@ pub fn execute_collectors(
 enum PruneResult {
     Ok(String),
     RaceRestored(String),
+}
+
+struct NativePruneOutcome {
+    reclaimed_bytes: u64,
+    is_noop: bool,
+    detail: String,
+}
+
+fn measure_dir_bytes_live(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_file() {
+        return Some(meta.len());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    crate::fs::measure_directory(path, meta.dev())
+        .ok()
+        .map(|s| s.total_bytes)
+}
+
+fn finalize_native_cache_prune(
+    state_dir: &Path,
+    cache_path: &Path,
+    before_bytes: u64,
+    after_bytes: u64,
+    cmd_detail: &str,
+    now_unix: i64,
+) -> NativePruneOutcome {
+    let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+    let fmt_reclaimed = crate::planner::explain::format_bytes(reclaimed_bytes);
+    let fmt_before = crate::planner::explain::format_bytes(before_bytes);
+    if reclaimed_bytes < package_caches::NATIVE_PRUNE_NOOP_MIN_BYTES {
+        package_caches::record_prune_noop(
+            state_dir,
+            cache_path,
+            now_unix,
+            after_bytes,
+            reclaimed_bytes,
+        );
+        NativePruneOutcome {
+            reclaimed_bytes,
+            is_noop: true,
+            detail: format!(
+                "{} (reclaimed {} of {}; 24h cooldown armed)",
+                cmd_detail, fmt_reclaimed, fmt_before
+            ),
+        }
+    } else {
+        package_caches::clear_prune_cooldown(state_dir, cache_path);
+        NativePruneOutcome {
+            reclaimed_bytes,
+            is_noop: false,
+            detail: format!(
+                "{} (reclaimed {} of {})",
+                cmd_detail, fmt_reclaimed, fmt_before
+            ),
+        }
+    }
 }
 
 fn resolve_nix_bin(name: &str) -> String {
@@ -1266,6 +1372,52 @@ mod tests {
                 verify_remote: false,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn finalize_native_cache_prune_measures_delta_and_arms_or_clears_cooldown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let cache_dir = tmp.path().join("brew-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let now_unix = Utc::now().timestamp();
+        let before = 460 * 1024 * 1024;
+
+        // 1. No-op prune (0 bytes freed) reports 0 reclaimed, is_noop=true, and arms 24h cooldown.
+        let noop = finalize_native_cache_prune(
+            &state_dir,
+            &cache_dir,
+            before,
+            before,
+            "brew cleanup --prune=7",
+            now_unix,
+        );
+        assert!(noop.is_noop);
+        assert_eq!(noop.reclaimed_bytes, 0);
+        assert!(noop.detail.contains("24h cooldown armed"));
+        let cd = package_caches::load_prune_cooldowns(&state_dir);
+        assert!(cd.active_block(&cache_dir, before, now_unix + 60).is_some());
+
+        // 2. Real prune freeing 120 MiB reports exact delta, is_noop=false, and clears cooldown.
+        let after = before - 120 * 1024 * 1024;
+        let real = finalize_native_cache_prune(
+            &state_dir,
+            &cache_dir,
+            before,
+            after,
+            "brew cleanup --prune=7",
+            now_unix + 120,
+        );
+        assert!(!real.is_noop);
+        assert_eq!(real.reclaimed_bytes, 120 * 1024 * 1024);
+        assert!(real.detail.contains("reclaimed 120.0 MiB"));
+        let cd_after = package_caches::load_prune_cooldowns(&state_dir);
+        assert!(
+            cd_after
+                .active_block(&cache_dir, after, now_unix + 180)
+                .is_none()
         );
     }
 }
