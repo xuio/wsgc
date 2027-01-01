@@ -715,8 +715,18 @@ mod tests {
 
         let run_git = |dir: &Path, args: &[&str]| {
             let out = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("-C")
                 .arg(dir)
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "maintenance.auto=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap();
