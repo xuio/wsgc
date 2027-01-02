@@ -354,6 +354,9 @@ pub fn list_keep_markers(roots: &[PathBuf], now: DateTime<Utc>) -> Vec<KeepPin> 
 
     for raw_root in roots {
         let root = strip_trailing_slashes(raw_root);
+        if crate::fs::is_network_share_path_deep(&root) {
+            continue;
+        }
         if tcc_guard && is_macos_tcc_protected_path(&root) {
             continue;
         }
@@ -399,6 +402,9 @@ pub fn list_keep_markers(roots: &[PathBuf], now: DateTime<Utc>) -> Vec<KeepPin> 
                 }
                 let child_path = entry.path();
                 if child_path.ends_with(Path::new("target/debug/deps")) {
+                    continue;
+                }
+                if crate::fs::is_network_share_path(&child_path) {
                     continue;
                 }
                 if tcc_guard && is_macos_tcc_protected_path(&child_path) {

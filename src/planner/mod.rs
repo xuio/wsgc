@@ -175,11 +175,14 @@ fn build_watch_roots(policy: &Policy) -> Vec<PathBuf> {
         if s.trim_end_matches('/').is_empty() {
             return;
         }
+        if crate::fs::is_network_share_path_deep(&p) {
+            return;
+        }
         out.push(p);
     };
     let push_if_exists = |out: &mut Vec<PathBuf>, raw: &str| {
         let p = crate::config::expand_tilde(Path::new(raw));
-        if p.exists() {
+        if !crate::fs::is_network_share_path_deep(&p) && p.exists() {
             push_root(out, p);
         }
     };
@@ -200,7 +203,7 @@ fn build_watch_roots(policy: &Policy) -> Vec<PathBuf> {
         && let Some(raw_tmpdir) = std::env::var_os("TMPDIR")
     {
         let p = PathBuf::from(raw_tmpdir);
-        if p.is_dir() {
+        if !crate::fs::is_network_share_path_deep(&p) && p.is_dir() {
             let resolved = std::fs::canonicalize(&p).unwrap_or(p);
             push_root(&mut watch_roots, resolved);
         }
@@ -258,7 +261,7 @@ fn build_watch_roots(policy: &Policy) -> Vec<PathBuf> {
             .chain(policy.collectors.vm_storage.snapshot_dirs.iter())
             .chain(policy.collectors.vm_storage.readonly_dirs.iter())
         {
-            if d.exists() {
+            if !crate::fs::is_network_share_path_deep(d) && d.exists() {
                 push_root(&mut watch_roots, d.clone());
             }
         }
@@ -758,6 +761,24 @@ fn scan_roots_subset_timed(
 
     for &(rname, rcfg) in roots {
         let t_root = Instant::now();
+        if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(&rcfg.path) {
+            roots_summary.insert(
+                rname.clone(),
+                RootSummary {
+                    name: rname.clone(),
+                    volume: rcfg.volume.clone(),
+                    path: rcfg.path.clone(),
+                    skipped_reason: Some(format!("skipped network/non-local root: {}", reason)),
+                    total_candidate_bytes: 0,
+                    reclaimable_bytes: 0,
+                    unknown_large_bytes: 0,
+                    budget_bytes: rcfg.budget_gib.map(|g| g * 1024 * 1024 * 1024),
+                    over_budget: false,
+                },
+            );
+            root_timings.insert(rname.clone(), t_root.elapsed().as_secs_f64() * 1000.0);
+            continue;
+        }
         if crate::fs::macos_tcc_skip_path(&rcfg.path) {
             roots_summary.insert(
                 rname.clone(),
@@ -916,7 +937,9 @@ fn scan_root(
     dir_cache: Option<&DirSizeCache>,
     delta: Option<&FsChangeDelta>,
 ) -> Result<Vec<Candidate>> {
-    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path) {
+    if crate::fs::is_network_share_path_deep(&rcfg.path)
+        || (crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path))
+    {
         return Ok(Vec::new());
     }
     let entries = match std::fs::read_dir(&rcfg.path) {

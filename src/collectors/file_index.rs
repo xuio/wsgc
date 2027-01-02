@@ -770,7 +770,7 @@ fn should_skip_dir(name: &str, dir_path: &Path, library_root: Option<&Path>) -> 
     if SKIP_DIR_NAMES.contains(&name) {
         return true;
     }
-    if crate::fs::macos_tcc_skip_path(dir_path) {
+    if crate::fs::macos_tcc_skip_path(dir_path) || crate::fs::is_network_share_path(dir_path) {
         return true;
     }
     if let Some(lib_root) = library_root
@@ -803,7 +803,7 @@ fn index_single_root(
     child_hits_ctr: &AtomicUsize,
     children_walked_ctr: &AtomicUsize,
 ) -> Option<IndexedRoot> {
-    if crate::fs::macos_tcc_skip_path(root) {
+    if crate::fs::macos_tcc_skip_path(root) || crate::fs::is_network_share_path_deep(root) {
         return None;
     }
     let root_key = format!("fidx_root:{}", root.to_string_lossy());

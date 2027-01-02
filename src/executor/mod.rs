@@ -390,6 +390,9 @@ fn revalidate_candidate(cand: &Candidate) -> std::result::Result<(), String> {
     if is_hard_denied_path(&cand.path) {
         return Err("path matched hard-denied list on revalidation".into());
     }
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(&cand.path) {
+        return Err(format!("refusing network/non-local target: {}", reason));
+    }
     if let Some(pin) =
         crate::detectors::keep_marker::find_active_keep_pin(&cand.path, None, Utc::now())
     {

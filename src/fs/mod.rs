@@ -1,6 +1,12 @@
 pub mod fanotify_daemon;
 pub mod fsevents;
+pub mod mounts;
 pub mod volume;
+
+pub use mounts::{
+    is_network_share_path, is_network_share_path_deep, network_share_reason,
+    network_share_reason_resolving_symlinks,
+};
 
 use crate::error::{Result, WsgcError};
 use jwalk::WalkDirGeneric;
@@ -125,6 +131,13 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     pub fn capture(path: &Path) -> Result<Self> {
+        if let Some(reason) = network_share_reason_resolving_symlinks(path) {
+            return Err(WsgcError::SafetyViolation(format!(
+                "refusing network/non-local target {}: {}",
+                path.display(),
+                reason
+            )));
+        }
         let meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
             path: path.to_path_buf(),
             source,
@@ -255,6 +268,9 @@ impl HardlinkDedup {
 
 /// Returns true if the given path is forbidden as a managed cleanup root.
 pub fn is_hard_denied_root(path: &Path) -> bool {
+    if is_network_share_path_deep(path) {
+        return true;
+    }
     let s = path.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
     if DENIED_EXACT_ROOTS.contains(&trimmed) {
@@ -467,7 +483,7 @@ pub fn macos_tcc_skip_path(path: &Path) -> bool {
 /// a Rayon worker thread (e.g. from `radar`'s parallel zone scan) to prevent thread-pool
 /// starvation / `busy_timeout` truncation.
 pub fn measure_directory(path: &Path, expected_dev: u64) -> Result<DirStats> {
-    if macos_tcc_skip_path(path) {
+    if macos_tcc_skip_path(path) || is_network_share_path(path) {
         return Ok(DirStats::default());
     }
     let parallelism = if jwalk::rayon::current_thread_index().is_some() {
@@ -1492,7 +1508,7 @@ pub fn measure_directory_cached_with_delta(
     ttl_secs: i64,
     delta: Option<&fsevents::FsChangeDelta>,
 ) -> Result<DirStats> {
-    if macos_tcc_skip_path(path) {
+    if macos_tcc_skip_path(path) || is_network_share_path(path) {
         return Ok(DirStats::default());
     }
     let active_delta = delta.filter(|d| d.available && !d.is_untracked_subtree(path));
@@ -2040,6 +2056,12 @@ pub struct FastDirEntry {
 /// and `getattrlistbulk` always returns link metadata for symlinks).
 #[cfg(target_os = "macos")]
 pub fn fast_list_dir_entries(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
+    if is_network_share_path(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "skipped network/non-local filesystem directory",
+        ));
+    }
     if macos_tcc_skip_path(dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -2376,7 +2398,7 @@ fn parse_getattrlistbulk_entry(
 /// Never follows symlinks, never crosses filesystem boundaries, and avoids `jwalk`
 /// allocations and extra marker `stat()` calls.
 pub fn measure_directory_serial(path: &Path, expected_dev: u64) -> Result<DirStats> {
-    if macos_tcc_skip_path(path) {
+    if macos_tcc_skip_path(path) || is_network_share_path(path) {
         return Ok(DirStats::default());
     }
     let root_meta = std::fs::symlink_metadata(path).map_err(|source| WsgcError::Io {
@@ -2781,7 +2803,7 @@ fn walk_macos_single_dir(
 /// Reference `jwalk`-based directory measurement (used on non-macOS platforms, as a fallback
 /// if macOS `getattrlistbulk(2)` is unsupported on a mount, and for equivalence testing).
 pub fn measure_directory_jwalk(path: &Path, expected_dev: u64) -> Result<DirStats> {
-    if macos_tcc_skip_path(path) {
+    if macos_tcc_skip_path(path) || is_network_share_path(path) {
         return Ok(DirStats::default());
     }
     let parallelism = if jwalk::rayon::current_thread_index().is_some() {
@@ -2820,7 +2842,7 @@ fn measure_directory_measured(
     expected_dev: u64,
     collect_records: bool,
 ) -> Result<MeasuredDir> {
-    if macos_tcc_skip_path(path) {
+    if macos_tcc_skip_path(path) || is_network_share_path(path) {
         return Ok(MeasuredDir::default());
     }
     let parallelism = if jwalk::rayon::current_thread_index().is_some() {

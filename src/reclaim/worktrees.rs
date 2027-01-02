@@ -319,7 +319,9 @@ fn discover_in_worktrees_root(
         "worktrees_root"
     };
 
-    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path) {
+    if crate::fs::is_network_share_path_deep(&rcfg.path)
+        || (crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path))
+    {
         return;
     }
 
@@ -401,7 +403,9 @@ fn discover_in_projects_root(
     out: &mut Vec<DiscoveredWorktree>,
     bloated_git_repos: &mut Vec<BloatedGitRepo>,
 ) {
-    if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path) {
+    if crate::fs::is_network_share_path_deep(&rcfg.path)
+        || (crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(&rcfg.path))
+    {
         return;
     }
 

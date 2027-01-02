@@ -1081,6 +1081,9 @@ fn collect_inner(
     let mut scanned_dirs = 0usize;
 
     for dir in &dirs_to_scan {
+        if crate::fs::is_network_share_path_deep(dir) {
+            continue;
+        }
         let Ok(base_meta) = std::fs::symlink_metadata(dir) else {
             continue;
         };
@@ -1096,6 +1099,9 @@ fn collect_inner(
                 Err(_) => dir.clone(),
             }
         };
+        if crate::fs::is_network_share_path_deep(&resolved_dir) {
+            continue;
+        }
         if !seen_canonical.insert(resolved_dir.clone()) {
             continue;
         }

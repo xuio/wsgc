@@ -1083,7 +1083,7 @@ fn compute_existing_roots_sig(dirs: &[PathBuf]) -> (Vec<&PathBuf>, String) {
     let mut existing_roots: Vec<&PathBuf> = Vec::new();
     let mut h = blake3::Hasher::new();
     for root_dir in dirs {
-        if is_hard_denied_path(root_dir) {
+        if is_hard_denied_path(root_dir) || crate::fs::is_network_share_path_deep(root_dir) {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(root_dir) else {
@@ -1829,6 +1829,12 @@ pub fn cow_deduplicate_group(
     if is_hard_denied_path(canonical) {
         return Err("canonical path is hard-denied".into());
     }
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(canonical) {
+        return Err(format!(
+            "refusing to CoW-reflink network/non-local canonical file: {}",
+            reason
+        ));
+    }
     let now = Utc::now();
     if let Some(pin) = find_active_keep_pin(canonical, None, now) {
         return Err(format!(
@@ -1849,7 +1855,7 @@ pub fn cow_deduplicate_group(
     let mut pinned_skipped = 0usize;
 
     for dup in duplicates {
-        if is_hard_denied_path(dup) {
+        if is_hard_denied_path(dup) || crate::fs::is_network_share_path_deep(dup) {
             continue;
         }
         if find_active_keep_pin(dup, None, now).is_some() {

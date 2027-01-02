@@ -1,6 +1,4 @@
-use crate::collectors::{
-    CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id, run_cmd_with_timeout,
-};
+use crate::collectors::{CollectorItem, CollectorPruneOp, CollectorReport, next_collector_id};
 use crate::config::CollectorAction;
 use crate::detectors::process::ProcessSnapshot;
 use crate::planner::explain::format_bytes;
@@ -11,16 +9,19 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_BTRFS_JSON_AGE_SECS: i64 = 6 * 3600;
+#[allow(dead_code)]
 const TMUTIL_CACHE_FILENAME: &str = "fs_health_tmutil_cache.json";
+#[allow(dead_code)]
 const TMUTIL_CACHE_TTL_SECS: i64 = 120;
+#[allow(dead_code)]
 const TMUTIL_CACHE_BYPASS_PROCS: &[&str] = &["tmutil"];
 #[cfg(target_os = "macos")]
 const MACOS_CRYPTEX_MNT_DIR: &str = "/private/var/run/com.apple.security.cryptexd/mnt";
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TmutilSnapshotCache {
     cached_at: i64,
@@ -31,6 +32,7 @@ struct TmutilSnapshotCache {
 
 /// Returns `true` if `/` free space changed by strictly more than 1% relative to the
 /// cached free-space reading, triggering immediate cache invalidation via `statvfs(2)`.
+#[allow(dead_code)]
 fn free_space_changed_over_1pct(cached_free: Option<u64>, current_free: Option<u64>) -> bool {
     let (Some(prev), Some(curr)) = (cached_free, current_free) else {
         return false;
@@ -41,7 +43,7 @@ fn free_space_changed_over_1pct(cached_free: Option<u64>, current_free: Option<u
     curr.abs_diff(prev).saturating_mul(100) > prev
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 fn load_cached_tmutil_snapshots(
     state_dir: &Path,
     now_ts: i64,
@@ -64,7 +66,7 @@ fn load_cached_tmutil_snapshots(
     Some(parsed.snapshots)
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 fn save_cached_tmutil_snapshots(
     state_dir: &Path,
     now_ts: i64,
@@ -184,9 +186,9 @@ pub fn collect_with_state_dir(
 
 fn collect_impl(
     cfg: &FsHealthCollectorConfig,
-    state_dir: Option<&Path>,
+    _state_dir: Option<&Path>,
     now: DateTime<Utc>,
-    proc_snap: Option<&ProcessSnapshot>,
+    _proc_snap: Option<&ProcessSnapshot>,
     next_id: &mut usize,
 ) -> CollectorReport {
     let mut items = Vec::new();
@@ -237,85 +239,36 @@ fn collect_impl(
         }
     }
 
-    // 2. macOS APFS local snapshots (`tmutil listlocalsnapshots /`).
-    if cfg!(target_os = "macos") && cfg.check_apfs_snapshots {
-        let bypass_active = proc_snap
-            .map(|ps| ps.any_process_named(TMUTIL_CACHE_BYPASS_PROCS))
-            .unwrap_or(false);
-        let current_root_free = crate::fs::volume::statvfs_bytes(Path::new("/"))
-            .ok()
-            .map(|(_, avail)| avail);
-        let cached_snaps = state_dir.and_then(|sd| {
-            load_cached_tmutil_snapshots(sd, now.timestamp(), bypass_active, current_root_free)
-        });
-
-        let snaps_res: Option<(Vec<String>, bool)> = if let Some(snaps) = cached_snaps {
-            Some((snaps, true))
-        } else {
-            let tmutil_bin = if Path::new("/usr/bin/tmutil").is_file() {
-                "/usr/bin/tmutil"
-            } else {
-                "tmutil"
-            };
-            match run_cmd_with_timeout(
-                tmutil_bin,
-                &["listlocalsnapshots", "/"],
-                Duration::from_secs(10),
-            ) {
-                Ok(out) if out.success => {
-                    let snaps = parse_tmutil_local_snapshots(&out.stdout);
-                    if let Some(sd) = state_dir
-                        && !bypass_active
-                    {
-                        save_cached_tmutil_snapshots(
-                            sd,
-                            now.timestamp(),
-                            &snaps,
-                            current_root_free,
-                        );
-                    }
-                    Some((snaps, false))
-                }
-                Ok(out) => {
-                    details.push(format!("tmutil_err={}", out.stderr.trim()));
-                    None
-                }
-                Err(err) => {
-                    details.push(format!("tmutil_err={}", err));
-                    None
-                }
-            }
-        };
-
-        if let Some((snaps, from_cache)) = snaps_res {
-            if from_cache {
-                details.push(format!("apfs_local_snapshots={} (cache=hit)", snaps.len()));
-            } else {
-                details.push(format!("apfs_local_snapshots={}", snaps.len()));
-            }
-            for snap in snaps {
-                let date_arg = extract_tm_snapshot_date(&snap).unwrap_or(snap.as_str());
-                items.push(CollectorItem {
-                    id: next_collector_id(next_id),
-                    collector: "fs_health".into(),
-                    kind: "apfs_local_snapshot".into(),
-                    label: format!(
-                        "APFS local snapshot {} (run `tmutil deletelocalsnapshots {}` if freed disk space is not showing up)",
-                        snap, date_arg
-                    ),
-                    path: Some(PathBuf::from("/")),
-                    size_bytes: 0,
-                    reclaimable_bytes: 0,
-                    idle_hours: None,
-                    eligible: false,
-                    action: CollectorAction::Report,
-                    prune_op: CollectorPruneOp::None,
-                    block_reasons: vec![format!(
-                        "report-only: APFS local snapshot may pin freed space; run `tmutil deletelocalsnapshots {}` explicitly if needed",
-                        date_arg
-                    )],
-                });
-            }
+    // 2. macOS APFS local snapshots via native `fs_snapshot_list(2)` syscall.
+    //    NEVER spawns `/usr/bin/tmutil`, which probes mounted SMB/AFP/NFS volumes and
+    //    triggers macOS `kTCCServiceSystemPolicyNetworkVolumes` permission prompts.
+    #[cfg(target_os = "macos")]
+    if cfg.check_apfs_snapshots
+        && let Some(snaps) = crate::fs::volume::macos_list_local_snapshots(Path::new("/"))
+    {
+        details.push(format!("apfs_local_snapshots={} (native)", snaps.len()));
+        for snap in snaps {
+            let date_arg = extract_tm_snapshot_date(&snap).unwrap_or(snap.as_str());
+            items.push(CollectorItem {
+                id: next_collector_id(next_id),
+                collector: "fs_health".into(),
+                kind: "apfs_local_snapshot".into(),
+                label: format!(
+                    "APFS local snapshot {} (run `tmutil deletelocalsnapshots {}` if freed disk space is not showing up)",
+                    snap, date_arg
+                ),
+                path: Some(PathBuf::from("/")),
+                size_bytes: 0,
+                reclaimable_bytes: 0,
+                idle_hours: None,
+                eligible: false,
+                action: CollectorAction::Report,
+                prune_op: CollectorPruneOp::None,
+                block_reasons: vec![format!(
+                    "report-only: APFS local snapshot may pin freed space; run `tmutil deletelocalsnapshots {}` explicitly if needed",
+                    date_arg
+                )],
+            });
         }
     }
 

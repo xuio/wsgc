@@ -1968,6 +1968,10 @@ fn detect_fs_backend(path: &Path) -> &'static str {
 
     const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
+    if crate::fs::is_network_share_path_deep(path) {
+        return "unsupported";
+    }
+
     if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         #[allow(clippy::unnecessary_cast)]
@@ -1998,9 +2002,16 @@ fn detect_fs_backend(path: &Path) -> &'static str {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
 
+    if crate::fs::is_network_share_path_deep(path) {
+        return "unsupported";
+    }
+
     if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0 {
+            if (st.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+                return "unsupported";
+            }
             let fs_type = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
             if fs_type.eq_ignore_ascii_case("apfs") {
                 return "apfs_ditto_hfs";

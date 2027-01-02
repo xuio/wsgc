@@ -693,6 +693,14 @@ pub fn run_fs_journal_with_watch_paths(
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
 
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(mount_point) {
+        return Err(WsgcError::SafetyViolation(format!(
+            "refusing fanotify journal on network/non-local mount {}: {}",
+            mount_point.display(),
+            reason
+        )));
+    }
+
     let c_mount = CString::new(mount_point.as_os_str().as_bytes()).map_err(|_| {
         WsgcError::Config(format!(
             "mount point contains NUL byte: {}",
@@ -1231,10 +1239,16 @@ pub fn run_fs_journal_with_watch_paths(
     let mut watch_paths: Vec<PathBuf> = if !watch_paths_override.is_empty() {
         let mut resolved = Vec::with_capacity(watch_paths_override.len());
         for raw in watch_paths_override {
+            if crate::fs::is_network_share_path_deep(raw) {
+                continue;
+            }
             let norm = match std::fs::canonicalize(raw) {
                 Ok(c) => crate::fs::fsevents::normalize_event_path(&c),
                 Err(_) => crate::fs::fsevents::normalize_event_path(raw),
             };
+            if crate::fs::is_network_share_path_deep(&norm) {
+                continue;
+            }
             if let Ok(meta) = std::fs::metadata(&norm)
                 && meta.is_dir()
             {
@@ -1247,11 +1261,25 @@ pub fn run_fs_journal_with_watch_paths(
         }
         let collapsed = collapse_journal_watch_paths(resolved);
         if collapsed.is_empty() {
+            if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(mount_point) {
+                return Err(WsgcError::SafetyViolation(format!(
+                    "refusing FSEvents journal on network/non-local mount {}: {}",
+                    mount_point.display(),
+                    reason
+                )));
+            }
             vec![mount_point.to_path_buf()]
         } else {
             collapsed
         }
     } else {
+        if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(mount_point) {
+            return Err(WsgcError::SafetyViolation(format!(
+                "refusing FSEvents journal on network/non-local mount {}: {}",
+                mount_point.display(),
+                reason
+            )));
+        }
         let mut paths = vec![mount_point.to_path_buf()];
         if mount_point == Path::new("/")
             && let Ok(root_meta) = std::fs::metadata("/")
@@ -1260,6 +1288,9 @@ pub fn run_fs_journal_with_watch_paths(
             let mut seen_devs: HashSet<u64> = HashSet::from([root_meta.dev()]);
             for entry in entries.flatten() {
                 let p = entry.path();
+                if crate::fs::is_network_share_path(&p) {
+                    continue;
+                }
                 if let Ok(sm) = std::fs::symlink_metadata(&p)
                     && !sm.file_type().is_symlink()
                     && sm.is_dir()

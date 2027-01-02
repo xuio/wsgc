@@ -180,7 +180,9 @@ fn collect_with_delta_in_home_with_thresholds(
     let extra_vm_canon: HashSet<PathBuf> = cfg
         .extra_vm_dirs
         .iter()
+        .filter(|d| !crate::fs::is_network_share_path_deep(d))
         .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .filter(|d| !crate::fs::is_network_share_path_deep(d))
         .collect();
 
     // 1. Lima VMs (~/.lima/*)
@@ -414,7 +416,13 @@ fn collect_with_delta_in_home_with_thresholds(
 
     // 4. Extra VM image directories (e.g. /var/lib/libvirt/images)
     for dir in &cfg.extra_vm_dirs {
+        if crate::fs::is_network_share_path_deep(dir) {
+            continue;
+        }
         let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if crate::fs::is_network_share_path_deep(&canon) {
+            continue;
+        }
         if !seen_paths.insert(canon) {
             continue;
         }
@@ -437,6 +445,9 @@ fn collect_with_delta_in_home_with_thresholds(
 
     // 5. VM snapshot directories (e.g. /var/lib/basement/snapshots -> depth 2 e.g. windows11/<snap>)
     for sdir in &cfg.snapshot_dirs {
+        if crate::fs::is_network_share_path_deep(sdir) {
+            continue;
+        }
         let count = scan_snapshot_dir(sdir, min_bytes, now, dir_cache, delta, next_id, &mut items);
         if count > 0 {
             details.push(format!("snapshots={}", count));
@@ -445,6 +456,9 @@ fn collect_with_delta_in_home_with_thresholds(
 
     // 6. Optional read-only root/service-owned VM dirs (e.g. /private/var/lib/rosetta-builder)
     for rdir in &cfg.readonly_dirs {
+        if crate::fs::is_network_share_path_deep(rdir) {
+            continue;
+        }
         if let Some((size_bytes, idle_hours)) =
             measure_maybe_sudo_readonly(rdir, now, cfg.allow_sudo_readonly, dir_cache, delta)
             && size_bytes >= min_bytes

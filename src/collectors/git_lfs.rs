@@ -199,7 +199,7 @@ fn discover_git_lfs_repos(policy: &Policy) -> Vec<(PathBuf, Option<PathBuf>)> {
         if !matches!(rcfg.kind, RootKind::Projects | RootKind::WorkerPool) {
             continue;
         }
-        if macos_tcc_skip_path(&rcfg.path) {
+        if macos_tcc_skip_path(&rcfg.path) || crate::fs::is_network_share_path_deep(&rcfg.path) {
             continue;
         }
         let Ok(root_meta) = std::fs::symlink_metadata(&rcfg.path) else {
@@ -227,7 +227,10 @@ fn discover_git_lfs_repos(policy: &Policy) -> Vec<(PathBuf, Option<PathBuf>)> {
             if !rcfg.opt_in_subdirs.is_empty() && !rcfg.opt_in_subdirs.iter().any(|o| o == &name) {
                 continue;
             }
-            if macos_tcc_skip_path(&proj_dir) || is_hard_denied_path(&proj_dir) {
+            if macos_tcc_skip_path(&proj_dir)
+                || is_hard_denied_path(&proj_dir)
+                || crate::fs::is_network_share_path(&proj_dir)
+            {
                 continue;
             }
             if protect_globs.is_match(&name) || protect_globs.is_match(&proj_dir) {

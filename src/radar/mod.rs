@@ -265,6 +265,16 @@ pub fn scan_radar_with_delta(
     let mut zones_to_cache: Vec<(usize, String, u64, i64, i64)> = Vec::new();
 
     for zone in &cfg.zones {
+        if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(&zone.path) {
+            zone_summaries.push(RadarZoneSummary {
+                name: zone.name.clone(),
+                path: zone.path.clone(),
+                total_unmanaged_bytes: 0,
+                item_count: 0,
+                skipped_reason: Some(format!("skipped network/non-local zone: {}", reason)),
+            });
+            continue;
+        }
         if crate::fs::macos_tcc_skip_path(&zone.path) {
             zone_summaries.push(RadarZoneSummary {
                 name: zone.name.clone(),
@@ -367,6 +377,7 @@ pub fn scan_radar_with_delta(
         let mut zone_candidates: Vec<PathBuf> = Vec::new();
         collect_zone_dirs(
             &zone.path,
+            zone_dev,
             depth,
             1,
             &excludes,
@@ -1336,12 +1347,16 @@ fn structural_twin_top2_exts(entry: &RadarEntry) -> Option<(String, String)> {
 
 fn collect_zone_dirs(
     dir: &Path,
+    expected_dev: u64,
     target_depth: usize,
     cur_depth: usize,
     excludes: &GlobSet,
     known_paths: &[PathBuf],
     out: &mut Vec<PathBuf>,
 ) {
+    if crate::fs::is_network_share_path(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1351,13 +1366,14 @@ fn collect_zone_dirs(
         if PERSONAL_EXCLUDES.contains(&name.as_str())
             || excludes.is_match(&name)
             || is_hard_denied_path(&p)
+            || crate::fs::is_network_share_path(&p)
         {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != expected_dev {
             continue;
         }
         // Skip anything already directly owned by a managed root or collector!
@@ -1375,12 +1391,14 @@ fn collect_zone_dirs(
                     if PERSONAL_EXCLUDES.contains(&sname.as_str())
                         || excludes.is_match(&sname)
                         || is_hard_denied_path(&sp)
+                        || crate::fs::is_network_share_path(&sp)
                     {
                         continue;
                     }
                     if let Ok(sm) = std::fs::symlink_metadata(&sp)
                         && sm.is_dir()
                         && !sm.file_type().is_symlink()
+                        && sm.dev() == expected_dev
                     {
                         sub_found = true;
                         break;
@@ -1388,7 +1406,15 @@ fn collect_zone_dirs(
                 }
             }
             if sub_found {
-                collect_zone_dirs(&p, target_depth, cur_depth + 1, excludes, known_paths, out);
+                collect_zone_dirs(
+                    &p,
+                    expected_dev,
+                    target_depth,
+                    cur_depth + 1,
+                    excludes,
+                    known_paths,
+                    out,
+                );
                 continue;
             }
         }
@@ -1398,6 +1424,7 @@ fn collect_zone_dirs(
         if known_paths.iter().any(|k| k.starts_with(&p)) {
             collect_zone_dirs(
                 &p,
+                expected_dev,
                 target_depth.max(cur_depth + 1),
                 cur_depth + 1,
                 excludes,

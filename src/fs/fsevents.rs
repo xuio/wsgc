@@ -1063,12 +1063,18 @@ mod macos {
     ) -> Option<(Vec<PathBuf>, String, Vec<PathBuf>)> {
         let mut existing_dirs: Vec<PathBuf> = Vec::with_capacity(watch_roots.len());
         for root in watch_roots {
+            if crate::fs::is_network_share_path_deep(root) {
+                continue;
+            }
             // Resolve symlinks (e.g. `/tmp` -> `/private/tmp`, `~/dev` -> `/Volumes/Dev`)
             // so `fseventsd` receives real filesystem paths; fall back to `normalize_event_path`.
             let norm = match std::fs::canonicalize(root) {
                 Ok(c) => normalize_event_path(&c),
                 Err(_) => normalize_event_path(root),
             };
+            if crate::fs::is_network_share_path_deep(&norm) {
+                continue;
+            }
             if std::fs::metadata(&norm).is_ok_and(|m| m.is_dir()) {
                 existing_dirs.push(norm);
             }

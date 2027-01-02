@@ -39,6 +39,23 @@ pub struct VolumeStatus {
 }
 
 pub fn inspect_volume(name: &str, cfg: &VolumeConfig) -> Result<VolumeStatus> {
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(&cfg.mount_point) {
+        return Ok(VolumeStatus {
+            name: name.to_string(),
+            mount_point: cfg.mount_point.clone(),
+            mounted: false,
+            uuid_matched: false,
+            detected_uuid: None,
+            dev: None,
+            total_bytes: 0,
+            available_bytes: 0,
+            free_percent: 0.0,
+            pressure_tier: PressureTier::Normal,
+            snapshot_count: None,
+            reason: Some(format!("excluded by network-share policy: {}", reason)),
+        });
+    }
+
     if crate::fs::macos_tcc_guard_active()
         && crate::fs::is_macos_tcc_protected_path(&cfg.mount_point)
     {
@@ -142,6 +159,13 @@ pub fn inspect_volume(name: &str, cfg: &VolumeConfig) -> Result<VolumeStatus> {
 }
 
 pub fn statvfs_bytes(path: &Path) -> Result<(u64, u64)> {
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(path) {
+        return Err(WsgcError::SafetyViolation(format!(
+            "refusing statvfs on network/non-local path {}: {}",
+            path.display(),
+            reason
+        )));
+    }
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| WsgcError::Config(format!("invalid path with NUL: {}", path.display())))?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -244,6 +268,9 @@ fn parse_diskutil_plist_volume_uuid(plist: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn diskutil_volume_uuid(mount_point: &Path) -> Option<String> {
+    if crate::fs::is_network_share_path_deep(mount_point) {
+        return None;
+    }
     if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
         return None;
     }
@@ -261,6 +288,9 @@ fn diskutil_volume_uuid(mount_point: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
+    if crate::fs::is_network_share_path_deep(mount_point) {
+        return None;
+    }
     if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
         return None;
     }
@@ -272,6 +302,9 @@ fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn detect_volume_uuid(mount_point: &Path) -> Option<String> {
+    if crate::fs::is_network_share_path_deep(mount_point) {
+        return None;
+    }
     let out = Command::new("findmnt")
         .args(["-no", "UUID", "--target"])
         .arg(mount_point)
@@ -289,25 +322,192 @@ fn detect_volume_uuid(_mount_point: &Path) -> Option<String> {
     None
 }
 
+/// Native macOS APFS local snapshot listing via `fs_snapshot_list(2)` (`<sys/snapshot.h>`).
+///
+/// Queries ONLY the target local APFS volume (plus `/System/Volumes/Data` when `mount_point == "/"`
+/// because modern sealed-root macOS stores user/Time Machine local snapshots on the Data volume).
+///
+/// NEVER spawns `/usr/bin/tmutil`, which enumerates all mounted volumes system-wide and triggers
+/// macOS `kTCCServiceSystemPolicyNetworkVolumes` dialogs whenever any SMB/AFP/NFS share is mounted.
+/// Skips sealed OS update snapshots (`com.apple.os.update-*`) just like `tmutil listlocalsnapshots`.
 #[cfg(target_os = "macos")]
-fn count_local_snapshots(mount_point: &Path) -> Option<usize> {
+pub fn macos_list_local_snapshots(mount_point: &Path) -> Option<Vec<String>> {
+    use std::collections::BTreeSet;
+
+    if crate::fs::is_network_share_path_deep(mount_point) {
+        return None;
+    }
     if crate::fs::macos_tcc_guard_active() && crate::fs::is_macos_tcc_protected_path(mount_point) {
         return None;
     }
-    let out = Command::new("tmutil")
-        .arg("listlocalsnapshots")
-        .arg(mount_point)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+
+    let mut targets: Vec<&Path> = Vec::with_capacity(2);
+    if mount_point == Path::new("/") {
+        let data_vol = Path::new("/System/Volumes/Data");
+        if data_vol.is_dir() && !crate::fs::is_network_share_path(data_vol) {
+            targets.push(data_vol);
+        }
+        targets.push(mount_point);
+    } else {
+        targets.push(mount_point);
+    }
+
+    let mut found = BTreeSet::new();
+    let mut any_ok = false;
+    for target in targets {
+        if let Some(names) = fs_snapshot_list_single_apfs_volume(target) {
+            any_ok = true;
+            for name in names {
+                if !name.is_empty() && !name.starts_with("com.apple.os.update-") {
+                    found.insert(name);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Some(found.into_iter().collect())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_apfs_mount(path: &Path) -> bool {
+    use std::ffi::CStr;
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    if (st.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+        return false;
+    }
+    let fstype = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
+    fstype.eq_ignore_ascii_case("apfs")
+}
+
+#[cfg(target_os = "macos")]
+fn fs_snapshot_list_single_apfs_volume(mount_point: &Path) -> Option<Vec<String>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    unsafe extern "C" {
+        fn fs_snapshot_list(
+            dirfd: libc::c_int,
+            attrlist: *mut libc::attrlist,
+            attrbuf: *mut libc::c_void,
+            bufsize: libc::size_t,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    const INITIAL_BUF_SIZE: usize = 64 * 1024;
+    const MAX_BUF_SIZE: usize = 1024 * 1024;
+
+    if !is_local_apfs_mount(mount_point) {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let count = text
-        .lines()
-        .filter(|l| l.trim().starts_with("com.apple."))
-        .count();
-    Some(count)
+    let cpath = CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+    let raw_fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut attr_list: libc::attrlist = unsafe { std::mem::zeroed() };
+    attr_list.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attr_list.commonattr = libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME;
+
+    let mut buf = vec![0u8; INITIAL_BUF_SIZE];
+    let mut names = Vec::new();
+
+    loop {
+        let rc = unsafe {
+            fs_snapshot_list(
+                dir_fd.as_raw_fd(),
+                &mut attr_list as *mut libc::attrlist,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ERANGE) if buf.len() < MAX_BUF_SIZE => {
+                    let new_len = (buf.len() * 2).min(MAX_BUF_SIZE);
+                    buf.resize(new_len, 0);
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+
+        let mut offset = 0usize;
+        let attr_set_size = std::mem::size_of::<libc::attribute_set_t>();
+        let attr_ref_size = std::mem::size_of::<libc::attrreference_t>();
+        for _ in 0..rc {
+            if offset + 4 > buf.len() {
+                break;
+            }
+            let rec_len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok()?) as usize;
+            if rec_len < 4 + attr_set_size || offset + rec_len > buf.len() {
+                break;
+            }
+            let returned: libc::attribute_set_t = unsafe {
+                std::ptr::read_unaligned(
+                    buf[offset + 4..].as_ptr().cast::<libc::attribute_set_t>(),
+                )
+            };
+            let name_ref_off = offset + 4 + attr_set_size;
+            if (returned.commonattr & libc::ATTR_CMN_NAME) != 0
+                && name_ref_off + attr_ref_size <= offset + rec_len
+            {
+                let name_ref: libc::attrreference_t = unsafe {
+                    std::ptr::read_unaligned(
+                        buf[name_ref_off..]
+                            .as_ptr()
+                            .cast::<libc::attrreference_t>(),
+                    )
+                };
+                if name_ref.attr_dataoffset >= 0 && name_ref.attr_length > 0 {
+                    let start = name_ref_off.saturating_add(name_ref.attr_dataoffset as usize);
+                    let end = start.saturating_add(name_ref.attr_length as usize);
+                    if end <= offset + rec_len {
+                        let raw = &buf[start..end];
+                        let trimmed = raw
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|i| &raw[..i])
+                            .unwrap_or(raw);
+                        if !trimmed.is_empty() {
+                            names.push(String::from_utf8_lossy(trimmed).into_owned());
+                        }
+                    }
+                }
+            }
+            offset += rec_len;
+        }
+    }
+
+    Some(names)
+}
+
+#[cfg(target_os = "macos")]
+fn count_local_snapshots(mount_point: &Path) -> Option<usize> {
+    macos_list_local_snapshots(mount_point).map(|v| v.len())
 }
 
 #[cfg(target_os = "linux")]
@@ -378,5 +578,48 @@ mod tests {
 
         let (total, _avail) = statvfs_bytes(Path::new("/")).expect("statvfs / should succeed");
         assert!(total > 0);
+    }
+
+    #[test]
+    fn inspect_volume_and_statvfs_exclude_network_share_paths() {
+        let cfg = VolumeConfig {
+            mount_point: PathBuf::from("/net/nas.local/share"),
+            uuid: None,
+            quarantine_dir: None,
+            optional: true,
+            warn_free_percent: 15.0,
+            warn_free_gib: 50,
+            pressure_free_percent: 10.0,
+            pressure_free_gib: 20,
+            critical_free_percent: 5.0,
+            critical_free_gib: 10,
+        };
+        let status = inspect_volume("nas", &cfg).expect("inspect_volume should return skipped status");
+        assert!(!status.mounted);
+        assert!(
+            status
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("network-share policy")),
+            "unexpected reason: {:?}",
+            status.reason
+        );
+        assert!(statvfs_bytes(Path::new("/net/nas.local/share")).is_err());
+        assert!(crate::fs::FileIdentity::capture(Path::new("/net/nas.local/share")).is_err());
+        assert!(crate::fs::is_hard_denied_root(Path::new("/net/nas.local/share")));
+        assert!(crate::fs::is_hard_denied_root(Path::new("/Network/Servers")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_fs_snapshot_list_works_without_tmutil_and_skips_os_update() {
+        let snaps = macos_list_local_snapshots(Path::new("/"))
+            .expect("native fs_snapshot_list on / should succeed on APFS");
+        assert!(
+            snaps.iter().all(|s| !s.starts_with("com.apple.os.update-")),
+            "sealed OS update snapshots must be filtered out: {:?}",
+            snaps
+        );
+        assert!(macos_list_local_snapshots(Path::new("/net/nas.local/share")).is_none());
     }
 }

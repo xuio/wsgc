@@ -1012,6 +1012,13 @@ fn remove_dir_race_checked(
     if is_hard_denied_path(path) {
         return Err(format!("refusing hard-denied path {}", path.display()));
     }
+    if let Some(reason) = crate::fs::network_share_reason_resolving_symlinks(path) {
+        return Err(format!(
+            "refusing network/non-local path {}: {}",
+            path.display(),
+            reason
+        ));
+    }
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
         return Err(format!("refusing symlink {}", path.display()));
